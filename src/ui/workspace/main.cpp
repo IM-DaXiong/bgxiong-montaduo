@@ -20,6 +20,7 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QIcon>
+#include <QQuickImageProvider>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QQuickStyle>
@@ -1091,6 +1092,21 @@ static int runBinSelfTest(Backend& backend) {
     return runThumbCacheSelfTest(backend);
 }
 
+class MonitorImageProvider final : public QQuickImageProvider {
+public:
+    explicit MonitorImageProvider(const Backend& backend)
+        : QQuickImageProvider(QQuickImageProvider::Image), backend_(backend) {}
+
+    QImage requestImage(const QString& id, QSize* size, const QSize&) override {
+        const auto frame = id.startsWith(QLatin1String("program/")) ? backend_.programFrame() : backend_.sourceFrame();
+        if (size) *size = frame.size();
+        return frame;
+    }
+
+private:
+    const Backend& backend_;
+};
+
 int main(int argc, char* argv[]) {
     QGuiApplication app(argc, argv);
     app.setWindowIcon(QIcon(QStringLiteral(":/montaduo.png")));
@@ -1158,6 +1174,7 @@ int main(int argc, char* argv[]) {
         std::cerr << std::endl;
     });
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("monitor"), new MonitorImageProvider(backend));
     engine.addImportPath(QCoreApplication::applicationDirPath());
     engine.addImportPath(QCoreApplication::applicationDirPath() + "/qml");
     // Resources may be at :/MontaDuo (older prefix) or :/qt/qml/MontaDuo (QTP0001).
@@ -1229,6 +1246,24 @@ int main(int argc, char* argv[]) {
             std::cout << "seek to frame 24 did not change the program image\n";
             return 5;
         }
+        backend.setPlayhead(0);
+        QEventLoop scrubEvents;
+        QTimer scrubTimeout;
+        scrubTimeout.setSingleShot(true);
+        QObject::connect(&scrubTimeout, &QTimer::timeout, &scrubEvents, &QEventLoop::quit);
+        QObject::connect(&backend, &Backend::framesChanged, &scrubEvents, [&] {
+            if (backend.programFrame() == p24) scrubEvents.quit();
+        });
+        QElapsedTimer scrubSubmit;
+        scrubSubmit.start();
+        for (int frame = 1; frame <= 24; ++frame) backend.scrubMonitor(true, frame);
+        std::cout << "scrub_request_count=24 submit_ms=" << scrubSubmit.nsecsElapsed() / 1e6
+                  << " playhead=" << backend.playhead() << std::endl;
+        if (backend.playhead() != 24 || backend.programFrame() != p0) return 6;
+        scrubTimeout.start(5000);
+        scrubEvents.exec();
+        if (backend.programFrame() != p24) return 7;
+        std::cout << "scrub_latest_frame=24 matched exact seek" << std::endl;
         return 0;
     }
     if (engine.rootObjects().isEmpty()) {

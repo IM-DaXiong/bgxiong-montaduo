@@ -293,6 +293,7 @@ ApplicationWindow {
                             }
                             rightItem: MdMonitor {
                                 objectName: "programMonitor"
+                                timelineEnd: timelineSurface.lastFrame - 1
                                 anchors.fill: parent
                                 title: "时间线监视器"
                                 playhead: backend.playhead

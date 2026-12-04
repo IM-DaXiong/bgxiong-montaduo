@@ -99,6 +99,9 @@ public:
 private:
     void* profile_{nullptr};
     void* tractor_{nullptr};
+    void* sourceProducer_{nullptr};
+    std::filesystem::path sourcePath_;
+    void closeSourceProducer();
     bool ok_{false};
     std::string error_;
     std::filesystem::path prefix_;

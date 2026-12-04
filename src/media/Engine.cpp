@@ -271,6 +271,7 @@ void Engine::applyHwAccelEnvironment() {
 }
 
 void Engine::setHwAccel(std::string name) {
+    closeSourceProducer();
     hwAccel_ = std::move(name);
     usedHardwareDecode_ = false;
     hwEvidence_.clear();
@@ -322,13 +323,21 @@ int Engine::pumpFrames(int count) {
     return pulled;
 }
 
+void Engine::closeSourceProducer() {
+    if (sourceProducer_) mlt_producer_close(reinterpret_cast<mlt_producer>(sourceProducer_));
+    sourceProducer_ = nullptr;
+    sourcePath_.clear();
+}
+
 Engine::~Engine() {
+    closeSourceProducer();
     if (tractor_) mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
     if (profile_) mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
 }
 
 bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio) {
     if (!ok_) return false;
+    closeSourceProducer();
     if (tractor_) {
         mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
         tractor_ = nullptr;
@@ -752,18 +761,22 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
     if (!ok_ || !profile_) return false;
     try {
     auto* profile = reinterpret_cast<mlt_profile>(profile_);
-    const auto resource = posixPath(media);
-    if (!hwAccel_.empty()) applyHwAccelEnvironment();
-    mlt_producer prod = mlt_factory_producer(profile, "avformat", resource.c_str());
-    if (!prod) return false;
-    if (!hwAccel_.empty()) mlt_properties_set(MLT_PRODUCER_PROPERTIES(prod), "hwaccel", hwAccel_.c_str());
+    if (!sourceProducer_ || sourcePath_ != media) {
+        closeSourceProducer();
+        const auto resource = posixPath(media);
+        if (!hwAccel_.empty()) applyHwAccelEnvironment();
+        auto* producer = mlt_factory_producer(profile, "avformat", resource.c_str());
+        if (!producer) return false;
+        sourceProducer_ = producer;
+        sourcePath_ = media;
+        if (!hwAccel_.empty())
+            mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "hwaccel", hwAccel_.c_str());
+    }
+    auto* prod = reinterpret_cast<mlt_producer>(sourceProducer_);
     mlt_producer_seek(prod, static_cast<mlt_position>(frame));
     mlt_frame fr = nullptr;
     mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod), &fr, 0);
-    if (!fr) {
-        mlt_producer_close(prod);
-        return false;
-    }
+    if (!fr) return false;
     int w = (maxW > 0) ? maxW : profile->width;
     int h = (maxH > 0) ? maxH : profile->height;
     const bool ok = readRgb(fr, profile, w, h, rgb);
@@ -772,7 +785,6 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
         height = h;
     }
     mlt_frame_close(fr);
-    mlt_producer_close(prod);
     harvestHwFlag();
     return ok;
     } catch (const std::exception&) {

@@ -90,6 +90,7 @@ public:
     Q_INVOKABLE void step(int frames);
     Q_INVOKABLE void setPlayhead(int frame);
     Q_INVOKABLE void setSourcePlayhead(int frame);
+    Q_INVOKABLE void scrubMonitor(bool program, int frame);
     Q_INVOKABLE void activateMonitor(const QString& which);
     Q_INVOKABLE void pressJ();
     Q_INVOKABLE void pressK();
@@ -191,6 +192,7 @@ private:
     void refresh(const QString& status);
     void rebuildEngine();
     void pullFrames();
+    void publishMonitorFrame(bool program, QImage frame);
     QString thumbCacheDir() const;
     QString cachedThumbUrl(const montaduo::project::AssetVersionRecord& rec) const;
     bool writeAssetThumb(const montaduo::project::AssetVersionRecord& rec);
@@ -236,11 +238,17 @@ private:
     QImage sourceFrame_;
     QString programUrl_;
     QString sourceUrl_;
-    QTemporaryDir monitorFrames_;
     quint64 monitorFrameRevision_{0};
     QTimer playTimer_;
     bool exportInProgress_{false};
 #ifdef MONTADUO_HAS_MEDIA
+    struct ScrubGraph;
+    void renderPendingScrub();
+    std::shared_ptr<ScrubGraph> scrubGraph_;
+    quint64 scrubContext_{0};
+    bool scrubInFlight_{false};
+    bool pendingProgramScrub_{false};
+    bool pendingSourceScrub_{false};
     bool programGraphReady_{false};
     std::unique_ptr<montaduo::media::Engine> media_;
     std::filesystem::path sourceMedia_;

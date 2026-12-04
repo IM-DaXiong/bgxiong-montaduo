@@ -13,6 +13,8 @@ Rectangle {
     property int trackHeight: Number(backend.layoutValue("trackHeight", 46))
     property int headerHeight: 28
     property int layoutTick: 0
+    readonly property int lastFrame: tracks().reduce((end, track) =>
+        (track.clips || []).reduce((trackEnd, clip) => Math.max(trackEnd, clip.timeline.end), end), 0)
 
     function reload() {
         try { seq = JSON.parse(backend.sequenceJson || "{}") } catch (e) { seq = {} }
@@ -20,10 +22,16 @@ Rectangle {
     function tracks() { return (seq.videoTracks || []).concat(seq.audioTracks || []) }
     function frameAt(x) { return Math.max(0, Math.round((x - nameWidth) / Math.max(0.05, scale))) }
     function xOf(frame) { return nameWidth + frame * scale }
-    function heightOf(trackId) {
-        var v = Number(backend.layoutValue("trackHeight." + trackId, root.trackHeight))
-        return Math.max(18, Math.min(120, v || root.trackHeight))
+    readonly property var trackHeights: {
+        void root.layoutTick
+        const heights = Object.create(null)
+        for (const track of tracks()) {
+            const height = Number(backend.layoutValue("trackHeight." + track.trackId, root.trackHeight))
+            heights[track.trackId] = Math.max(18, Math.min(120, height || root.trackHeight))
+        }
+        return heights
     }
+    function heightOf(trackId) { return trackHeights[trackId] ?? trackHeight }
     function yOfTrack(index) {
         var ts = tracks()
         var y = headerHeight
@@ -157,7 +165,7 @@ Rectangle {
             width: parent.width
             height: parent.height - timelineHead.height
             clip: true
-            contentWidth: Math.max(width, xOf(Math.max(200, lastFrame())))
+            contentWidth: Math.max(width, xOf(Math.max(200, root.lastFrame)))
             contentHeight: {
                 var h = headerHeight + 8
                 var ts = root.tracks()
@@ -167,16 +175,6 @@ Rectangle {
             }
             boundsBehavior: Flickable.StopAtBounds
             flickableDirection: Flickable.HorizontalFlick
-
-            function lastFrame() {
-                var m = 0
-                var ts = root.tracks()
-                for (var i = 0; i < ts.length; i++) {
-                    var cs = ts[i].clips || []
-                    for (var j = 0; j < cs.length; j++) m = Math.max(m, cs[j].timeline.end)
-                }
-                return m
-            }
 
             function previewAsset(x, y, label) {
                 const index = root.trackIndexAt(y)
@@ -210,7 +208,7 @@ Rectangle {
                 dragGhost.height = track ? root.heightOf(track.trackId) - 2 : 24
                 dragGhost.allowed = !!track && !track.locked
                     && (edge !== "move" || (index < (root.seq.videoTracks || []).length) === control.videoTrack)
-                dragGhost.label = backend.assetAlias(clip.assetVersionId)
+                dragGhost.label = control.dragLabel
                 dragGhost.shown = true
                 return { begin: begin, end: end, track: track, allowed: dragGhost.allowed }
             }
@@ -223,12 +221,16 @@ Rectangle {
                 property int pressFrame
                 property point pressPoint
                 property bool hasMoved: false
+                property string dragLabel
+                hoverEnabled: true
+                cursorShape: edge === "move" ? (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.SizeHorCursor
                 preventStealing: true
                 acceptedButtons: Qt.LeftButton
                 onPressed: function(mouse) {
                     pressPoint = mapToItem(flick, mouse.x, mouse.y)
                     pressFrame = root.frameAt(mapToItem(flick.contentItem, mouse.x, mouse.y).x)
                     hasMoved = false
+                    dragLabel = backend.assetAlias(gestureClip.assetVersionId)
                     backend.selectClip(gestureClip.clipId)
                     backend.activateMonitor("program")
                 }
@@ -419,15 +421,18 @@ Rectangle {
                 }
                 MouseArea {
                     anchors.fill: parent
-                    cursorShape: Qt.SizeHorCursor
-                    onPressed: function(m) { backend.setPlayhead(root.frameAt(m.x)); backend.activateMonitor("program") }
-                    onPositionChanged: function(m) { if (pressed) backend.setPlayhead(root.frameAt(m.x)) }
+                    hoverEnabled: true
+                    preventStealing: true
+                    cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                    onPressed: function(m) { backend.activateMonitor("program"); backend.scrubMonitor(true, root.frameAt(m.x)) }
+                    onPositionChanged: function(m) { if (pressed) backend.scrubMonitor(true, root.frameAt(m.x)) }
+                    onReleased: function(m) { backend.scrubMonitor(true, root.frameAt(m.x)) }
                 }
             }
             MouseArea {
                 anchors.fill: parent
                 z: -1
-                onClicked: function(m) { backend.setPlayhead(root.frameAt(m.x)); backend.activateMonitor("program") }
+                onClicked: function(m) { backend.activateMonitor("program"); backend.scrubMonitor(true, root.frameAt(m.x)) }
             }
             WheelHandler {
                 acceptedModifiers: Qt.NoModifier

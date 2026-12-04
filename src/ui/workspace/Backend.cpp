@@ -171,10 +171,23 @@ void Backend::refresh(const QString& status) {
     emit selectionChanged();
 }
 
+#ifdef MONTADUO_HAS_MEDIA
+struct Backend::ScrubGraph {
+    montaduo::Sequence sequence;
+    std::unordered_map<std::string, std::filesystem::path> paths;
+    int64_t length = 0;
+    std::unique_ptr<montaduo::media::Engine> engine;
+    bool programReady = false;
+};
+#endif
+
 void Backend::rebuildEngine() {
 #ifdef MONTADUO_HAS_MEDIA
     try {
     framesReady_ = false;
+    ++scrubContext_;
+    pendingProgramScrub_ = pendingSourceScrub_ = false;
+    scrubGraph_.reset();
     programGraphReady_ = false;
     programUrl_.clear();
     sourceUrl_.clear();
@@ -218,7 +231,7 @@ void Backend::rebuildEngine() {
             if (rec->originalPath && !rec->originalPath->empty()) sourceMedia_ = montaduo::pathFromUtf8(*rec->originalPath);
         }
     }
-    media_->setMediaMap(std::move(map));
+    media_->setMediaMap(map);
     int64_t maxFrames = 0;
     for (const auto& t : seq.videoTracks)
         for (const auto& c : t.clips) maxFrames = std::max(maxFrames, c.timeline.end);
@@ -226,7 +239,11 @@ void Backend::rebuildEngine() {
         for (const auto& c : t.clips) maxFrames = std::max(maxFrames, c.timeline.end);
     if (maxFrames > 0) media_->setMinFrames(maxFrames);
     programGraphReady_ = media_->buildGraph(seq);
-    const bool hasTimelineClips = maxFrames > 0 || std::any_of(seq.audioTracks.begin(), seq.audioTracks.end(),
+    scrubGraph_ = std::make_shared<ScrubGraph>();
+    scrubGraph_->sequence = std::move(seq);
+    scrubGraph_->paths = std::move(map);
+    scrubGraph_->length = maxFrames;
+    const bool hasTimelineClips = maxFrames > 0 || std::any_of(scrubGraph_->sequence.audioTracks.begin(), scrubGraph_->sequence.audioTracks.end(),
         [](const auto& track) { return !track.clips.empty(); });
     if (!programGraphReady_ && hasTimelineClips)
         refresh(QString::fromStdString(media_->error()));
@@ -242,8 +259,19 @@ void Backend::rebuildEngine() {
 #endif
 }
 
+void Backend::publishMonitorFrame(bool program, QImage frame) {
+    auto& image = program ? programFrame_ : sourceFrame_;
+    auto& url = program ? programUrl_ : sourceUrl_;
+    image = std::move(frame);
+    url = image.isNull() ? QString{} : QStringLiteral("image://monitor/%1/%2")
+        .arg(program ? QStringLiteral("program") : QStringLiteral("source"))
+        .arg(++monitorFrameRevision_);
+}
+
 void Backend::pullFrames() {
 #ifdef MONTADUO_HAS_MEDIA
+    ++scrubContext_;
+    pendingProgramScrub_ = pendingSourceScrub_ = false;
     try {
     if (!media_ || !media_->ok()) {
         framesReady_ = false;
@@ -262,15 +290,8 @@ void Backend::pullFrames() {
     } else {
         sourceFrame_ = programFrame_;
     }
-    const auto revision = QString::number(++monitorFrameRevision_);
-    const auto frameUrl = [this, &revision](const QImage& frame, const QString& name) {
-        if (frame.isNull() || !monitorFrames_.isValid()) return QString{};
-        const auto path = monitorFrames_.filePath(name);
-        if (!frame.save(path, "PNG")) return QString{};
-        return QUrl::fromLocalFile(path).toString() + "?frame=" + revision;
-    };
-    programUrl_ = frameUrl(programFrame_, QStringLiteral("program.png"));
-    sourceUrl_ = frameUrl(sourceFrame_, QStringLiteral("source.png"));
+    publishMonitorFrame(true, programFrame_);
+    publishMonitorFrame(false, sourceFrame_);
     framesReady_ = !programFrame_.isNull();
     emit framesChanged();
     } catch (const std::exception& ex) {
@@ -467,6 +488,61 @@ void Backend::setSourcePlayhead(int frame) {
     emit sourcePlayheadChanged();
     pullFrames();
 }
+
+void Backend::scrubMonitor(bool program, int frame) {
+    if (playing_) pause();
+    const int requested = std::max(0, frame);
+    auto& position = program ? playhead_ : sourcePlayhead_;
+    if (position == requested) return;
+    position = requested;
+    if (program) emit playheadChanged();
+    else emit sourcePlayheadChanged();
+#ifdef MONTADUO_HAS_MEDIA
+    (program ? pendingProgramScrub_ : pendingSourceScrub_) = true;
+    renderPendingScrub();
+#endif
+}
+
+#ifdef MONTADUO_HAS_MEDIA
+void Backend::renderPendingScrub() {
+    if (scrubInFlight_ || !scrubGraph_ || (!pendingProgramScrub_ && !pendingSourceScrub_)) return;
+    const bool program = pendingProgramScrub_ && (!pendingSourceScrub_ || activeMonitor_ == "program");
+    (program ? pendingProgramScrub_ : pendingSourceScrub_) = false;
+    const int frame = program ? playhead_ : sourcePlayhead_;
+    const auto context = scrubContext_;
+    scrubInFlight_ = true;
+    auto* worker = new QFutureWatcher<QImage>(this);
+    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, program] {
+        const auto image = worker->result();
+        worker->deleteLater();
+        scrubInFlight_ = false;
+        if (context == scrubContext_) {
+            publishMonitorFrame(program, image);
+            if (program) framesReady_ = !image.isNull();
+            emit framesChanged();
+        }
+        renderPendingScrub();
+    });
+    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame]() -> QImage {
+        try {
+            if (!graph->engine) {
+                graph->engine = std::make_unique<montaduo::media::Engine>();
+                graph->engine->setMediaMap(graph->paths);
+                graph->engine->setMinFrames(graph->length);
+                graph->programReady = graph->engine->buildGraph(graph->sequence);
+            }
+            int width = 0, height = 0;
+            std::vector<uint8_t> pixels;
+            const bool decoded = program
+                ? graph->programReady && graph->engine->getFrameRgb(frame, width, height, pixels)
+                : !source.empty() && graph->engine->getMediaFrameRgb(source, frame, width, height, pixels);
+            return decoded ? rgbToImage(width, height, pixels) : QImage{};
+        } catch (const std::exception&) {
+            return {};
+        }
+    }));
+}
+#endif
 
 void Backend::activateMonitor(const QString& which) {
     const QString w = (which == "source") ? QStringLiteral("source") : QStringLiteral("program");

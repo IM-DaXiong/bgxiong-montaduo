@@ -8,6 +8,12 @@ Item {
     property string title: "监视器"
     property int playhead: 0
     property bool program: false
+    property int timelineEnd: -1
+    property int sourceEnd: {
+        void backend.selectedAssetId
+        void backend.revision
+        return Math.max(1, backend.sourceDurationFrames() - 1)
+    }
     signal activated()
 
     function tc(frame) {
@@ -20,13 +26,6 @@ Item {
         var hh = Math.floor(tot / 3600)
         function p(n) { return (n < 10 ? "0" : "") + n }
         return p(hh) + ":" + p(mm) + ":" + p(ss) + ":" + p(ff)
-    }
-
-    function duration() {
-        if (root.program) {
-            return Math.max(24, backend.playhead + 48)
-        }
-        return Math.max(24, backend.sourceDurationFrames())
     }
 
     Rectangle {
@@ -120,7 +119,7 @@ Item {
                     objectName: "sourceMarks"
                     anchors.fill: parent
                     z: 0
-                    property int dur: Math.max(1, root.program ? Math.max(root.playhead, 24) : Math.max(1, backend.sourceDurationFrames()))
+                    property int dur: Math.max(1, seek.to)
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width
@@ -157,23 +156,47 @@ Item {
                 Slider {
                     id: seek
                     anchors.fill: parent
+                    objectName: "monitorScrubber"
                     z: 1
                     from: 0
-                    to: Math.max(1, root.program ? Math.max(root.playhead, 24) : Math.max(1, backend.sourceDurationFrames() - 1))
+                    to: root.program ? Math.max(1, root.timelineEnd < 0 ? 24 : root.timelineEnd) : root.sourceEnd
                     value: root.playhead
                     background: Item { }
                     handle: Rectangle {
                         implicitWidth: 10
                         implicitHeight: 10
                         radius: 5
-                        color: backend.displaySkin.accentFill
+                        color: (seek.pressed || scrubMouse.pressed) ? backend.displaySkin.accentHover : backend.displaySkin.accentFill
+                        scale: (seek.pressed || scrubMouse.pressed) ? 1.25 : 1
                         y: Math.round((seek.availableHeight - height) / 2)
                         x: seek.leftPadding + seek.visualPosition * (seek.availableWidth - width)
                     }
-                    onMoved: {
+                    function scrubTo(frame) {
                         root.activated()
-                        if (root.program) backend.setPlayhead(Math.round(value))
-                        else backend.setSourcePlayhead(Math.round(value))
+                        backend.scrubMonitor(root.program, Math.round(frame))
+                    }
+                    onMoved: scrubTo(value)
+                    MouseArea {
+                        id: scrubMouse
+                        objectName: "monitorScrubMouse"
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        preventStealing: true
+                        cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+
+                        function scrubAt(x) {
+                            const handleWidth = seek.handle.width
+                            const span = Math.max(1, seek.availableWidth - handleWidth)
+                            const ratio = Math.max(0, Math.min(1, (x - seek.leftPadding - handleWidth / 2) / span))
+                            seek.scrubTo(seek.from + (seek.to - seek.from) * (seek.mirrored ? 1 - ratio : ratio))
+                        }
+
+                        onPressed: function(mouse) {
+                            seek.forceActiveFocus(Qt.MouseFocusReason)
+                            scrubAt(mouse.x)
+                        }
+                        onPositionChanged: function(mouse) { if (pressed) scrubAt(mouse.x) }
+                        onReleased: function(mouse) { scrubAt(mouse.x) }
                     }
                 }
             }

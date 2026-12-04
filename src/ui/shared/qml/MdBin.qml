@@ -26,12 +26,13 @@ Rectangle {
         required property Item tile
         property point pressPoint
         preventStealing: true
+        hoverEnabled: true
+        cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
 
         onPressed: function(mouse) {
             pressPoint = area.mapToItem(ghost.parent, mouse.x, mouse.y)
             ghost.assetId = tile.assetId
             ghost.label = tile.modelData.alias || ""
-            backend.selectAsset(ghost.assetId)
         }
         onPositionChanged: function(mouse) {
             if (!pressed) return
@@ -44,7 +45,10 @@ Rectangle {
             root.assetDragMoved(area.mapToItem(null, mouse.x, mouse.y), ghost.label)
         }
         onReleased: function(mouse) {
-            if (!ghost.shown) return
+            if (!ghost.shown) {
+                if (containsMouse) backend.selectAsset(tile.assetId)
+                return
+            }
             ghost.shown = false
             root.assetDragFinished(area.mapToItem(null, mouse.x, mouse.y), ghost.assetId, ghost.label)
         }
