@@ -49,17 +49,18 @@ Item {
                 color: backend.displaySkin.mediaMatte
                 radius: 3
                 Image {
+                    id: frame
                     anchors.fill: parent
                     fillMode: Image.PreserveAspectFit
                     asynchronous: false
                     cache: false
-                    visible: backend.framesReady
+                    visible: status === Image.Ready
                     source: root.program ? backend.programFrameUrl : backend.sourceFrameUrl
                 }
                 Text {
                     anchors.centerIn: parent
                     color: backend.displaySkin.mediaText
-                    visible: !backend.framesReady
+                    visible: !frame.visible
                     text: root.program ? "时间线监视器（等待 MLT 帧）" : "原素材监视器（等待 MLT 帧）"
                 }
                 MouseArea { anchors.fill: parent; onClicked: root.activated() }

@@ -216,7 +216,6 @@ private:
     QJsonObject pendingCanvas_;
     QTimer canvasPoll_;
     int canvasPollCount_{0};
-    bool initialCanvasSync_{true};
     int savedCanvasRevision_{-1};
     int canvasMediaEdits_{0};
     int savedCanvasMediaEdits_{0};
@@ -237,11 +236,12 @@ private:
     QImage sourceFrame_;
     QString programUrl_;
     QString sourceUrl_;
-    QString programTemp_;
-    QString sourceTemp_;
+    QTemporaryDir monitorFrames_;
+    quint64 monitorFrameRevision_{0};
     QTimer playTimer_;
     bool exportInProgress_{false};
 #ifdef MONTADUO_HAS_MEDIA
+    bool programGraphReady_{false};
     std::unique_ptr<montaduo::media::Engine> media_;
     std::filesystem::path sourceMedia_;
 #endif

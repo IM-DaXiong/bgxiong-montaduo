@@ -175,6 +175,9 @@ void Backend::rebuildEngine() {
 #ifdef MONTADUO_HAS_MEDIA
     try {
     framesReady_ = false;
+    programGraphReady_ = false;
+    programUrl_.clear();
+    sourceUrl_.clear();
     programFrame_ = {};
     sourceFrame_ = {};
     media_.reset();
@@ -222,11 +225,11 @@ void Backend::rebuildEngine() {
     for (const auto& t : seq.audioTracks)
         for (const auto& c : t.clips) maxFrames = std::max(maxFrames, c.timeline.end);
     if (maxFrames > 0) media_->setMinFrames(maxFrames);
-    if (!media_->buildGraph(seq)) {
+    programGraphReady_ = media_->buildGraph(seq);
+    const bool hasTimelineClips = maxFrames > 0 || std::any_of(seq.audioTracks.begin(), seq.audioTracks.end(),
+        [](const auto& track) { return !track.clips.empty(); });
+    if (!programGraphReady_ && hasTimelineClips)
         refresh(QString::fromStdString(media_->error()));
-        emit framesChanged();
-        return;
-    }
     pullFrames();
     } catch (const std::exception& ex) {
         framesReady_ = false;
@@ -249,7 +252,7 @@ void Backend::pullFrames() {
     }
     int w = 0, h = 0;
     std::vector<uint8_t> rgb;
-    if (media_->getFrameRgb(playhead_, w, h, rgb)) {
+    if (programGraphReady_ && media_->getFrameRgb(playhead_, w, h, rgb)) {
         programFrame_ = rgbToImage(w, h, rgb);
     }
     if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb)) {
@@ -259,18 +262,15 @@ void Backend::pullFrames() {
     } else {
         sourceFrame_ = programFrame_;
     }
-    const auto dir = QDir::temp().filePath("montaduo-monitors");
-    QDir().mkpath(dir);
-    if (!programFrame_.isNull()) {
-        programTemp_ = dir + "/program.png";
-        programFrame_.save(programTemp_, "PNG");
-        programUrl_ = QUrl::fromLocalFile(programTemp_).toString() + "?f=" + QString::number(playhead_);
-    }
-    if (!sourceFrame_.isNull()) {
-        sourceTemp_ = dir + "/source.png";
-        sourceFrame_.save(sourceTemp_, "PNG");
-        sourceUrl_ = QUrl::fromLocalFile(sourceTemp_).toString() + "?s=" + QString::number(sourcePlayhead_);
-    }
+    const auto revision = QString::number(++monitorFrameRevision_);
+    const auto frameUrl = [this, &revision](const QImage& frame, const QString& name) {
+        if (frame.isNull() || !monitorFrames_.isValid()) return QString{};
+        const auto path = monitorFrames_.filePath(name);
+        if (!frame.save(path, "PNG")) return QString{};
+        return QUrl::fromLocalFile(path).toString() + "?frame=" + revision;
+    };
+    programUrl_ = frameUrl(programFrame_, QStringLiteral("program.png"));
+    sourceUrl_ = frameUrl(sourceFrame_, QStringLiteral("source.png"));
     framesReady_ = !programFrame_.isNull();
     emit framesChanged();
     } catch (const std::exception& ex) {
@@ -2251,11 +2251,10 @@ void Backend::readCanvasReply() {
         refresh(QStringLiteral("同步超时，请确认比格熊正在运行"));
         return;
     }
-    const bool initial = std::exchange(initialCanvasSync_, false);
     const auto response = QJsonDocument::fromJson(reply.readAll()).object();
     reply.remove();
     if (response.value("canvas").isNull()) {
-        refresh(initial ? QStringLiteral("就绪") : QStringLiteral("请先在比格熊打开画布"));
+        refresh(QStringLiteral("请先在比格熊打开画布，再点同步画布"));
         return;
     }
     if (response.value("canvas").isObject()) acceptCanvasSnapshot(response.value("canvas").toObject());
@@ -2286,28 +2285,37 @@ void Backend::switchToPendingCanvas() {
     canvasJob_ = true;
     emit canvasWorkflowChanged();
     refresh(QStringLiteral("正在同步画布…"));
-    using Result = std::tuple<CanvasSession, int, QString>;
+    struct Result {
+        CanvasSession session;
+        int count = 0;
+        int availableCurrent = 0;
+        QString firstPlayable;
+        QString error;
+    };
     auto* job = new QFutureWatcher<Result>(this);
     connect(job, &QFutureWatcher<Result>::finished, this, [this, job, same, id, name] {
-        const auto [next, count, error] = job->result();
+        const auto result = job->result();
         job->deleteLater();
         canvasJob_ = false;
         emit canvasWorkflowChanged();
-        if (!error.isEmpty()) {
-            refresh(error);
+        if (!result.error.isEmpty()) {
+            refresh(result.error);
             return;
         }
         if (!same) {
-            activateProject(next);
+            activateProject(result.session);
             savedCanvasRevision_ = revision();
             savedCanvasMediaEdits_ = canvasMediaEdits_;
         }
         liveCanvasId_ = id;
         liveCanvasName_ = name;
         canvasName_ = name;
+        const bool selectPreview = selectedAssetId_.isEmpty() && !result.firstPlayable.isEmpty();
+        if (selectPreview) selectedAssetId_ = result.firstPlayable;
         rebuildEngine();
-        ensureBinThumbs();
-        refresh(QStringLiteral("已同步 %1 个画布版本").arg(count));
+        if (selectPreview) emit selectionChanged();
+        refresh(result.count == 0 ? QStringLiteral("当前画布没有视频")
+            : QStringLiteral("已同步 %1 个版本，%2 条当前视频可用").arg(result.count).arg(result.availableCurrent));
     });
     job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}]() -> Result {
         try {
@@ -2330,10 +2338,24 @@ void Backend::switchToPendingCanvas() {
                     next = registry.openExisting(working);
                 }
             }
-            const auto count = importLiveCanvas(next, snapshot);
-            return {next, count, {}};
+            Result result;
+            result.session = next;
+            result.count = importLiveCanvas(next, snapshot);
+            for (const auto& value : snapshot.value("versions").toArray()) {
+                const auto version = value.toObject();
+                if (!version.value("isCurrent").toBool()) continue;
+                const auto assetId = version.value("assetVersionId").toString();
+                const auto asset = next->store().getAsset(assetId.toStdString());
+                if (!asset || !asset->originalPath || !QFileInfo(QString::fromStdString(*asset->originalPath)).isFile())
+                    continue;
+                ++result.availableCurrent;
+                if (result.firstPlayable.isEmpty()) result.firstPlayable = assetId;
+            }
+            return result;
         } catch (const std::exception& error) {
-            return {{}, 0, QStringLiteral("同步失败：%1").arg(QString::fromUtf8(error.what()))};
+            Result result;
+            result.error = QStringLiteral("同步失败：%1").arg(QString::fromUtf8(error.what()));
+            return result;
         }
     }));
 }
