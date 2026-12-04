@@ -1,0 +1,16 @@
+{
+  "canvasKind": "free",
+  "canvasId": "canvas-free-demo",
+  "episodeId": "ep-01",
+  "versions": [
+    {
+      "assetVersionId": "av-ref-01",
+      "sourceNodeId": "sn-ref-01",
+      "alias": "空镜参考",
+      "isCurrent": true,
+      "keywords": "空镜 逆光",
+      "mood": "空镜",
+      "intent": "转场留白"
+    }
+  ]
+}

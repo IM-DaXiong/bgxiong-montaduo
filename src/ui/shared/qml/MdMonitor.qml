@@ -1,0 +1,235 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import MontaDuo
+
+Item {
+    id: root
+    property string title: "监视器"
+    property int playhead: 0
+    property bool program: false
+    signal activated()
+
+    function tc(frame) {
+        var fps = 24
+        var f = Math.max(0, Math.floor(frame))
+        var ff = f % fps
+        var tot = Math.floor(f / fps)
+        var ss = tot % 60
+        var mm = Math.floor(tot / 60) % 60
+        var hh = Math.floor(tot / 3600)
+        function p(n) { return (n < 10 ? "0" : "") + n }
+        return p(hh) + ":" + p(mm) + ":" + p(ss) + ":" + p(ff)
+    }
+
+    function duration() {
+        if (root.program) {
+            return Math.max(24, backend.playhead + 48)
+        }
+        return Math.max(24, backend.sourceDurationFrames())
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: "transparent"
+        border.width: 0
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 8
+            anchors.rightMargin: 8
+            anchors.topMargin: 6
+            anchors.bottomMargin: 5
+            spacing: 0
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.minimumHeight: 80
+                color: backend.displaySkin.mediaMatte
+                radius: 3
+                Image {
+                    anchors.fill: parent
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: false
+                    cache: false
+                    visible: backend.framesReady
+                    source: root.program ? backend.programFrameUrl : backend.sourceFrameUrl
+                }
+                Text {
+                    anchors.centerIn: parent
+                    color: backend.displaySkin.mediaText
+                    visible: !backend.framesReady
+                    text: root.program ? "时间线监视器（等待 MLT 帧）" : "原素材监视器（等待 MLT 帧）"
+                }
+                MouseArea { anchors.fill: parent; onClicked: root.activated() }
+            }
+
+            Item {
+                objectName: "monitorDeckInfo"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 22
+                Layout.topMargin: 8
+                Layout.bottomMargin: 4
+                Text {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.title
+                    color: backend.displaySkin.text
+                    font.pixelSize: 14
+                    font.weight: Font.Medium
+                }
+                MdButton {
+                    visible: root.program
+                    anchors.right: deckClock.left
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    objectName: "mdButton"
+                    actionId: "preview.audition"
+                    flat: true
+                    text: "试听"
+                    pixelSize: 12
+                    implicitHeight: 22
+                    onClicked: backend.invokeAction("preview.audition")
+                }
+                Text {
+                    id: deckClock
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.tc(root.playhead)
+                    color: backend.displaySkin.accentInk
+                    font.family: "Consolas"
+                    font.pixelSize: 14
+                    font.bold: true
+                }
+            }
+
+            // Shared seek row (same height on both monitors). Source I/O marks
+            // are drawn in the track, not as a second layout row.
+            Item {
+                id: seekRow
+                objectName: "monitorSeek"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 16
+                Layout.topMargin: 4
+                Layout.bottomMargin: 4
+
+                Item {
+                    id: sourceMarks
+                    objectName: "sourceMarks"
+                    anchors.fill: parent
+                    z: 0
+                    property int dur: Math.max(1, root.program ? Math.max(root.playhead, 24) : Math.max(1, backend.sourceDurationFrames()))
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        height: 4
+                        radius: 2
+                        color: backend.displaySkin.seekTrack
+                    }
+                    Rectangle {
+                        visible: !root.program
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 4
+                        radius: 2
+                        width: Math.max(2, ((backend.markOut - backend.markIn) / Math.max(1, sourceMarks.dur)) * parent.width)
+                        x: (backend.markIn / Math.max(1, sourceMarks.dur)) * parent.width
+                        color: backend.displaySkin.accentFill
+                        opacity: 0.35
+                    }
+                    Rectangle {
+                        visible: !root.program
+                        width: 2
+                        height: parent.height
+                        x: (backend.markIn / Math.max(1, sourceMarks.dur)) * parent.width
+                        color: backend.displaySkin.accentFill
+                    }
+                    Rectangle {
+                        visible: !root.program
+                        width: 2
+                        height: parent.height
+                        x: (backend.markOut / Math.max(1, sourceMarks.dur)) * parent.width
+                        color: backend.displaySkin.accentFill
+                    }
+                }
+
+                Slider {
+                    id: seek
+                    anchors.fill: parent
+                    z: 1
+                    from: 0
+                    to: Math.max(1, root.program ? Math.max(root.playhead, 24) : Math.max(1, backend.sourceDurationFrames() - 1))
+                    value: root.playhead
+                    background: Item { }
+                    handle: Rectangle {
+                        implicitWidth: 10
+                        implicitHeight: 10
+                        radius: 5
+                        color: backend.displaySkin.accentFill
+                        y: Math.round((seek.availableHeight - height) / 2)
+                        x: seek.leftPadding + seek.visualPosition * (seek.availableWidth - width)
+                    }
+                    onMoved: {
+                        root.activated()
+                        if (root.program) backend.setPlayhead(Math.round(value))
+                        else backend.setSourcePlayhead(Math.round(value))
+                    }
+                }
+            }
+
+            // Identical 5-slot transport on both sides so prev / play / next line up.
+            // Official metrics (开发规范): row 33px, gap 5px, hit-box 28x28 (play 32x28),
+            // icons 17x17 centered; I/O boxed in the same 28px height. No glyph implicit sizing.
+            Item {
+                id: transportRow
+                objectName: "monitorTransport"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 33
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 5
+                    height: 28
+                    Item {
+                        width: 28
+                        height: 28
+                        MdTransportButton {
+                            anchors.fill: parent
+                            visible: !root.program
+                            kind: "in"
+                            actionId: "source.markIn"
+                            onClicked: { root.activated(); backend.invokeAction("source.markIn") }
+                        }
+                    }
+                    MdTransportButton {
+                        kind: "prev"
+                        actionId: "play.stepBack"
+                        onClicked: { root.activated(); backend.invokeAction("play.stepBack") }
+                    }
+                    MdTransportButton {
+                        kind: "play"
+                        paused: !(backend.playing && backend.activeMonitor === (root.program ? "program" : "source"))
+                        actionId: "play.toggle"
+                        onClicked: { root.activated(); backend.invokeAction("play.toggle") }
+                    }
+                    MdTransportButton {
+                        kind: "next"
+                        actionId: "play.stepForward"
+                        onClicked: { root.activated(); backend.invokeAction("play.stepForward") }
+                    }
+                    Item {
+                        width: 28
+                        height: 28
+                        MdTransportButton {
+                            anchors.fill: parent
+                            visible: !root.program
+                            kind: "out"
+                            actionId: "source.markOut"
+                            onClicked: { root.activated(); backend.invokeAction("source.markOut") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

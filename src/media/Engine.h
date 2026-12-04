@@ -1,0 +1,119 @@
+#pragma once
+#include "domain/Model.h"
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace montaduo::media {
+
+std::filesystem::path defaultMltPrefix();
+
+struct SeekSample {
+    int64_t frame{0};
+    double milliseconds{0};
+};
+
+struct SeekReport {
+    std::string label;  // proxy | source_1080p | source_4k — never mix
+    std::string hardware;
+    bool hot{false};
+    int count{0};
+    double p50Ms{0};
+    double p95Ms{0};
+    double maxMs{0};
+    std::vector<SeekSample> samples;
+};
+
+struct PlayReport {
+    std::string label;
+    std::string hardware;
+    double seconds{0};
+    int targetFps{24};
+    int framesPulled{0};
+    int lateFrames{0};
+    double dropPercent{0};
+    double avErrorFrames{0};
+    bool usedHardwareDecode{false};
+    std::string hwAccelRequested;
+    std::string hwDecodePixFmt;
+    std::string hwDecodeEvidence;
+};
+
+struct AuditionReport {
+    bool deviceOpened{false};
+    bool signalDetected{false};
+    int framesPulled{0};
+    int samplesWritten{0};
+    int peak{0};
+    int durationMs{0};
+    std::string deviceName;
+    std::string notes;
+};
+
+struct ExportReport {
+    std::string outputPath;
+    int width{0};
+    int height{0};
+    int frameCount{0};
+    int sampleRate{0};
+    bool frameIdsMatch{false};
+    bool pulsesMatch{false};
+    std::string notes;
+};
+
+class Engine {
+public:
+    explicit Engine(std::filesystem::path mltPrefix = {});
+    ~Engine();
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    bool ok() const { return ok_; }
+    const std::string& error() const { return error_; }
+
+    void setMediaMap(std::unordered_map<std::string, std::filesystem::path> map) { media_ = std::move(map); }
+    void setMinFrames(int64_t frames);
+    bool buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio = {});
+    bool grabFrame(int64_t frame, const std::filesystem::path& ppmPath);
+    bool getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb);
+    bool getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
+                          int maxW = 0, int maxH = 0);
+    bool getMediaAudioPeaks(const std::filesystem::path& media, int64_t beginFrame, int64_t endFrame, int buckets,
+                            std::vector<float>& peaks);
+    void setHwAccel(std::string name);
+    const std::string& hwAccel() const { return hwAccel_; }
+    const std::string& hwDecodeEvidence() const { return hwEvidence_; }
+    const std::string& hwDecodePixFmt() const { return hwPixFmt_; }
+    bool usedHardwareDecode() const { return usedHardwareDecode_; }
+    int pumpFrames(int count);
+    std::string sampleNvidiaUtilization();
+    SeekReport measureSeek(const std::string& label, int count, uint32_t seed, bool hot, int rounds = 3);
+    PlayReport measurePlayback(const std::string& label, double seconds, int fps);
+    ExportReport exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps);
+    const std::string& graphLog() const { return graphLog_; }
+    bool getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vector<int16_t>& pcm);
+    AuditionReport auditionToSpeakers(int64_t startFrame, int milliseconds);
+
+private:
+    void* profile_{nullptr};
+    void* tractor_{nullptr};
+    bool ok_{false};
+    std::string error_;
+    std::filesystem::path prefix_;
+    std::unordered_map<std::string, std::filesystem::path> media_;
+    int64_t minFrames_{0};
+    bool completeGraph_{false};
+    std::string graphLog_;
+    std::string hwAccel_;
+    bool usedHardwareDecode_{false};
+    std::string hwEvidence_;
+    std::string hwPixFmt_;
+    void applyHwAccelEnvironment();
+    void harvestHwFlag();
+};
+
+std::string detectHardware();
+
+}  // namespace montaduo::media

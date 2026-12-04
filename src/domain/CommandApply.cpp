@@ -1,0 +1,488 @@
+#include "CommandApply.h"
+#include <sstream>
+
+namespace montaduo {
+namespace {
+
+std::string failMsg(const std::string& code, const std::string& detail) { return code + ": " + detail; }
+
+Track* requireTrack(Sequence& seq, const Id& trackId, OperationError& err, int index) {
+    auto* track = findTrack(seq, trackId);
+    if (!track) {
+        err = {index, "track_not_found", failMsg("track_not_found", trackId)};
+        return nullptr;
+    }
+    return track;
+}
+
+Clip* requireClip(Sequence& seq, const Id& clipId, OperationError& err, int index, Track** outTrack = nullptr) {
+    for (auto* tracks : {&seq.videoTracks, &seq.audioTracks}) {
+        for (auto& t : *tracks) {
+            for (auto& c : t.clips) {
+                if (c.clipId == clipId) {
+                    if (outTrack) *outTrack = &t;
+                    return &c;
+                }
+            }
+        }
+    }
+    err = {index, "clip_not_found", failMsg("clip_not_found", clipId)};
+    return nullptr;
+}
+
+bool ensureUnlocked(const Track& track, OperationError& err, int index) {
+    if (track.locked) {
+        err = {index, "track_locked", failMsg("track_locked", track.trackId)};
+        return false;
+    }
+    return true;
+}
+
+bool ensureRange(const HalfOpenRange& range, OperationError& err, int index) {
+    if (!range.valid() || range.empty()) {
+        err = {index, "invalid_range", "interval must be a non-empty half-open range"};
+        return false;
+    }
+    if (range.begin < 0) {
+        err = {index, "invalid_range", "timeline begin must be >= 0"};
+        return false;
+    }
+    return true;
+}
+
+SourceTime advanceSource(const SourceTime& start, int64_t frames, const Rational& projectRate) {
+    // Convert project frames back to source ticks: ticks += frames * tb.den * pr.den / (tb.num * pr.num)
+    SourceTime out = start;
+    const int64_t mid = mulDivRound(frames, start.timeBase.den, start.timeBase.num);
+    out.pts = start.pts + mulDivRound(mid, projectRate.den, projectRate.num);
+    return out;
+}
+
+ApplyOutcome fail(Sequence seq, OperationError err) {
+    ApplyOutcome o;
+    o.ok = false;
+    o.sequence = std::move(seq);
+    o.error = std::move(err);
+    return o;
+}
+
+void pushChange(ApplyOutcome& o, std::string op, Id clipId, std::optional<HalfOpenRange> before,
+                std::optional<HalfOpenRange> after, Id trackId) {
+    o.changes.push_back(AppliedChange{std::move(op), std::move(clipId), std::move(before), std::move(after), std::move(trackId)});
+}
+
+ApplyOutcome applyInsert(Sequence seq, const InsertClip& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    if (!isStableId(cmd.clipId) || !isStableId(cmd.assetVersionId) || !isStableId(cmd.trackId)) {
+        return fail(std::move(o.sequence), {index, "invalid_id", "insert requires stable ids"});
+    }
+    if (findClip(o.sequence, cmd.clipId)) {
+        return fail(std::move(o.sequence), {index, "duplicate_clip", cmd.clipId});
+    }
+    if (!ensureRange(cmd.timeline, o.error, index)) return fail(std::move(o.sequence), o.error);
+    auto* track = requireTrack(o.sequence, cmd.trackId, o.error, index);
+    if (!track) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    if (hasCollision(*track, cmd.timeline)) {
+        return fail(std::move(o.sequence), {index, "collision", "ordinary insert refuses occupied ranges"});
+    }
+    Clip clip;
+    clip.clipId = cmd.clipId;
+    clip.assetVersionId = cmd.assetVersionId;
+    clip.trackId = cmd.trackId;
+    clip.timeline = cmd.timeline;
+    clip.sourceStart = cmd.sourceStart;
+    clip.sourceEnd = cmd.sourceEnd;
+    clip.linkGroupId = cmd.linkGroupId;
+    track->clips.push_back(clip);
+    sortClips(*track);
+    o.newClipIds.push_back(cmd.clipId);
+    pushChange(o, "insertClip", cmd.clipId, std::nullopt, cmd.timeline, cmd.trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyOverwrite(Sequence seq, const OverwriteClip& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    if (!ensureRange(cmd.timeline, o.error, index)) return fail(std::move(o.sequence), o.error);
+    if (!isStableId(cmd.clipId)) return fail(std::move(o.sequence), {index, "invalid_id", "overwrite requires clip id"});
+    auto* track = requireTrack(o.sequence, cmd.trackId, o.error, index);
+    if (!track) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+
+    // Trim or delete existing clips that overlap the overwrite window (explicit overwrite only).
+    std::vector<Clip> kept;
+    kept.reserve(track->clips.size() + 1);
+    for (auto& existing : track->clips) {
+        if (!existing.timeline.overlaps(cmd.timeline)) {
+            kept.push_back(std::move(existing));
+            continue;
+        }
+        const auto before = existing.timeline;
+        // Left remainder
+        if (existing.timeline.begin < cmd.timeline.begin) {
+            Clip left = existing;
+            left.clipId = existing.clipId;  // keep original on the left remainder
+            left.timeline = {existing.timeline.begin, cmd.timeline.begin};
+            left.sourceEnd = advanceSource(existing.sourceStart, left.timeline.duration(), o.sequence.frameRate);
+            pushChange(o, "overwriteTrim", left.clipId, before, left.timeline, track->trackId);
+            kept.push_back(std::move(left));
+            // Right remainder needs a new identity if both sides survive; handled below using a derived id.
+            existing.sourceStart = advanceSource(existing.sourceStart, cmd.timeline.begin - before.begin, o.sequence.frameRate);
+        }
+        // Right remainder
+        if (existing.timeline.end > cmd.timeline.end) {
+            Clip right = existing;
+            const auto overlapStart = std::max(existing.timeline.begin, cmd.timeline.begin);
+            const auto cutFrames = cmd.timeline.end - existing.timeline.begin;
+            if (existing.timeline.begin < cmd.timeline.begin) {
+                // left remainder kept the original id; right gets a deterministic suffix
+                right.clipId = existing.clipId + "#r" + std::to_string(cmd.timeline.end);
+                o.newClipIds.push_back(right.clipId);
+            }
+            right.timeline = {cmd.timeline.end, existing.timeline.end};
+            right.sourceStart = advanceSource(existing.sourceStart, cmd.timeline.end - before.begin, o.sequence.frameRate);
+            pushChange(o, "overwriteTrimRight", right.clipId, before, right.timeline, track->trackId);
+            kept.push_back(std::move(right));
+            (void)overlapStart;
+            (void)cutFrames;
+        } else if (existing.timeline.begin >= cmd.timeline.begin) {
+            pushChange(o, "overwriteDelete", existing.clipId, before, std::nullopt, track->trackId);
+        }
+    }
+    if (findClip(o.sequence, cmd.clipId) && std::none_of(kept.begin(), kept.end(), [&](const Clip& c) { return c.clipId == cmd.clipId; })) {
+        // original was fully overwritten; id can be reused
+    } else if (std::any_of(kept.begin(), kept.end(), [&](const Clip& c) { return c.clipId == cmd.clipId; })) {
+        return fail(std::move(o.sequence), {index, "duplicate_clip", cmd.clipId});
+    }
+    Clip clip;
+    clip.clipId = cmd.clipId;
+    clip.assetVersionId = cmd.assetVersionId;
+    clip.trackId = cmd.trackId;
+    clip.timeline = cmd.timeline;
+    clip.sourceStart = cmd.sourceStart;
+    clip.sourceEnd = cmd.sourceEnd;
+    clip.linkGroupId = cmd.linkGroupId;
+    kept.push_back(std::move(clip));
+    track->clips = std::move(kept);
+    sortClips(*track);
+    o.newClipIds.push_back(cmd.clipId);
+    pushChange(o, "overwriteClip", cmd.clipId, std::nullopt, cmd.timeline, cmd.trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyReplace(Sequence seq, const ReplaceClip& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* track = nullptr;
+    auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
+    if (!clip) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    const auto before = clip->timeline;
+    // Keep landing, length, transform and independent audio; only swap the version and source window.
+    const auto duration = clip->timeline.duration();
+    clip->assetVersionId = cmd.assetVersionId;
+    clip->sourceStart = cmd.sourceStart;
+    clip->sourceEnd = cmd.sourceEnd;
+    const auto srcDurTicks = cmd.sourceEnd.pts - cmd.sourceStart.pts;
+    if (srcDurTicks <= 0) {
+        return fail(std::move(o.sequence), {index, "insufficient_source", "replacement source range is empty"});
+    }
+    (void)duration;
+    pushChange(o, "replaceClip", cmd.clipId, before, clip->timeline, clip->trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyMove(Sequence seq, const MoveClip& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* from = nullptr;
+    auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &from);
+    if (!clip) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*from, o.error, index)) return fail(std::move(o.sequence), o.error);
+    auto* to = requireTrack(o.sequence, cmd.toTrackId, o.error, index);
+    if (!to) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*to, o.error, index)) return fail(std::move(o.sequence), o.error);
+    if (from->kind != to->kind) {
+        return fail(std::move(o.sequence), {index, "incompatible_track", "cannot move a clip to a different media kind"});
+    }
+    const auto duration = clip->timeline.duration();
+    HalfOpenRange dest{cmd.toBegin, cmd.toBegin + duration};
+    if (!ensureRange(dest, o.error, index)) return fail(std::move(o.sequence), o.error);
+    if (hasCollision(*to, dest, cmd.clipId)) {
+        return fail(std::move(o.sequence), {index, "collision", "move refuses occupied destination"});
+    }
+    const auto before = clip->timeline;
+    Clip moved = *clip;
+    moved.trackId = cmd.toTrackId;
+    moved.timeline = dest;
+    from->clips.erase(std::remove_if(from->clips.begin(), from->clips.end(),
+                                     [&](const Clip& c) { return c.clipId == cmd.clipId; }),
+                      from->clips.end());
+    to->clips.push_back(std::move(moved));
+    sortClips(*from);
+    sortClips(*to);
+    pushChange(o, "moveClip", cmd.clipId, before, dest, cmd.toTrackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applySplit(Sequence seq, const SplitClip& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* track = nullptr;
+    auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
+    if (!clip) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    if (!clip->timeline.contains(cmd.atTimelineFrame)) {
+        return fail(std::move(o.sequence), {index, "split_out_of_range", "split point must lie inside the clip"});
+    }
+    if (cmd.atTimelineFrame == clip->timeline.begin) {
+        return fail(std::move(o.sequence), {index, "split_out_of_range", "split point must be strictly inside the clip"});
+    }
+    if (!isStableId(cmd.rightClipId) || cmd.rightClipId == cmd.clipId) {
+        return fail(std::move(o.sequence), {index, "invalid_id", "split requires a distinct right clip id"});
+    }
+    if (findClip(o.sequence, cmd.rightClipId)) {
+        return fail(std::move(o.sequence), {index, "duplicate_clip", cmd.rightClipId});
+    }
+    const auto before = clip->timeline;
+    const auto offset = cmd.atTimelineFrame - clip->timeline.begin;
+    Clip right = *clip;
+    right.clipId = cmd.rightClipId;
+    right.timeline = {cmd.atTimelineFrame, clip->timeline.end};
+    right.sourceStart = advanceSource(clip->sourceStart, offset, o.sequence.frameRate);
+    clip->timeline.end = cmd.atTimelineFrame;
+    clip->sourceEnd = right.sourceStart;
+    track->clips.push_back(right);
+    sortClips(*track);
+    o.newClipIds.push_back(cmd.rightClipId);
+    pushChange(o, "splitClip", cmd.clipId, before, clip->timeline, track->trackId);
+    pushChange(o, "splitClip", cmd.rightClipId, before, right.timeline, track->trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyTrim(Sequence seq, const TrimClip& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* track = nullptr;
+    auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
+    if (!clip) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    if (!ensureRange(cmd.newTimeline, o.error, index)) return fail(std::move(o.sequence), o.error);
+    if (hasCollision(*track, cmd.newTimeline, cmd.clipId)) {
+        return fail(std::move(o.sequence), {index, "collision", "trim refuses occupied ranges"});
+    }
+    const auto before = clip->timeline;
+    clip->timeline = cmd.newTimeline;
+    clip->sourceStart = cmd.newSourceStart;
+    clip->sourceEnd = cmd.newSourceEnd;
+    sortClips(*track);
+    pushChange(o, "trimClip", cmd.clipId, before, clip->timeline, track->trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyDelete(Sequence seq, const DeleteClip& cmd, int index, bool ripple) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* track = nullptr;
+    auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
+    if (!clip) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    const auto before = clip->timeline;
+    const auto begin = clip->timeline.begin;
+    const auto duration = clip->timeline.duration();
+    const auto id = clip->clipId;
+    const auto trackId = track->trackId;
+    track->clips.erase(std::remove_if(track->clips.begin(), track->clips.end(),
+                                      [&](const Clip& c) { return c.clipId == id; }),
+                       track->clips.end());
+    pushChange(o, ripple ? "rippleDeleteClip" : "deleteClip", id, before, std::nullopt, trackId);
+    if (ripple) {
+        // First-release ripple only affects the selected unlocked target track.
+        for (auto& c : track->clips) {
+            if (c.timeline.begin >= begin) {
+                const auto b = c.timeline;
+                c.timeline.begin -= duration;
+                c.timeline.end -= duration;
+                pushChange(o, "rippleShift", c.clipId, b, c.timeline, trackId);
+            }
+        }
+    }
+    sortClips(*track);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applySetTransform(Sequence seq, const SetTransform& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* track = nullptr;
+    auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
+    if (!clip) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    clip->transform = cmd.transform;
+    pushChange(o, "setTransform", cmd.clipId, clip->timeline, clip->timeline, track->trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applySetAudio(Sequence seq, const SetAudioParams& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* track = nullptr;
+    auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
+    if (!clip) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    clip->audio = cmd.audio;
+    pushChange(o, "setAudioParams", cmd.clipId, clip->timeline, clip->timeline, track->trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyLock(Sequence seq, const SetTrackLock& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    auto* track = requireTrack(o.sequence, cmd.trackId, o.error, index);
+    if (!track) return fail(std::move(o.sequence), o.error);
+    track->locked = cmd.locked;
+    pushChange(o, "setTrackLock", {}, std::nullopt, std::nullopt, cmd.trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyMute(Sequence seq, const SetTrackMute& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    auto* track = requireTrack(o.sequence, cmd.trackId, o.error, index);
+    if (!track) return fail(std::move(o.sequence), o.error);
+    track->muted = cmd.muted;
+    pushChange(o, "setTrackMute", {}, std::nullopt, std::nullopt, cmd.trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyGain(Sequence seq, const SetTrackGain& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    auto* track = requireTrack(o.sequence, cmd.trackId, o.error, index);
+    if (!track) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    track->gainDb = cmd.gainDb;
+    pushChange(o, "setTrackGain", {}, std::nullopt, std::nullopt, cmd.trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyAddTrack(Sequence seq, const AddTrack& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    if (!isStableId(cmd.trackId)) {
+        return fail(std::move(o.sequence), {index, "invalid_id", "addTrack requires a stable trackId"});
+    }
+    if (findTrack(o.sequence, cmd.trackId)) {
+        return fail(std::move(o.sequence), {index, "duplicate_track", cmd.trackId});
+    }
+    Track track;
+    track.trackId = cmd.trackId;
+    track.kind = cmd.kind;
+    auto& dest = cmd.kind == TrackKind::Audio ? o.sequence.audioTracks : o.sequence.videoTracks;
+    track.index = cmd.index >= 0 ? cmd.index : static_cast<int>(dest.size());
+    dest.push_back(std::move(track));
+    pushChange(o, "addTrack", {}, std::nullopt, std::nullopt, cmd.trackId);
+    o.ok = true;
+    return o;
+}
+
+ApplyOutcome applyUnlink(Sequence seq, const UnlinkClip& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* track = nullptr;
+    auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
+    if (!clip) return fail(std::move(o.sequence), o.error);
+    if (!clip->linkGroupId) {
+        o.ok = true;
+        return o;
+    }
+    const auto group = *clip->linkGroupId;
+    int n = 0;
+    auto clear = [&](std::vector<Track>& tracks) {
+        for (auto& t : tracks) {
+            if (t.locked) continue;
+            for (auto& c : t.clips) {
+                if (c.linkGroupId && *c.linkGroupId == group) {
+                    c.linkGroupId.reset();
+                    ++n;
+                    pushChange(o, "unlinkClip", c.clipId, c.timeline, c.timeline, t.trackId);
+                }
+            }
+        }
+    };
+    clear(o.sequence.videoTracks);
+    clear(o.sequence.audioTracks);
+    if (n == 0) {
+        return fail(std::move(o.sequence), {index, "track_locked", "linked clips are on locked tracks"});
+    }
+    o.ok = true;
+    return o;
+}
+
+}  // namespace
+
+ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) {
+    return std::visit(
+        [&](const auto& cmd) -> ApplyOutcome {
+            using T = std::decay_t<decltype(cmd)>;
+            if constexpr (std::is_same_v<T, InsertClip>) return applyInsert(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, OverwriteClip>) return applyOverwrite(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, ReplaceClip>) return applyReplace(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, MoveClip>) return applyMove(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, SplitClip>) return applySplit(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, TrimClip>) return applyTrim(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, DeleteClip>) return applyDelete(std::move(sequence), cmd, index, false);
+            else if constexpr (std::is_same_v<T, RippleDeleteClip>)
+                return applyDelete(std::move(sequence), DeleteClip{cmd.clipId}, index, true);
+            else if constexpr (std::is_same_v<T, SetTransform>) return applySetTransform(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, SetAudioParams>) return applySetAudio(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, SetTrackLock>) return applyLock(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, SetTrackMute>) return applyMute(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, SetTrackGain>) return applyGain(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, AddTrack>) return applyAddTrack(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, UnlinkClip>) return applyUnlink(std::move(sequence), cmd, index);
+            else {
+                ApplyOutcome o;
+                o.ok = false;
+                o.sequence = std::move(sequence);
+                o.error = {index, "unsupported", "unknown command"};
+                return o;
+            }
+        },
+        command);
+}
+
+ApplyOutcome applyBatch(Sequence sequence, const std::vector<Command>& operations) {
+    ApplyOutcome all;
+    all.ok = true;
+    all.sequence = std::move(sequence);
+    for (int i = 0; i < static_cast<int>(operations.size()); ++i) {
+        auto step = applyCommand(all.sequence, operations[i], i);
+        if (!step.ok) {
+            step.changes.clear();
+            step.newClipIds.clear();
+            // Caller discards `step.sequence` and keeps the pre-batch snapshot.
+            return step;
+        }
+        all.sequence = std::move(step.sequence);
+        all.changes.insert(all.changes.end(), step.changes.begin(), step.changes.end());
+        all.newClipIds.insert(all.newClipIds.end(), step.newClipIds.begin(), step.newClipIds.end());
+    }
+    return all;
+}
+
+}  // namespace montaduo

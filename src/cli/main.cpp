@@ -1,0 +1,302 @@
+#include "application/Session.h"
+#include "domain/CommandApply.h"
+#include "project/JsonCodec.h"
+#include "project/SearchNormalize.h"
+#include "common/PathUtf8.h"
+#ifdef MONTADUO_HAS_MEDIA
+#include "media/CutWriteback.h"
+#include "media/Engine.h"
+#endif
+#include <fstream>
+#include <sstream>
+#include <iostream>
+#include <nlohmann/json.hpp>
+
+using montaduo::application::SessionRegistry;
+using Json = nlohmann::json;
+
+static int fail(const std::string& code, const std::string& message, int status = 2) {
+    Json j = {{"ok", false}, {"code", code}, {"message", message}};
+    std::cout << j.dump() << "\n";
+    return status;
+}
+
+static std::string slurp(const std::string& path) {
+    if (path == "-") {
+        std::ostringstream os;
+        os << std::cin.rdbuf();
+        return os.str();
+    }
+    std::ifstream in(montaduo::pathFromUtf8(path), std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read " + path);
+    std::ostringstream os;
+    os << in.rdbuf();
+    return os.str();
+}
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
+#include <vector>
+static std::vector<std::string> utf8Args;
+static std::vector<char*> utf8Argv;
+static int makeUtf8Argv(char** argvFallback, char*** outArgv) {
+    int wargc = 0;
+    wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv) { *outArgv = argvFallback; return 0; }
+    utf8Args.resize(static_cast<size_t>(wargc));
+    utf8Argv.resize(static_cast<size_t>(wargc));
+    for (int i = 0; i < wargc; ++i) {
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string& slot = utf8Args[static_cast<size_t>(i)];
+        slot.assign(needed > 0 ? static_cast<size_t>(needed - 1) : 0, static_cast<char>(0));
+        if (needed > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, slot.data(), needed, nullptr, nullptr);
+        utf8Argv[static_cast<size_t>(i)] = slot.data();
+    }
+    LocalFree(wargv);
+    *outArgv = utf8Argv.data();
+    return wargc;
+}
+#endif
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    const int utf8Argc = makeUtf8Argv(argv, &argv);
+    if (utf8Argc > 0) argc = utf8Argc;
+#endif
+
+    try {
+        if (argc < 2) {
+            std::cerr << "montaduo-cli create|open|status|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|collect|relink|import-canvas|seed-index|detect-cuts|apply-cuts|list-analysis\n";
+            return 1;
+        }
+        const std::string cmd = argv[1];
+        auto require = [&](int n, const std::string& usage) {
+            if (argc < n) throw std::runtime_error(usage);
+        };
+#ifdef MONTADUO_HAS_MEDIA
+        if (cmd == "export-snapshot") {
+            require(4, "export-snapshot <snapshot.json|-> <output.mp4>");
+            const auto snapshot = Json::parse(slurp(argv[2]));
+            const auto sequence = montaduo::sequenceFromJson(snapshot.at("sequence"));
+            std::unordered_map<montaduo::Id, std::filesystem::path> media;
+            for (const auto& [id, file] : snapshot.at("media").items())
+                media.emplace(id, montaduo::pathFromUtf8(file.get<std::string>()));
+            int64_t frames = 0;
+            const auto count = [&](const auto& tracks) {
+                for (const auto& track : tracks)
+                    for (const auto& clip : track.clips)
+                        if (clip.enabled) frames = std::max(frames, clip.timeline.end);
+            };
+            count(sequence.videoTracks);
+            count(sequence.audioTracks);
+            if (frames <= 0) return fail("empty_timeline", "The timeline is empty");
+            montaduo::media::Engine engine;
+            engine.setMediaMap(std::move(media));
+            if (!engine.ok() || !engine.buildGraph(sequence)) return fail("media_graph", engine.error());
+            const auto destination = std::filesystem::absolute(montaduo::pathFromUtf8(argv[3]));
+            const auto report = engine.exportRange(destination, 0, frames, static_cast<int>(sequence.frameRate.toDouble()));
+            if (report.frameCount <= 0) return fail("export", report.notes);
+            std::cout << Json({{"ok", true}, {"frames", report.frameCount}, {"revision", sequence.revision}}).dump() << "\n";
+            return 0;
+        }
+#endif
+        if (cmd == "create") {
+            require(4, "create <dir> <projectId> [name] [rateNum] [rateDen]");
+            const auto name = argc > 4 ? argv[4] : "Untitled";
+            montaduo::Rational rate{24, 1};
+            if (argc > 6) rate = montaduo::Rational::reduced(std::stoll(argv[5]), std::stoll(argv[6]));
+            auto session = SessionRegistry::instance().create(argv[2], argv[3], name, rate);
+            Json out = {{"ok", true},
+                        {"projectId", session->projectId()},
+                        {"path", session->root().string()},
+                        {"revision", session->store().currentRevision()},
+                        {"sequences", session->store().sequenceIds()}};
+            std::cout << out.dump() << "\n";
+            return 0;
+        }
+        require(3, cmd + " <dir> ...");
+        auto session = SessionRegistry::instance().openExisting(argv[2]);
+        auto& store = session->store();
+        if (cmd == "open" || cmd == "status") {
+            Json out = {{"ok", true},
+                        {"projectId", session->projectId()},
+                        {"path", session->root().string()},
+                        {"revision", store.currentRevision()},
+                        {"sequences", store.sequenceIds()}};
+            std::cout << out.dump() << "\n";
+            return 0;
+        }
+        if (cmd == "dump-sequence") {
+            const std::string seqId = argc > 3 ? argv[3] : "seq-1";
+            Json out = {{"ok", true}, {"sequence", montaduo::toJson(store.loadSequence(seqId))}};
+            std::cout << out.dump() << "\n";
+            return 0;
+        }
+        if (cmd == "preview" || cmd == "commit") {
+            require(4, cmd + " <dir> <batch.json|->");
+            const auto batch = montaduo::batchFromJson(Json::parse(slurp(argv[3])));
+            if (cmd == "preview") {
+                const auto result = store.preview(batch);
+                Json out = {{"ok", result.ok}, {"revision", result.unchangedRevision}};
+                if (result.error)
+                    out["error"] = {{"index", result.error->index},
+                                    {"code", result.error->code},
+                                    {"message", result.error->message}};
+                Json changes = Json::array();
+                for (const auto& c : result.changes) changes.push_back(montaduo::changeToJson(c));
+                out["changes"] = changes;
+                std::cout << out.dump() << "\n";
+                return result.ok ? 0 : 3;
+            }
+            const auto result = store.commit(batch);
+            Json out = {{"ok", result.ok},
+                        {"revision", result.newRevision},
+                        {"receiptId", result.receiptId},
+                        {"undoToken", result.undoToken},
+                        {"newClipIds", result.newClipIds}};
+            if (result.error)
+                out["error"] = {{"index", result.error->index},
+                                {"code", result.error->code},
+                                {"message", result.error->message}};
+            if (result.conflictCode) out["conflictCode"] = *result.conflictCode;
+            Json changes = Json::array();
+            for (const auto& c : result.changes) changes.push_back(montaduo::changeToJson(c));
+            out["changes"] = changes;
+            std::cout << out.dump() << "\n";
+            return result.ok ? 0 : 3;
+        }
+        if (cmd == "undo" || cmd == "redo") {
+            require(5, cmd + " <dir> <token> <requestId>");
+            const auto result = cmd == "undo" ? store.undo(argv[3], argv[4]) : store.redo(argv[3], argv[4]);
+            Json out = {{"ok", result.ok}, {"revision", result.newRevision}, {"receiptId", result.receiptId}};
+            if (result.error)
+                out["error"] = {{"code", result.error->code}, {"message", result.error->message}};
+            std::cout << out.dump() << "\n";
+            return result.ok ? 0 : 3;
+        }
+        if (cmd == "import-asset") {
+            require(6, "import-asset <dir> <assetVersionId> <alias> <mediaPath> [jsonMeta]");
+            montaduo::project::AssetVersionRecord rec;
+            rec.assetVersionId = argv[3];
+            rec.alias = argv[4];
+            rec.originalPath = std::filesystem::absolute(argv[5]).string();
+            rec.mediaObjectId = "media-" + rec.assetVersionId;
+            if (argc > 6) {
+                const std::string metaSrc = argv[6];
+                auto meta = Json::parse((!metaSrc.empty() && metaSrc.front() == '{') ? metaSrc : slurp(argv[6]));
+                if (meta.contains("keywords")) rec.keywords = meta["keywords"].get<std::string>();
+                if (meta.contains("mood")) rec.mood = meta["mood"].get<std::string>();
+                if (meta.contains("characters")) rec.characters = meta["characters"].get<std::string>();
+                if (meta.contains("intent")) rec.intent = meta["intent"].get<std::string>();
+                if (meta.contains("prompt")) rec.prompt = meta["prompt"].get<std::string>();
+                if (meta.contains("isCurrent")) rec.isCurrent = meta["isCurrent"].get<bool>();
+                if (meta.contains("sourceNodeId")) rec.sourceNodeId = meta["sourceNodeId"].get<std::string>();
+            }
+            if (std::filesystem::exists(*rec.originalPath)) rec.byteSize = static_cast<int64_t>(std::filesystem::file_size(*rec.originalPath));
+            store.upsertAsset(rec);
+            Json out = {{"ok", true}, {"assetVersionId", rec.assetVersionId}};
+            std::cout << out.dump() << "\n";
+            return 0;
+        }
+        if (cmd == "search") {
+            require(4, "search <dir> <text> [scope] [limit]");
+            montaduo::project::SearchQuery q;
+            q.text = argv[3];
+            if (argc > 4) q.scope = argv[4];
+            if (argc > 5) q.limit = std::stoi(argv[5]);
+            Json arr = Json::array();
+            for (const auto& hit : store.search(q)) {
+                arr.push_back({{"assetVersionId", hit.assetVersionId},
+                               {"alias", hit.alias},
+                               {"fields", hit.fields},
+                               {"shotIndex", hit.shotIndex}});
+            }
+            std::cout << Json({{"ok", true}, {"hits", arr}}).dump() << "\n";
+            return 0;
+        }
+        if (cmd == "save-as") {
+            require(4, "save-as <dir> <destDir>");
+            const auto beforeRoot = store.root();
+            const auto beforeRev = store.currentRevision();
+            store.saveAs(argv[3]);
+            Json out = {{"ok", true},
+                        {"originalPath", beforeRoot.string()},
+                        {"originalRevision", beforeRev},
+                        {"destination", std::filesystem::absolute(argv[3]).string()},
+                        {"originalRevisionAfter", store.currentRevision()},
+                        {"originalUnchanged", store.currentRevision() == beforeRev}};
+            std::cout << out.dump() << "\n";
+            return 0;
+        }
+        if (cmd == "collect") {
+            const int n = store.collectMedia();
+            std::cout << Json({{"ok", true}, {"collected", n}}).dump() << "\n";
+            return 0;
+        }
+        if (cmd == "relink") {
+            require(4, "relink <dir> <searchRoot>");
+            const int n = store.relinkByHash(argv[3]);
+            std::cout << Json({{"ok", true}, {"relinked", n}}).dump() << "\n";
+            return 0;
+        }
+        if (cmd == "import-canvas") {
+            require(4, "import-canvas <dir> <snapshot.json>");
+            const int n = store.importCanvas(Json::parse(slurp(argv[3])));
+            std::cout << Json({{"ok", true}, {"imported", n}}).dump() << "\n";
+            return 0;
+        }
+        if (cmd == "seed-index") {
+            require(4, "seed-index <dir> <count> [prefix]");
+            const int count = std::stoi(argv[3]);
+            const std::string prefix = argc > 4 ? argv[4] : "av-";
+            const int n = store.seedIndex(count, prefix);
+            std::cout << Json({{"ok", true}, {"seeded", n}}).dump() << "\n";
+            return 0;
+        }
+#ifdef MONTADUO_HAS_MEDIA
+        if (cmd == "detect-cuts") {
+            require(4, "detect-cuts <dir> <assetVersionId> [threshold]");
+            const double threshold = argc > 4 ? std::stod(argv[4]) : 0.35;
+            const auto out = montaduo::media::detectCutsForAsset(store, argv[3], threshold);
+            std::cout << out.dump() << "\n";
+            return out.value("ok", false) ? 0 : 3;
+        }
+        if (cmd == "apply-cuts") {
+            require(5, "apply-cuts <dir> <analysisId> <preview|commit> [sequenceId] [requestId] [candidateIdsComma]");
+            const std::string mode = argv[4];
+            const std::string sequenceId = argc > 5 ? argv[5] : "seq-1";
+            const std::string requestId = argc > 6 ? argv[6] : "";
+            std::vector<std::string> ids;
+            if (argc > 7 && argv[7][0] != '\0' && std::string(argv[7]) != "all") {
+                std::stringstream ss(argv[7]);
+                std::string item;
+                while (std::getline(ss, item, ',')) if (!item.empty()) ids.push_back(item);
+            }
+            const auto out = montaduo::media::applyPersistedCuts(store, argv[3], mode, sequenceId, requestId, ids);
+            std::cout << out.dump() << "\n";
+            return out.value("ok", false) ? 0 : 3;
+        }
+        if (cmd == "list-analysis") {
+            const std::string asset = argc > 3 ? argv[3] : "";
+            const std::string kind = argc > 4 ? argv[4] : "";
+            Json arr = Json::array();
+            for (const auto& row : store.listAnalysis(asset, kind)) arr.push_back(montaduo::media::analysisToJson(row));
+            std::cout << Json({{"ok", true}, {"rows", arr}}).dump() << "\n";
+            return 0;
+        }
+#endif
+        return fail("unknown_command", cmd, 1);
+
+
+    } catch (const std::exception& ex) {
+        return fail("exception", ex.what());
+    }
+}

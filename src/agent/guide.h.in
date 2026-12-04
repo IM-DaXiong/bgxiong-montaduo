@@ -1,0 +1,2 @@
+#pragma once
+inline constexpr char connectionGuide[] = R"MD_GUIDE(@guide_text@)MD_GUIDE";

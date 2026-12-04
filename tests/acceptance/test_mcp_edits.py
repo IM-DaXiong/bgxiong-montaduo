@@ -1,0 +1,97 @@
+"""Drive MCP stdio write tools against the same ProjectStore used by the CLI."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-mcp")
+CLI = Path(sys.argv[2] if len(sys.argv) > 2 else "montaduo-cli")
+TB = {"num": 1, "den": 24}
+
+
+def rpc(messages):
+    proc = subprocess.run(
+        [str(MCP)],
+        input="\n".join(json.dumps(dict(jsonrpc="2.0", **m)) for m in messages) + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"mcp exit={proc.returncode} stderr={proc.stderr} stdout={proc.stdout}")
+    return [json.loads(s) for s in proc.stdout.splitlines() if s.strip()]
+
+
+def payload(reply):
+    return json.loads(reply["result"]["content"][0]["text"])
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="montaduo-mcp-") as raw:
+        root = Path(raw)
+        proj = root / "proj"
+        media = root / "dummy.bin"
+        media.write_bytes(b"montaduo-mcp-dummy")
+        insert = {
+            "requestId": "mcp-ins",
+            "projectId": "mcp-p1",
+            "sequenceId": "seq-1",
+            "expectedRevision": 0,
+            "operations": [{
+                "op": "insertClip",
+                "trackId": "V1",
+                "clipId": "clip-m",
+                "assetVersionId": "av-1",
+                "timeline": {"begin": 0, "end": 96},
+                "sourceStart": {"pts": 0, "timeBase": TB},
+                "sourceEnd": {"pts": 96, "timeBase": TB},
+            }],
+        }
+        split = {
+            "requestId": "mcp-split",
+            "projectId": "mcp-p1",
+            "sequenceId": "seq-1",
+            "expectedRevision": 1,
+            "operations": [{"op": "splitClip", "clipId": "clip-m", "atTimelineFrame": 48, "rightClipId": "clip-m-b"}],
+        }
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                                                         "clientInfo": {"name": "mcp-edits", "version": "1"}}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/list"},
+            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_connection_status", "arguments": {}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_create_project",
+                                                         "arguments": {"path": str(proj), "projectId": "mcp-p1", "name": "MCP"}}},
+            {"id": 5, "method": "tools/call", "params": {"name": "montaduo_import_asset",
+                                                         "arguments": {"assetVersionId": "av-1", "alias": "clip",
+                                                                       "mediaPath": str(media), "keywords": "test"}}},
+            {"id": 6, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": insert}}},
+            {"id": 7, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": split}}},
+            {"id": 8, "method": "tools/call", "params": {"name": "montaduo_dump_sequence", "arguments": {"sequenceId": "seq-1"}}},
+        ]
+        replies = rpc(messages)
+        by_id = {r["id"]: r for r in replies}
+        names = [t["name"] for t in by_id[2]["result"]["tools"]]
+        assert names[0] == "montaduo_connection_status" and "montaduo_commit_edit" in names, names
+        created = payload(by_id[4])
+        assert created["ok"] and created["projectId"] == "mcp-p1", created
+        committed = payload(by_id[6])
+        assert committed["ok"] and committed["revision"] == 1, committed
+        split_result = payload(by_id[7])
+        assert split_result["ok"] and split_result["revision"] == 2, split_result
+        dumped = payload(by_id[8])
+        clips = [c for key in ("videoTracks", "audioTracks") for t in dumped["sequence"][key] for c in t.get("clips", [])]
+        assert len(clips) == 2, dumped
+        cli = subprocess.run([str(CLI), "open", str(proj)], capture_output=True, text=True, encoding="utf-8", timeout=15)
+        assert cli.returncode == 0, cli.stderr
+        status = json.loads(cli.stdout.strip().splitlines()[-1])
+        assert status["revision"] == 2 and status["projectId"] == "mcp-p1", status
+        print("PASS: MCP write tools share ProjectStore with CLI; split visible after reopen")
+
+
+if __name__ == "__main__":
+    main()

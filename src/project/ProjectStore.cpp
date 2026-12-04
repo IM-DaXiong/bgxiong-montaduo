@@ -1,0 +1,1131 @@
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include "Sha256.h"
+#include "common/PathUtf8.h"
+#include <cstdlib>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "ProjectStore.h"
+#include "Schema.h"
+#include "SearchNormalize.h"
+#include <chrono>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
+namespace montaduo::project {
+namespace {
+
+std::string nowIso() {
+    const auto now = std::chrono::system_clock::now();
+    const auto t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#if defined(_WIN32)
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    std::ostringstream os;
+    os << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
+    return os.str();
+}
+
+std::string defaultTracksSql(const std::string& sequenceId) {
+    // Two video tracks (top-to-bottom) and three audio tracks: matches the P0 graph shape.
+    return
+        "INSERT INTO track(track_id,sequence_id,kind,track_index,locked,muted,gain_db) VALUES"
+        "('V1','" + sequenceId + "','video',0,0,0,0),"
+        "('V2','" + sequenceId + "','video',1,0,0,0),"
+        "('A1','" + sequenceId + "','audio',0,0,0,0),"
+        "('A2','" + sequenceId + "','audio',1,0,0,0),"
+        "('A3','" + sequenceId + "','audio',2,0,0,0);";
+}
+
+nlohmann::json receiptJson(const CommitResult& result, const EditBatch& batch) {
+    nlohmann::json changes = nlohmann::json::array();
+    for (const auto& c : result.changes) changes.push_back(changeToJson(c));
+    return {{"receiptId", result.receiptId},
+            {"requestId", batch.requestId},
+            {"projectId", batch.projectId},
+            {"sequenceId", batch.sequenceId},
+            {"revision", result.newRevision},
+            {"undoToken", result.undoToken},
+            {"newClipIds", result.newClipIds},
+            {"changes", changes}};
+}
+
+}  // namespace
+
+
+void ensureHistory(sqlite3* db) {
+    check(sqlite3_exec(db,
+                       "CREATE TABLE IF NOT EXISTS history_stack ("
+                       "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                       "kind TEXT NOT NULL,"
+                       "revision INTEGER NOT NULL,"
+                       "snapshot_json TEXT NOT NULL,"
+                       "request_id TEXT);",
+                       nullptr, nullptr, nullptr),
+          db, "history_stack schema");
+}
+
+void persistHistory(sqlite3* db, const std::vector<UndoState>& undo, const std::vector<UndoState>& redo) {
+    ensureHistory(db);
+    check(sqlite3_exec(db, "DELETE FROM history_stack;", nullptr, nullptr, nullptr), db, "clear history_stack");
+    auto insertAll = [&](const char* kind, const std::vector<UndoState>& items) {
+        for (const auto& state : items) {
+            auto stmt = prepare(db, "INSERT INTO history_stack(kind,revision,snapshot_json,request_id) VALUES(?,?,?,?)");
+            bindText(stmt.get(), 1, kind);
+            bindInt64(stmt.get(), 2, state.revision);
+            bindText(stmt.get(), 3, state.snapshotJson);
+            bindText(stmt.get(), 4, state.requestId);
+            check(sqlite3_step(stmt.get()), db, "insert history");
+        }
+    };
+    insertAll("undo", undo);
+    insertAll("redo", redo);
+}
+
+void loadHistory(sqlite3* db, std::vector<UndoState>& undo, std::vector<UndoState>& redo) {
+    ensureHistory(db);
+    auto stmt = prepare(db, "SELECT kind,revision,snapshot_json,request_id FROM history_stack ORDER BY id");
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        UndoState state;
+        state.revision = sqlite3_column_int64(stmt.get(), 1);
+        state.snapshotJson = columnText(stmt.get(), 2);
+        state.requestId = columnText(stmt.get(), 3);
+        const auto kind = columnText(stmt.get(), 0);
+        if (kind == "redo") redo.push_back(std::move(state));
+        else undo.push_back(std::move(state));
+    }
+}
+
+ProjectStore ProjectStore::create(const std::filesystem::path& directory, const std::string& projectId,
+                                  const std::string& name, Rational frameRate) {
+    std::filesystem::create_directories(directory);
+    std::filesystem::create_directories(directory / "media");
+    std::filesystem::create_directories(directory / "exports");
+    const auto dbPath = directory / "project.montaduo";
+    if (std::filesystem::exists(dbPath) && std::filesystem::file_size(dbPath) > 0) {
+        throw std::runtime_error("refusing to overwrite existing project at " + dbPath.string());
+    }
+    auto rate = frameRate.reduced();
+    if (!isSupportedProjectRate(rate)) {
+        // Still allowed if the caller records a custom rate, but first-release templates use the supported set.
+    }
+    ProjectStore store;
+    store.root_ = std::filesystem::absolute(directory);
+    store.projectId_ = projectId;
+    store.db_ = openDb(pathToUtf8(dbPath));
+    Transaction tx(store.db_.get());
+    check(sqlite3_exec(store.db_.get(), std::string(kSchemaSql).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
+          "schema");
+    auto stmt = prepare(store.db_.get(),
+                        "INSERT INTO project(project_id,name,created_at,schema_version,frame_rate_num,frame_rate_den,width,"
+                        "height,audio_sample_rate,audio_channels,color_space) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+    bindText(stmt.get(), 1, projectId);
+    bindText(stmt.get(), 2, name);
+    bindText(stmt.get(), 3, nowIso());
+    bindInt64(stmt.get(), 4, kSchemaVersion);
+    bindInt64(stmt.get(), 5, rate.num);
+    bindInt64(stmt.get(), 6, rate.den);
+    bindInt64(stmt.get(), 7, 1920);
+    bindInt64(stmt.get(), 8, 1080);
+    bindInt64(stmt.get(), 9, 48000);
+    bindInt64(stmt.get(), 10, 2);
+    bindText(stmt.get(), 11, "Rec.709");
+    check(sqlite3_step(stmt.get()), store.db_.get(), "insert project");
+    check(sqlite3_exec(store.db_.get(), "INSERT INTO schema_version(version) VALUES(1);", nullptr, nullptr, nullptr),
+          store.db_.get(), "schema_version");
+    {
+        auto r = prepare(store.db_.get(),
+                         "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(0,?,NULL,'create')");
+        bindText(r.get(), 1, nowIso());
+        check(sqlite3_step(r.get()), store.db_.get(), "revision0");
+    }
+    const std::string sequenceId = "seq-1";
+    auto seq = prepare(store.db_.get(),
+                       "INSERT INTO sequence(sequence_id,name,frame_rate_num,frame_rate_den,width,height,audio_sample_rate,"
+                       "audio_channels,color_space) VALUES(?,?,?,?,?,?,?,?,?)");
+    bindText(seq.get(), 1, sequenceId);
+    bindText(seq.get(), 2, "Sequence 1");
+    bindInt64(seq.get(), 3, rate.num);
+    bindInt64(seq.get(), 4, rate.den);
+    bindInt64(seq.get(), 5, 1920);
+    bindInt64(seq.get(), 6, 1080);
+    bindInt64(seq.get(), 7, 48000);
+    bindInt64(seq.get(), 8, 2);
+    bindText(seq.get(), 9, "Rec.709");
+    check(sqlite3_step(seq.get()), store.db_.get(), "sequence");
+    check(sqlite3_exec(store.db_.get(), defaultTracksSql(sequenceId).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
+          "tracks");
+    ensureHistory(store.db_.get());
+    tx.commit();
+    return store;
+}
+
+ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
+    const auto dbPath = directory / "project.montaduo";
+    if (!std::filesystem::exists(dbPath)) throw std::runtime_error("missing project.montaduo in " + directory.string());
+    ProjectStore store;
+    store.root_ = std::filesystem::absolute(directory);
+    store.db_ = openDb(pathToUtf8(dbPath));
+    auto stmt = prepare(store.db_.get(), "SELECT project_id, schema_version FROM project LIMIT 1");
+    const auto rc = sqlite3_step(stmt.get());
+    check(rc, store.db_.get(), "read project");
+    if (rc != SQLITE_ROW) throw std::runtime_error("project table is empty");
+    store.projectId_ = columnText(stmt.get(), 0);
+    const auto version = sqlite3_column_int(stmt.get(), 1);
+    if (version != kSchemaVersion) {
+        throw std::runtime_error("unsupported schema_version " + std::to_string(version));
+    }
+    loadHistory(store.db_.get(), store.undo_, store.redo_);
+    return store;
+}
+
+std::string ProjectStore::readCanvasProjectName(const std::filesystem::path& directory) {
+    const auto path = pathToUtf8(directory / "project.montaduo");
+    sqlite3* raw = nullptr;
+    const auto rc = sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+    DbPtr db(raw);
+    check(rc, db.get(), "open canvas project");
+    auto stmt = prepare(db.get(),
+        "SELECT name FROM project WHERE schema_version = ? AND EXISTS (SELECT 1 FROM asset_version)");
+    bindInt64(stmt.get(), 1, kSchemaVersion);
+    const auto row = sqlite3_step(stmt.get());
+    check(row, db.get(), "read canvas project");
+    return row == SQLITE_ROW ? columnText(stmt.get(), 0) : std::string{};
+}
+
+int64_t ProjectStore::currentRevision() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT MAX(revision) FROM revision");
+    check(sqlite3_step(stmt.get()), db_.get(), "max revision");
+    return sqlite3_column_int64(stmt.get(), 0);
+}
+
+std::vector<Id> ProjectStore::sequenceIds() const {
+    std::lock_guard lock(*mutex_);
+    std::vector<Id> ids;
+    auto stmt = prepare(db_.get(), "SELECT sequence_id FROM sequence ORDER BY sequence_id");
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) ids.push_back(columnText(stmt.get(), 0));
+    return ids;
+}
+
+Sequence ProjectStore::loadSequence(const Id& sequenceId) const {
+    std::lock_guard lock(*mutex_);
+    return readSequence(db_.get(), sequenceId);
+}
+
+Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
+    Sequence seq;
+    auto head = prepare(db,
+                        "SELECT sequence_id,frame_rate_num,frame_rate_den,width,height,audio_sample_rate,audio_channels,"
+                        "color_space FROM sequence WHERE sequence_id=?");
+    bindText(head.get(), 1, sequenceId);
+    if (sqlite3_step(head.get()) != SQLITE_ROW) throw std::runtime_error("sequence not found: " + sequenceId);
+    seq.sequenceId = columnText(head.get(), 0);
+    seq.frameRate = Rational::reduced(sqlite3_column_int64(head.get(), 1), sqlite3_column_int64(head.get(), 2));
+    seq.width = sqlite3_column_int(head.get(), 3);
+    seq.height = sqlite3_column_int(head.get(), 4);
+    seq.audioSampleRate = sqlite3_column_int(head.get(), 5);
+    seq.audioChannels = sqlite3_column_int(head.get(), 6);
+    seq.colorSpace = columnText(head.get(), 7);
+    auto rev = prepare(db, "SELECT MAX(revision) FROM revision");
+    check(sqlite3_step(rev.get()), db, "revision");
+    seq.revision = sqlite3_column_int64(rev.get(), 0);
+
+    auto tracks = prepare(db,
+                          "SELECT track_id,kind,track_index,locked,muted,gain_db FROM track WHERE sequence_id=? "
+                          "ORDER BY kind, track_index");
+    bindText(tracks.get(), 1, sequenceId);
+    while (sqlite3_step(tracks.get()) == SQLITE_ROW) {
+        Track t;
+        t.trackId = columnText(tracks.get(), 0);
+        t.kind = columnText(tracks.get(), 1) == "audio" ? TrackKind::Audio : TrackKind::Video;
+        t.index = sqlite3_column_int(tracks.get(), 2);
+        t.locked = sqlite3_column_int(tracks.get(), 3) != 0;
+        t.muted = sqlite3_column_int(tracks.get(), 4) != 0;
+        t.gainDb = sqlite3_column_double(tracks.get(), 5);
+        auto clips = prepare(db,
+                             "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
+                             "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
+                             "clip_muted,link_group_id,enabled FROM clip WHERE track_id=? ORDER BY timeline_begin");
+        bindText(clips.get(), 1, t.trackId);
+        while (sqlite3_step(clips.get()) == SQLITE_ROW) {
+            Clip c;
+            c.clipId = columnText(clips.get(), 0);
+            c.assetVersionId = columnText(clips.get(), 1);
+            c.trackId = t.trackId;
+            c.timeline = {sqlite3_column_int64(clips.get(), 2), sqlite3_column_int64(clips.get(), 3)};
+            c.sourceStart.pts = sqlite3_column_int64(clips.get(), 4);
+            c.sourceEnd.pts = sqlite3_column_int64(clips.get(), 5);
+            c.sourceStart.timeBase = Rational::reduced(sqlite3_column_int64(clips.get(), 6), sqlite3_column_int64(clips.get(), 7));
+            c.sourceEnd.timeBase = c.sourceStart.timeBase;
+            c.transform.scale = sqlite3_column_double(clips.get(), 8);
+            c.transform.rotationDeg = sqlite3_column_double(clips.get(), 9);
+            c.transform.x = sqlite3_column_double(clips.get(), 10);
+            c.transform.y = sqlite3_column_double(clips.get(), 11);
+            c.audio.gainDb = sqlite3_column_double(clips.get(), 12);
+            c.audio.fadeInFrames = sqlite3_column_int64(clips.get(), 13);
+            c.audio.fadeOutFrames = sqlite3_column_int64(clips.get(), 14);
+            c.audio.muted = sqlite3_column_int(clips.get(), 15) != 0;
+            if (sqlite3_column_type(clips.get(), 16) != SQLITE_NULL) c.linkGroupId = columnText(clips.get(), 16);
+            c.enabled = sqlite3_column_int(clips.get(), 17) != 0;
+            t.clips.push_back(std::move(c));
+        }
+        if (t.kind == TrackKind::Audio) seq.audioTracks.push_back(std::move(t));
+        else seq.videoTracks.push_back(std::move(t));
+    }
+    return seq;
+}
+
+void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
+    auto clear = prepare(db,
+                         "DELETE FROM clip WHERE track_id IN (SELECT track_id FROM track WHERE sequence_id=?)");
+    bindText(clear.get(), 1, seq.sequenceId);
+    check(sqlite3_step(clear.get()), db, "clear clips");
+    auto clearTracks = prepare(db, "DELETE FROM track WHERE sequence_id=?");
+    bindText(clearTracks.get(), 1, seq.sequenceId);
+    check(sqlite3_step(clearTracks.get()), db, "clear tracks");
+    auto insTrack = prepare(db,
+                            "INSERT INTO track(track_id,sequence_id,kind,track_index,locked,muted,gain_db) VALUES(?,?,?,?,?,?,?)");
+    auto insClip = prepare(db,
+                           "INSERT INTO clip(clip_id,track_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,"
+                           "source_end_pts,source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,"
+                           "fade_in,fade_out,clip_muted,link_group_id,enabled) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    auto writeTrack = [&](const Track& t) {
+        sqlite3_reset(insTrack.get());
+        sqlite3_clear_bindings(insTrack.get());
+        bindText(insTrack.get(), 1, t.trackId);
+        bindText(insTrack.get(), 2, seq.sequenceId);
+        bindText(insTrack.get(), 3, t.kind == TrackKind::Audio ? "audio" : "video");
+        bindInt64(insTrack.get(), 4, t.index);
+        bindInt64(insTrack.get(), 5, t.locked ? 1 : 0);
+        bindInt64(insTrack.get(), 6, t.muted ? 1 : 0);
+        bindDouble(insTrack.get(), 7, t.gainDb);
+        check(sqlite3_step(insTrack.get()), db, "insert track");
+        for (const auto& c : t.clips) {
+            sqlite3_reset(insClip.get());
+            sqlite3_clear_bindings(insClip.get());
+            bindText(insClip.get(), 1, c.clipId);
+            bindText(insClip.get(), 2, t.trackId);
+            bindText(insClip.get(), 3, c.assetVersionId);
+            bindInt64(insClip.get(), 4, c.timeline.begin);
+            bindInt64(insClip.get(), 5, c.timeline.end);
+            bindInt64(insClip.get(), 6, c.sourceStart.pts);
+            bindInt64(insClip.get(), 7, c.sourceEnd.pts);
+            bindInt64(insClip.get(), 8, c.sourceStart.timeBase.num);
+            bindInt64(insClip.get(), 9, c.sourceStart.timeBase.den);
+            bindDouble(insClip.get(), 10, c.transform.scale);
+            bindDouble(insClip.get(), 11, c.transform.rotationDeg);
+            bindDouble(insClip.get(), 12, c.transform.x);
+            bindDouble(insClip.get(), 13, c.transform.y);
+            bindDouble(insClip.get(), 14, c.audio.gainDb);
+            bindInt64(insClip.get(), 15, c.audio.fadeInFrames);
+            bindInt64(insClip.get(), 16, c.audio.fadeOutFrames);
+            bindInt64(insClip.get(), 17, c.audio.muted ? 1 : 0);
+            bindTextOrNull(insClip.get(), 18, c.linkGroupId);
+            bindInt64(insClip.get(), 19, c.enabled ? 1 : 0);
+            check(sqlite3_step(insClip.get()), db, "insert clip");
+        }
+    };
+    for (const auto& t : seq.videoTracks) writeTrack(t);
+    for (const auto& t : seq.audioTracks) writeTrack(t);
+    auto upd = prepare(db,
+                       "UPDATE sequence SET frame_rate_num=?, frame_rate_den=?, width=?, height=?, audio_sample_rate=?, "
+                       "audio_channels=?, color_space=? WHERE sequence_id=?");
+    bindInt64(upd.get(), 1, seq.frameRate.num);
+    bindInt64(upd.get(), 2, seq.frameRate.den);
+    bindInt64(upd.get(), 3, seq.width);
+    bindInt64(upd.get(), 4, seq.height);
+    bindInt64(upd.get(), 5, seq.audioSampleRate);
+    bindInt64(upd.get(), 6, seq.audioChannels);
+    bindText(upd.get(), 7, seq.colorSpace);
+    bindText(upd.get(), 8, seq.sequenceId);
+    check(sqlite3_step(upd.get()), db, "update sequence");
+}
+
+PreviewResult ProjectStore::preview(const EditBatch& batch) const {
+    PreviewResult result;
+    const auto seq = loadSequence(batch.sequenceId);
+    result.unchangedRevision = seq.revision;
+    if (batch.projectId != projectId_) {
+        result.error = OperationError{-1, "project_mismatch", "batch targets a different project"};
+        return result;
+    }
+    if (batch.expectedRevision != seq.revision) {
+        result.error = OperationError{-1, "revision_conflict", "expected " + std::to_string(batch.expectedRevision) +
+                                                                   " actual " + std::to_string(seq.revision)};
+        return result;
+    }
+    const auto applied = applyBatch(seq, batch.operations);
+    if (!applied.ok) {
+        result.error = applied.error;
+        return result;
+    }
+    result.ok = true;
+    result.changes = applied.changes;
+    return result;
+}
+
+CommitResult ProjectStore::commit(const EditBatch& batch) {
+    std::lock_guard lock(*mutex_);
+    CommitResult result;
+    // Idempotency: same requestId returns the original receipt.
+    {
+        auto existing = prepare(db_.get(), "SELECT status, receipt, payload FROM edit_batch WHERE request_id=?");
+        bindText(existing.get(), 1, batch.requestId);
+        if (sqlite3_step(existing.get()) == SQLITE_ROW) {
+            const auto status = columnText(existing.get(), 0);
+            const auto receipt = columnText(existing.get(), 1);
+            const auto payload = columnText(existing.get(), 2);
+            nlohmann::json ops = nlohmann::json::array();
+            for (const auto& op : batch.operations) ops.push_back(commandToJson(op));
+            nlohmann::json incoming = {{"projectId", batch.projectId},
+                                       {"sequenceId", batch.sequenceId},
+                                       {"expectedRevision", batch.expectedRevision},
+                                       {"operations", ops}};
+            if (payload != incoming.dump()) {
+                result.conflictCode = "request_payload_conflict";
+                result.error = OperationError{-1, "request_payload_conflict",
+                                              "same requestId was used with a different payload"};
+                return result;
+            }
+            if (status == "committed" && !receipt.empty()) {
+                auto body = nlohmann::json::parse(receipt);
+                result.ok = true;
+                result.newRevision = body.value("revision", 0);
+                result.receiptId = body.value("receiptId", std::string{});
+                result.undoToken = body.value("undoToken", std::string{});
+                result.newClipIds = body.value("newClipIds", std::vector<Id>{});
+                return result;
+            }
+        }
+    }
+
+    Sequence before;
+    try {
+        before = readSequence(db_.get(), batch.sequenceId);
+    } catch (const std::exception& ex) {
+        result.error = OperationError{-1, "sequence_not_found", ex.what()};
+        return result;
+    }
+    if (batch.projectId != projectId_) {
+        result.error = OperationError{-1, "project_mismatch", "batch targets a different project"};
+        return result;
+    }
+    if (batch.expectedRevision != before.revision) {
+        result.conflictCode = "revision_conflict";
+        result.error = OperationError{-1, "revision_conflict", "expected " + std::to_string(batch.expectedRevision) +
+                                                                   " actual " + std::to_string(before.revision)};
+        return result;
+    }
+    const auto applied = applyBatch(before, batch.operations);
+    if (!applied.ok) {
+        result.error = applied.error;
+        return result;
+    }
+
+    Transaction tx(db_.get());
+    auto next = before.revision + 1;
+    auto seq = applied.sequence;
+    seq.revision = next;
+    persistSequence(db_.get(), seq);
+    auto rev = prepare(db_.get(), "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
+    bindInt64(rev.get(), 1, next);
+    bindText(rev.get(), 2, nowIso());
+    bindText(rev.get(), 3, batch.requestId);
+    bindText(rev.get(), 4, "edit_batch");
+    const int revRc = sqlite3_step(rev.get());
+    if (revRc == SQLITE_CONSTRAINT) {
+        result.conflictCode = "revision_conflict";
+        result.error = OperationError{-1, "revision_conflict",
+                                      "another writer already committed revision " + std::to_string(next)};
+        return result;
+    }
+    check(revRc, db_.get(), "insert revision");
+
+    result.ok = true;
+    result.newRevision = next;
+    result.receiptId = "rcpt-" + batch.requestId;
+    result.undoToken = "undo-" + std::to_string(next);
+    result.newClipIds = applied.newClipIds;
+    result.changes = applied.changes;
+    const auto receipt = receiptJson(result, batch);
+    nlohmann::json ops = nlohmann::json::array();
+    for (const auto& op : batch.operations) ops.push_back(commandToJson(op));
+    nlohmann::json payload = {{"projectId", batch.projectId},
+                              {"sequenceId", batch.sequenceId},
+                              {"expectedRevision", batch.expectedRevision},
+                              {"operations", ops}};
+    auto rec = prepare(db_.get(),
+                       "INSERT OR REPLACE INTO edit_batch(request_id,sequence_id,expected_revision,new_revision,status,"
+                       "payload,receipt,created_at) VALUES(?,?,?,?,?,?,?,?)");
+    bindText(rec.get(), 1, batch.requestId);
+    bindText(rec.get(), 2, batch.sequenceId);
+    bindInt64(rec.get(), 3, batch.expectedRevision);
+    bindInt64(rec.get(), 4, next);
+    bindText(rec.get(), 5, "committed");
+    bindText(rec.get(), 6, payload.dump());
+    bindText(rec.get(), 7, receipt.dump());
+    bindText(rec.get(), 8, nowIso());
+    check(sqlite3_step(rec.get()), db_.get(), "edit_batch");
+    auto receiptRow = prepare(db_.get(), "INSERT OR REPLACE INTO receipt(receipt_id,request_id,job_id,kind,body,created_at) "
+                                          "VALUES(?,?,NULL,'edit_batch',?,?)");
+    bindText(receiptRow.get(), 1, result.receiptId);
+    bindText(receiptRow.get(), 2, batch.requestId);
+    bindText(receiptRow.get(), 3, receipt.dump());
+    bindText(receiptRow.get(), 4, nowIso());
+    check(sqlite3_step(receiptRow.get()), db_.get(), "receipt");
+    saveUndoLocked(db_.get(), before.revision, before, batch.requestId);
+    redo_.clear();
+    persistHistory(db_.get(), undo_, redo_);
+    if (const char* crash = std::getenv("MONTADUO_TEST_CRASH")) {
+        // Acceptance hook: abort without running Transaction::commit so WAL recovery
+        // must restore the complete pre-transaction revision.
+        if (std::string_view(crash) == "before_commit") {
+#ifdef _WIN32
+            ::_exit(99);
+#else
+            _exit(99);
+#endif
+        }
+    }
+    tx.commit();
+    return result;
+}
+
+void ProjectStore::saveUndoLocked(sqlite3* /*db*/, int64_t revisionBefore, const Sequence& before, const Id& requestId,
+                                 const nlohmann::json& extras) {
+    UndoState state;
+    state.revision = revisionBefore;
+    auto snap = toJson(before);
+    if (!extras.is_null() && !extras.empty()) snap["_extras"] = extras;
+    state.snapshotJson = snap.dump();
+    state.requestId = requestId;
+    undo_.push_back(std::move(state));
+    while (static_cast<int>(undo_.size()) > kUndoLimit) undo_.erase(undo_.begin());
+}
+
+static void applyAliasExtrasLocked(sqlite3* db, ProjectStore& store, const nlohmann::json& snap) {
+    if (!snap.contains("_extras") || !snap["_extras"].contains("aliases")) return;
+    for (const auto& item : snap["_extras"]["aliases"]) {
+        const auto id = item.at("assetVersionId").get<std::string>();
+        const auto alias = item.at("alias").get<std::string>();
+        auto rec = store.getAsset(id);
+        if (!rec) continue;
+        rec->alias = alias;
+        store.upsertAsset(*rec);
+        (void)db;
+    }
+}
+
+static nlohmann::json currentAliasExtras(ProjectStore& store, const nlohmann::json& snap) {
+    nlohmann::json extras = nlohmann::json::object();
+    if (!snap.contains("_extras") || !snap["_extras"].contains("aliases")) return extras;
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& item : snap["_extras"]["aliases"]) {
+        const auto id = item.at("assetVersionId").get<std::string>();
+        auto rec = store.getAsset(id);
+        arr.push_back({{"assetVersionId", id}, {"alias", rec ? rec->alias : item.value("alias", std::string{})}});
+    }
+    extras["aliases"] = std::move(arr);
+    return extras;
+}
+
+CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
+    std::lock_guard lock(*mutex_);
+    CommitResult result;
+    if (undo_.empty()) {
+        result.error = OperationError{-1, "nothing_to_undo", "undo stack is empty"};
+        return result;
+    }
+    // If later edits landed after this token's revision, refuse rather than drop them.
+    const auto current = [&] {
+        auto stmt = prepare(db_.get(), "SELECT MAX(revision) FROM revision");
+        check(sqlite3_step(stmt.get()), db_.get(), "max revision");
+        return sqlite3_column_int64(stmt.get(), 0);
+    }();
+    const auto& state = undo_.back();
+    if (!undoToken.empty() && undoToken != "undo-" + std::to_string(state.revision + 1) &&
+        undoToken != "undo-" + std::to_string(current)) {
+        result.conflictCode = "undo_conflict";
+        result.error = OperationError{-1, "undo_conflict", "undo target was superseded by a later edit"};
+        return result;
+    }
+    auto before = nlohmann::json::parse(state.snapshotJson);
+    // Restore by rewriting the sequence from the snapshot.
+    auto restored = sequenceFromJson(before);
+    restored.revision = current + 1;
+    auto live = readSequence(db_.get(), restored.sequenceId);
+    Transaction tx(db_.get());
+    persistSequence(db_.get(), restored);
+    auto rev = prepare(db_.get(), "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
+    bindInt64(rev.get(), 1, restored.revision);
+    bindText(rev.get(), 2, nowIso());
+    bindText(rev.get(), 3, requestId);
+    bindText(rev.get(), 4, "undo");
+    check(sqlite3_step(rev.get()), db_.get(), "undo revision");
+    auto liveSnap = toJson(live);
+    auto redoExtras = currentAliasExtras(*this, before);
+    if (!redoExtras.empty()) liveSnap["_extras"] = redoExtras;
+    redo_.push_back(UndoState{current, liveSnap.dump(), requestId});
+    undo_.pop_back();
+    persistHistory(db_.get(), undo_, redo_);
+    tx.commit();
+    applyAliasExtrasLocked(db_.get(), *this, before);
+    result.ok = true;
+    result.newRevision = restored.revision;
+    result.receiptId = "rcpt-" + requestId;
+    result.undoToken = "redo-" + std::to_string(restored.revision);
+    return result;
+}
+
+CommitResult ProjectStore::redo(const Id& /*undoToken*/, const Id& requestId) {
+    std::lock_guard lock(*mutex_);
+    CommitResult result;
+    if (redo_.empty()) {
+        result.error = OperationError{-1, "nothing_to_redo", "redo stack is empty"};
+        return result;
+    }
+    const auto snap = nlohmann::json::parse(redo_.back().snapshotJson);
+    auto restored = sequenceFromJson(snap);
+    auto cur = prepare(db_.get(), "SELECT MAX(revision) FROM revision");
+    check(sqlite3_step(cur.get()), db_.get(), "max");
+    const auto current = sqlite3_column_int64(cur.get(), 0);
+    const auto live = readSequence(db_.get(), restored.sequenceId);
+    restored.revision = current + 1;
+    Transaction tx(db_.get());
+    persistSequence(db_.get(), restored);
+    auto rev = prepare(db_.get(), "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
+    bindInt64(rev.get(), 1, restored.revision);
+    bindText(rev.get(), 2, nowIso());
+    bindText(rev.get(), 3, requestId);
+    bindText(rev.get(), 4, "redo");
+    check(sqlite3_step(rev.get()), db_.get(), "redo revision");
+    auto liveSnap = toJson(live);
+    auto undoExtras = currentAliasExtras(*this, snap);
+    if (!undoExtras.empty()) liveSnap["_extras"] = undoExtras;
+    undo_.push_back(UndoState{current, liveSnap.dump(), requestId});
+    redo_.pop_back();
+    persistHistory(db_.get(), undo_, redo_);
+    tx.commit();
+    applyAliasExtrasLocked(db_.get(), *this, snap);
+    result.ok = true;
+    result.newRevision = restored.revision;
+    result.receiptId = "rcpt-" + requestId;
+    result.error = std::nullopt;
+    return result;
+}
+
+
+CommitResult ProjectStore::commitAlias(const Id& assetVersionId, const std::string& alias, const Id& requestId) {
+    std::lock_guard lock(*mutex_);
+    CommitResult result;
+    auto rec = getAsset(assetVersionId);
+    if (!rec) {
+        result.error = OperationError{-1, "asset_not_found", assetVersionId};
+        return result;
+    }
+    if (rec->alias == alias) {
+        result.ok = true;
+        result.newRevision = currentRevision();
+        return result;
+    }
+    const auto ids = sequenceIds();
+    if (ids.empty()) {
+        result.error = OperationError{-1, "sequence_not_found", "no sequence"};
+        return result;
+    }
+    Sequence before = readSequence(db_.get(), ids.front());
+    nlohmann::json extras = {{"aliases", nlohmann::json::array({
+        {{"assetVersionId", assetVersionId}, {"alias", rec->alias}}
+    })}};
+
+    Transaction tx(db_.get());
+    const auto next = before.revision + 1;
+    rec->alias = alias;
+    // Update alias inside this transaction (do not call upsertAsset, which starts its own).
+    auto stmt = prepare(db_.get(), "UPDATE asset_version SET alias=? WHERE asset_version_id=?");
+    bindText(stmt.get(), 1, alias);
+    bindText(stmt.get(), 2, assetVersionId);
+    check(sqlite3_step(stmt.get()), db_.get(), "alias asset_version");
+    if (rec->sourceNodeId) {
+        auto node = prepare(db_.get(), "UPDATE source_node SET alias=? WHERE source_node_id=?");
+        bindText(node.get(), 1, alias);
+        bindText(node.get(), 2, *rec->sourceNodeId);
+        check(sqlite3_step(node.get()), db_.get(), "alias source_node");
+    }
+    indexAssetLocked(db_.get(), *rec);
+    auto rev = prepare(db_.get(), "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
+    bindInt64(rev.get(), 1, next);
+    bindText(rev.get(), 2, nowIso());
+    bindText(rev.get(), 3, requestId);
+    bindText(rev.get(), 4, "rename_asset");
+    check(sqlite3_step(rev.get()), db_.get(), "alias revision");
+    auto seq = before;
+    seq.revision = next;
+    persistSequence(db_.get(), seq);
+    saveUndoLocked(db_.get(), before.revision, before, requestId, extras);
+    redo_.clear();
+    persistHistory(db_.get(), undo_, redo_);
+    tx.commit();
+    result.ok = true;
+    result.newRevision = next;
+    result.receiptId = "rcpt-" + requestId;
+    result.undoToken = "undo-" + std::to_string(next);
+    return result;
+}
+
+nlohmann::json ProjectStore::loadReceipt(const Id& requestId) const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT receipt FROM edit_batch WHERE request_id=?");
+    bindText(stmt.get(), 1, requestId);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) return nullptr;
+    const auto text = columnText(stmt.get(), 0);
+    return text.empty() ? nlohmann::json(nullptr) : nlohmann::json::parse(text);
+}
+
+
+void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
+    std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
+    if (record.sourceNodeId) {
+        auto node = prepare(db_.get(),
+                            "INSERT INTO source_node(source_node_id,source_kind,host_project_id,canvas_id,episode_id,origin_id,alias,shot_index) "
+                            "VALUES(?,?,NULL,?,?,NULL,?,?) ON CONFLICT(source_node_id) DO UPDATE SET alias=excluded.alias, "
+                            "episode_id=excluded.episode_id, canvas_id=excluded.canvas_id, shot_index=excluded.shot_index");
+        bindText(node.get(), 1, *record.sourceNodeId);
+        bindText(node.get(), 2, record.canvasKind.empty() ? "local" : record.canvasKind);
+        bindTextOrNull(node.get(), 3, record.canvasId);
+        bindTextOrNull(node.get(), 4, record.episodeId);
+        bindText(node.get(), 5, record.alias);
+        if (record.shotIndex) bindInt64(node.get(), 6, *record.shotIndex);
+        else sqlite3_bind_null(node.get(), 6);
+        check(sqlite3_step(node.get()), db_.get(), "source_node");
+    }
+    AssetVersionRecord rec = record;
+    if (rec.mediaObjectId && rec.originalPath && rec.originalPath->size()) {
+        const auto mediaPath = montaduo::pathFromUtf8(*rec.originalPath);
+        if (std::filesystem::exists(mediaPath)) {
+            if (!rec.byteSize) rec.byteSize = static_cast<int64_t>(std::filesystem::file_size(mediaPath));
+            if (!rec.sha256 || rec.sha256->empty() || *rec.sha256 == "unknown") rec.sha256 = sha256File(mediaPath);
+        }
+    }
+    if (rec.mediaObjectId) {
+        const auto sha = rec.sha256.value_or("unknown");
+        auto media = prepare(db_.get(),
+                             "INSERT INTO media_object(media_object_id,sha256,byte_size,relative_path,original_path,collected,available) "
+                             "VALUES(?,?,?,?,?,0,1) ON CONFLICT(media_object_id) DO UPDATE SET sha256=excluded.sha256, "
+                             "byte_size=excluded.byte_size, relative_path=excluded.relative_path, original_path=excluded.original_path");
+        bindText(media.get(), 1, *rec.mediaObjectId);
+        bindText(media.get(), 2, sha);
+        bindInt64(media.get(), 3, rec.byteSize.value_or(0));
+        bindTextOrNull(media.get(), 4, rec.relativePath);
+        bindTextOrNull(media.get(), 5, rec.originalPath);
+        check(sqlite3_step(media.get()), db_.get(), "media_object");
+    }
+    auto stmt = prepare(db_.get(),
+                        "INSERT INTO asset_version(asset_version_id,source_node_id,alias,is_current,duration_ticks,time_base_num,"
+                        "time_base_den,width,height,media_object_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(asset_version_id) DO UPDATE SET alias=excluded.alias, is_current=excluded.is_current, "
+                        "duration_ticks=excluded.duration_ticks, media_object_id=excluded.media_object_id");
+    bindText(stmt.get(), 1, record.assetVersionId);
+    bindTextOrNull(stmt.get(), 2, record.sourceNodeId);
+    bindText(stmt.get(), 3, record.alias);
+    bindInt64(stmt.get(), 4, record.isCurrent ? 1 : 0);
+    bindInt64(stmt.get(), 5, record.durationTicks);
+    bindInt64(stmt.get(), 6, record.timeBase.num);
+    bindInt64(stmt.get(), 7, record.timeBase.den);
+    if (record.width) bindInt64(stmt.get(), 8, *record.width);
+    else sqlite3_bind_null(stmt.get(), 8);
+    if (record.height) bindInt64(stmt.get(), 9, *record.height);
+    else sqlite3_bind_null(stmt.get(), 9);
+    bindTextOrNull(stmt.get(), 10, record.mediaObjectId);
+    bindText(stmt.get(), 11, nowIso());
+    check(sqlite3_step(stmt.get()), db_.get(), "asset_version");
+    if (record.keywords || record.mood || record.characters || record.intent || record.prompt) {
+        auto intent = prepare(db_.get(),
+                              "INSERT OR REPLACE INTO intent(intent_id,asset_version_id,revision,author_kind,author,created_at,keywords,mood,"
+                              "characters,synopsis,editor_notes) VALUES(?,?,1,'import',NULL,?,?,?,?,?,?)");
+        bindText(intent.get(), 1, "intent-" + record.assetVersionId);
+        bindText(intent.get(), 2, record.assetVersionId);
+        bindText(intent.get(), 3, nowIso());
+        bindTextOrNull(intent.get(), 4, record.keywords);
+        bindTextOrNull(intent.get(), 5, record.mood);
+        bindTextOrNull(intent.get(), 6, record.characters);
+        bindTextOrNull(intent.get(), 7, record.intent);
+        bindTextOrNull(intent.get(), 8, record.prompt);
+        check(sqlite3_step(intent.get()), db_.get(), "intent");
+    }
+    if (record.prompt) {
+        auto gen = prepare(db_.get(),
+                           "INSERT OR REPLACE INTO generation(generation_id,asset_version_id,prompt,created_at) VALUES(?,?,?,?)");
+        bindText(gen.get(), 1, "gen-" + record.assetVersionId);
+        bindText(gen.get(), 2, record.assetVersionId);
+        bindText(gen.get(), 3, *record.prompt);
+        bindText(gen.get(), 4, nowIso());
+        check(sqlite3_step(gen.get()), db_.get(), "generation");
+    }
+    indexAssetLocked(db_.get(), record);
+    tx.commit();
+}
+
+std::optional<AssetVersionRecord> ProjectStore::getAsset(const Id& assetVersionId) const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(),
+                        "SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,"
+                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path "
+                        "FROM asset_version a LEFT JOIN media_object m ON m.media_object_id=a.media_object_id "
+                        "WHERE a.asset_version_id=?");
+    bindText(stmt.get(), 1, assetVersionId);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
+    AssetVersionRecord r;
+    r.assetVersionId = columnText(stmt.get(), 0);
+    if (sqlite3_column_type(stmt.get(), 1) != SQLITE_NULL) r.sourceNodeId = columnText(stmt.get(), 1);
+    r.alias = columnText(stmt.get(), 2);
+    r.isCurrent = sqlite3_column_int(stmt.get(), 3) != 0;
+    if (sqlite3_column_type(stmt.get(), 4) != SQLITE_NULL) r.mediaObjectId = columnText(stmt.get(), 4);
+    r.durationTicks = sqlite3_column_int64(stmt.get(), 5);
+    r.timeBase = Rational::reduced(sqlite3_column_int64(stmt.get(), 6), sqlite3_column_int64(stmt.get(), 7));
+    if (sqlite3_column_type(stmt.get(), 8) != SQLITE_NULL) r.width = sqlite3_column_int(stmt.get(), 8);
+    if (sqlite3_column_type(stmt.get(), 9) != SQLITE_NULL) r.height = sqlite3_column_int(stmt.get(), 9);
+    if (sqlite3_column_type(stmt.get(), 10) != SQLITE_NULL) r.sha256 = columnText(stmt.get(), 10);
+    if (sqlite3_column_type(stmt.get(), 11) != SQLITE_NULL) r.byteSize = sqlite3_column_int64(stmt.get(), 11);
+    if (sqlite3_column_type(stmt.get(), 12) != SQLITE_NULL) r.relativePath = columnText(stmt.get(), 12);
+    if (sqlite3_column_type(stmt.get(), 13) != SQLITE_NULL) r.originalPath = columnText(stmt.get(), 13);
+    if (r.relativePath) {
+        const auto retained = root_ / montaduo::pathFromUtf8(*r.relativePath);
+        if (std::filesystem::is_regular_file(retained))
+            r.originalPath = montaduo::pathToUtf8(retained);
+    }
+    return r;
+}
+
+void ProjectStore::indexAssetLocked(sqlite3* db, const AssetVersionRecord& record) {
+    auto del = prepare(db, "DELETE FROM asset_fts WHERE asset_version_id=?");
+    bindText(del.get(), 1, record.assetVersionId);
+    check(sqlite3_step(del.get()), db, "fts delete");
+    auto ins = prepare(db, "INSERT INTO asset_fts(asset_version_id,alias,keywords,mood,characters,intent,prompt) "
+                           "VALUES(?,?,?,?,?,?,?)");
+    bindText(ins.get(), 1, record.assetVersionId);
+    bindText(ins.get(), 2, normalizeText(record.alias));
+    bindText(ins.get(), 3, normalizeText(record.keywords.value_or("")));
+    bindText(ins.get(), 4, normalizeText(record.mood.value_or("")));
+    bindText(ins.get(), 5, normalizeText(record.characters.value_or("")));
+    bindText(ins.get(), 6, normalizeText(record.intent.value_or("")));
+    bindText(ins.get(), 7, normalizeText(record.prompt.value_or("")));
+    check(sqlite3_step(ins.get()), db, "fts insert");
+    auto clear = prepare(db, "DELETE FROM short_token WHERE asset_version_id=?");
+    bindText(clear.get(), 1, record.assetVersionId);
+    check(sqlite3_step(clear.get()), db, "short_token clear");
+    auto tok = prepare(db, "INSERT OR IGNORE INTO short_token(token,asset_version_id,field) VALUES(?,?,?)");
+    auto addField = [&](const std::string& field, const std::string& raw) {
+        if (raw.empty()) return;
+        const auto norm = normalizeText(raw);
+        for (const auto& token : shortTokens(norm)) {
+            if (token.empty()) continue;
+            sqlite3_reset(tok.get());
+            sqlite3_clear_bindings(tok.get());
+            bindText(tok.get(), 1, token);
+            bindText(tok.get(), 2, record.assetVersionId);
+            bindText(tok.get(), 3, field);
+            check(sqlite3_step(tok.get()), db, "short_token");
+        }
+    };
+    addField("alias", record.alias);
+    if (record.keywords) addField("keywords", *record.keywords);
+    if (record.mood) addField("mood", *record.mood);
+    if (record.characters) addField("characters", *record.characters);
+    if (record.intent) addField("intent", *record.intent);
+    if (record.prompt) addField("prompt", *record.prompt);
+}
+
+void ProjectStore::rebuildIndex() {
+    std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
+    check(sqlite3_exec(db_.get(), "DELETE FROM asset_fts; DELETE FROM short_token;", nullptr, nullptr, nullptr), db_.get(),
+          "clear index");
+    auto stmt = prepare(db_.get(),
+                        "SELECT a.asset_version_id,a.alias,i.keywords,i.mood,i.characters,i.synopsis,g.prompt "
+                        "FROM asset_version a LEFT JOIN intent i ON i.asset_version_id=a.asset_version_id "
+                        "LEFT JOIN generation g ON g.asset_version_id=a.asset_version_id");
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        AssetVersionRecord r;
+        r.assetVersionId = columnText(stmt.get(), 0);
+        r.alias = columnText(stmt.get(), 1);
+        if (sqlite3_column_type(stmt.get(), 2) != SQLITE_NULL) r.keywords = columnText(stmt.get(), 2);
+        if (sqlite3_column_type(stmt.get(), 3) != SQLITE_NULL) r.mood = columnText(stmt.get(), 3);
+        if (sqlite3_column_type(stmt.get(), 4) != SQLITE_NULL) r.characters = columnText(stmt.get(), 4);
+        if (sqlite3_column_type(stmt.get(), 5) != SQLITE_NULL) r.intent = columnText(stmt.get(), 5);
+        if (sqlite3_column_type(stmt.get(), 6) != SQLITE_NULL) r.prompt = columnText(stmt.get(), 6);
+        indexAssetLocked(db_.get(), r);
+    }
+    tx.commit();
+}
+
+std::vector<SearchHit> ProjectStore::search(const SearchQuery& query) const {
+    std::lock_guard lock(*mutex_);
+    std::vector<SearchHit> hits;
+    const auto norm = normalizeText(query.text);
+    if (norm.empty()) {
+        std::string sql =
+            "SELECT a.asset_version_id, a.alias, s.shot_index "
+            "FROM asset_version a LEFT JOIN source_node s ON s.source_node_id=a.source_node_id";
+        if (query.scope == "current") sql += " WHERE a.is_current=1";
+        else if (query.scope == "history") sql += " WHERE a.is_current=0";
+        sql += " ORDER BY COALESCE(s.shot_index, 100000), a.alias LIMIT ? OFFSET ?";
+        auto stmt = prepare(db_.get(), sql);
+        sqlite3_bind_int64(stmt.get(), 1, query.limit);
+        sqlite3_bind_int64(stmt.get(), 2, query.offset);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            SearchHit hit;
+            hit.assetVersionId = columnText(stmt.get(), 0);
+            hit.alias = columnText(stmt.get(), 1);
+            if (sqlite3_column_type(stmt.get(), 2) != SQLITE_NULL) hit.shotIndex = sqlite3_column_int(stmt.get(), 2);
+            hits.push_back(std::move(hit));
+        }
+        return hits;
+    }
+    // Split on spaces: default AND across terms. Terms shorter than 3 chars go through short_token
+    // because FTS5 trigram cannot match substrings shorter than three Unicode characters.
+    std::vector<std::string> terms;
+    std::string cur;
+    for (char ch : norm) {
+        if (ch == ' ') {
+            if (!cur.empty()) terms.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(ch);
+        }
+    }
+    if (!cur.empty()) terms.push_back(cur);
+    if (terms.empty()) return hits;
+
+    std::string whereScope;
+    if (query.scope == "current") whereScope = " AND a.is_current=1";
+    else if (query.scope == "history") whereScope = " AND a.is_current=0";
+
+    // Collect candidate ids that match every term (AND).
+    std::optional<std::vector<std::string>> candidates;
+    auto intersect = [&](const std::vector<std::string>& ids) {
+        if (!candidates) {
+            candidates = ids;
+            return;
+        }
+        std::vector<std::string> next;
+        for (const auto& id : *candidates)
+            if (std::find(ids.begin(), ids.end(), id) != ids.end()) next.push_back(id);
+        *candidates = std::move(next);
+    };
+
+    for (const auto& term : terms) {
+        std::vector<std::string> ids;
+        if (unicodeLength(term) < 3) {
+            auto stmt = prepare(db_.get(), "SELECT DISTINCT asset_version_id FROM short_token WHERE token=?");
+            bindText(stmt.get(), 1, term);
+            while (sqlite3_step(stmt.get()) == SQLITE_ROW) ids.push_back(columnText(stmt.get(), 0));
+        } else {
+            // Escape FTS5 special characters by wrapping as a phrase.
+            std::string phrase = "\"";
+            for (char ch : term) {
+                if (ch == '"') phrase += "\"\"";
+                else phrase.push_back(ch);
+            }
+            phrase += "\"";
+            auto stmt = prepare(db_.get(), "SELECT asset_version_id FROM asset_fts WHERE asset_fts MATCH ?");
+            bindText(stmt.get(), 1, phrase);
+            while (sqlite3_step(stmt.get()) == SQLITE_ROW) ids.push_back(columnText(stmt.get(), 0));
+            // Also include short-token exact hits (aliases / 2-char leftovers).
+            auto shortStmt = prepare(db_.get(), "SELECT DISTINCT asset_version_id FROM short_token WHERE token=?");
+            bindText(shortStmt.get(), 1, term);
+            while (sqlite3_step(shortStmt.get()) == SQLITE_ROW) ids.push_back(columnText(shortStmt.get(), 0));
+        }
+        intersect(ids);
+        if (candidates && candidates->empty()) return hits;
+    }
+
+    if (!candidates) return hits;
+    for (const auto& id : *candidates) {
+        auto stmt = prepare(db_.get(),
+                            "SELECT a.alias, a.is_current, s.shot_index, i.keywords, i.mood, i.characters, i.synopsis, g.prompt "
+                            "FROM asset_version a LEFT JOIN source_node s ON s.source_node_id=a.source_node_id "
+                            "LEFT JOIN intent i ON i.asset_version_id=a.asset_version_id "
+                            "LEFT JOIN generation g ON g.asset_version_id=a.asset_version_id "
+                            "WHERE a.asset_version_id=?" + whereScope);
+        bindText(stmt.get(), 1, id);
+        if (sqlite3_step(stmt.get()) != SQLITE_ROW) continue;
+        SearchHit hit;
+        hit.assetVersionId = id;
+        hit.alias = columnText(stmt.get(), 0);
+        if (sqlite3_column_type(stmt.get(), 2) != SQLITE_NULL) hit.shotIndex = sqlite3_column_int(stmt.get(), 2);
+        auto maybeField = [&](int col, const char* name, const std::string& raw) {
+            if (sqlite3_column_type(stmt.get(), col) == SQLITE_NULL) return;
+            const auto n = normalizeText(raw);
+            for (const auto& term : terms)
+                if (n.find(term) != std::string::npos) hit.fields.emplace_back(name);
+        };
+        if (normalizeText(hit.alias).find(terms[0]) != std::string::npos) hit.fields.emplace_back("alias");
+        maybeField(3, "keywords", columnText(stmt.get(), 3));
+        maybeField(4, "mood", columnText(stmt.get(), 4));
+        maybeField(5, "characters", columnText(stmt.get(), 5));
+        maybeField(6, "intent", columnText(stmt.get(), 6));
+        maybeField(7, "prompt", columnText(stmt.get(), 7));
+        hits.push_back(std::move(hit));
+    }
+    auto rank = [&](const SearchHit& h) {
+        const auto aliasNorm = normalizeText(h.alias);
+        int score = 0;
+        if (aliasNorm == norm) score += 1000;
+        if (aliasNorm.find(norm) != std::string::npos) score += 700;
+        for (const auto& f : h.fields) {
+            if (f == "keywords") score += 500;
+            else if (f == "mood" || f == "intent") score += 300;
+            else if (f == "prompt") score += 100;
+        }
+        return score;
+    };
+    std::sort(hits.begin(), hits.end(), [&](const SearchHit& a, const SearchHit& b) {
+        const auto ra = rank(a), rb = rank(b);
+        if (ra != rb) return ra > rb;
+        if (a.shotIndex && b.shotIndex && *a.shotIndex != *b.shotIndex) return *a.shotIndex < *b.shotIndex;
+        return a.assetVersionId < b.assetVersionId;
+    });
+    if (query.offset > 0 && query.offset < static_cast<int>(hits.size()))
+        hits.erase(hits.begin(), hits.begin() + query.offset);
+    else if (query.offset >= static_cast<int>(hits.size()))
+        hits.clear();
+    if (query.limit >= 0 && static_cast<int>(hits.size()) > query.limit) hits.resize(static_cast<size_t>(query.limit));
+    return hits;
+}
+
+
+void ProjectStore::upsertAnalysis(const AnalysisRecord& record) {
+    std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
+    auto stmt = prepare(db_.get(),
+                        "INSERT INTO analysis(analysis_id,asset_version_id,kind,algorithm_version,confidence,"
+                        "start_pts,end_pts,time_base_num,time_base_den,payload) VALUES(?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(analysis_id) DO UPDATE SET asset_version_id=excluded.asset_version_id, "
+                        "kind=excluded.kind, algorithm_version=excluded.algorithm_version, confidence=excluded.confidence, "
+                        "start_pts=excluded.start_pts, end_pts=excluded.end_pts, time_base_num=excluded.time_base_num, "
+                        "time_base_den=excluded.time_base_den, payload=excluded.payload");
+    bindText(stmt.get(), 1, record.analysisId);
+    bindText(stmt.get(), 2, record.assetVersionId);
+    bindText(stmt.get(), 3, record.kind);
+    bindText(stmt.get(), 4, record.algorithmVersion);
+    bindDouble(stmt.get(), 5, record.confidence);
+    bindInt64(stmt.get(), 6, record.startPts);
+    bindInt64(stmt.get(), 7, record.endPts);
+    bindInt64(stmt.get(), 8, record.timeBase.num);
+    bindInt64(stmt.get(), 9, record.timeBase.den);
+    bindText(stmt.get(), 10, record.payload);
+    check(sqlite3_step(stmt.get()), db_.get(), "analysis upsert");
+    tx.commit();
+}
+
+static AnalysisRecord readAnalysisRow(sqlite3_stmt* stmt) {
+    AnalysisRecord r;
+    r.analysisId = columnText(stmt, 0);
+    r.assetVersionId = columnText(stmt, 1);
+    r.kind = columnText(stmt, 2);
+    r.algorithmVersion = columnText(stmt, 3);
+    r.confidence = sqlite3_column_double(stmt, 4);
+    r.startPts = sqlite3_column_int64(stmt, 5);
+    r.endPts = sqlite3_column_int64(stmt, 6);
+    r.timeBase = Rational::reduced(sqlite3_column_int64(stmt, 7), sqlite3_column_int64(stmt, 8));
+    r.payload = columnText(stmt, 9);
+    return r;
+}
+
+std::optional<AnalysisRecord> ProjectStore::getAnalysis(const Id& analysisId) const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(),
+                        "SELECT analysis_id,asset_version_id,kind,algorithm_version,confidence,start_pts,end_pts,"
+                        "time_base_num,time_base_den,payload FROM analysis WHERE analysis_id=?");
+    bindText(stmt.get(), 1, analysisId);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
+    return readAnalysisRow(stmt.get());
+}
+
+std::vector<AnalysisRecord> ProjectStore::listAnalysis(const Id& assetVersionId, const std::string& kind) const {
+    std::lock_guard lock(*mutex_);
+    std::string sql = "SELECT analysis_id,asset_version_id,kind,algorithm_version,confidence,start_pts,end_pts,"
+                      "time_base_num,time_base_den,payload FROM analysis";
+    std::vector<std::string> clauses;
+    if (!assetVersionId.empty()) clauses.emplace_back("asset_version_id=?");
+    if (!kind.empty()) clauses.emplace_back("kind=?");
+    if (!clauses.empty()) {
+        sql += " WHERE ";
+        sql += clauses[0];
+        for (size_t i = 1; i < clauses.size(); ++i) {
+            sql += " AND ";
+            sql += clauses[i];
+        }
+    }
+    sql += " ORDER BY analysis_id";
+    auto stmt = prepare(db_.get(), sql);
+    int bind = 1;
+    if (!assetVersionId.empty()) bindText(stmt.get(), bind++, assetVersionId);
+    if (!kind.empty()) bindText(stmt.get(), bind++, kind);
+    std::vector<AnalysisRecord> rows;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) rows.push_back(readAnalysisRow(stmt.get()));
+    return rows;
+}
+
+
+std::string ProjectStore::projectName() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT name FROM project LIMIT 1");
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        if (const auto* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)))
+            return t;
+    }
+    return projectId_;
+}
+
+int ProjectStore::frameRateNum() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT frame_rate_num FROM project LIMIT 1");
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
+    return 24;
+}
+
+int ProjectStore::frameRateDen() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT frame_rate_den FROM project LIMIT 1");
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
+    return 1;
+}
+
+int ProjectStore::pictureWidth() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT width FROM project LIMIT 1");
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
+    return 1920;
+}
+
+int ProjectStore::pictureHeight() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT height FROM project LIMIT 1");
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
+    return 1080;
+}
+
+int ProjectStore::audioChannels() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT audio_channels FROM project LIMIT 1");
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) return static_cast<int>(sqlite3_column_int64(stmt.get(), 0));
+    return 2;
+}
+
+}  // namespace montaduo::project

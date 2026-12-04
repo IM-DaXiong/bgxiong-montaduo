@@ -1,0 +1,77 @@
+#pragma once
+#include "domain/Commands.h"
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+
+namespace montaduo {
+
+inline nlohmann::json toJson(const Rational& r) { return {{"num", r.num}, {"den", r.den}}; }
+inline Rational rationalFromJson(const nlohmann::json& j) {
+    return Rational::reduced(j.at("num").get<int64_t>(), j.at("den").get<int64_t>());
+}
+inline nlohmann::json toJson(const HalfOpenRange& r) { return {{"begin", r.begin}, {"end", r.end}}; }
+inline HalfOpenRange rangeFromJson(const nlohmann::json& j) { return {j.at("begin").get<int64_t>(), j.at("end").get<int64_t>()}; }
+inline nlohmann::json toJson(const SourceTime& t) { return {{"pts", t.pts}, {"timeBase", toJson(t.timeBase)}}; }
+inline SourceTime sourceTimeFromJson(const nlohmann::json& j) {
+    return SourceTime{j.at("pts").get<int64_t>(), rationalFromJson(j.at("timeBase"))};
+}
+inline nlohmann::json toJson(const Transform& t) {
+    return {{"scale", t.scale}, {"rotationDeg", t.rotationDeg}, {"x", t.x}, {"y", t.y}};
+}
+inline nlohmann::json toJson(const AudioParams& a) {
+    return {{"gainDb", a.gainDb}, {"fadeInFrames", a.fadeInFrames}, {"fadeOutFrames", a.fadeOutFrames}, {"muted", a.muted}};
+}
+inline nlohmann::json toJson(const Clip& c) {
+    nlohmann::json j = {{"clipId", c.clipId},
+                        {"assetVersionId", c.assetVersionId},
+                        {"trackId", c.trackId},
+                        {"timeline", toJson(c.timeline)},
+                        {"sourceStart", toJson(c.sourceStart)},
+                        {"sourceEnd", toJson(c.sourceEnd)},
+                        {"transform", toJson(c.transform)},
+                        {"audio", toJson(c.audio)},
+                        {"enabled", c.enabled}};
+    if (c.linkGroupId) j["linkGroupId"] = *c.linkGroupId;
+    return j;
+}
+inline nlohmann::json toJson(const Track& t) {
+    nlohmann::json clips = nlohmann::json::array();
+    for (const auto& c : t.clips) clips.push_back(toJson(c));
+    return {{"trackId", t.trackId},
+            {"kind", t.kind == TrackKind::Video ? "video" : "audio"},
+            {"index", t.index},
+            {"locked", t.locked},
+            {"muted", t.muted},
+            {"gainDb", t.gainDb},
+            {"clips", clips}};
+}
+inline nlohmann::json toJson(const Sequence& s) {
+    nlohmann::json video = nlohmann::json::array();
+    nlohmann::json audio = nlohmann::json::array();
+    for (const auto& t : s.videoTracks) video.push_back(toJson(t));
+    for (const auto& t : s.audioTracks) audio.push_back(toJson(t));
+    return {{"sequenceId", s.sequenceId},
+            {"frameRate", toJson(s.frameRate)},
+            {"width", s.width},
+            {"height", s.height},
+            {"audioSampleRate", s.audioSampleRate},
+            {"audioChannels", s.audioChannels},
+            {"colorSpace", s.colorSpace},
+            {"revision", s.revision},
+            {"videoTracks", video},
+            {"audioTracks", audio}};
+}
+
+inline nlohmann::json changeToJson(const AppliedChange& c) {
+    nlohmann::json j = {{"op", c.op}, {"clipId", c.clipId}, {"trackId", c.trackId}};
+    if (c.before) j["before"] = toJson(*c.before);
+    if (c.after) j["after"] = toJson(*c.after);
+    return j;
+}
+
+Command commandFromJson(const nlohmann::json& j);
+Sequence sequenceFromJson(const nlohmann::json& j);
+nlohmann::json commandToJson(const Command& command);
+EditBatch batchFromJson(const nlohmann::json& j);
+
+}  // namespace montaduo

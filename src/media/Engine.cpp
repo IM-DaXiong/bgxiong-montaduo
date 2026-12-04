@@ -1,0 +1,950 @@
+#include "Engine.h"
+#include "common/PathUtf8.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+#endif
+
+#include <algorithm>
+#include <fstream>
+#include <chrono>
+#include <clocale>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <sstream>
+#include <vector>
+#include <thread>
+#include <cstdarg>
+#include <cstring>
+#include <limits>
+#include <mutex>
+
+#ifdef _WIN32
+#include <stdlib.h>
+#endif
+
+#if defined(__has_include)
+#if __has_include(<mlt-7/framework/mlt.h>)
+#include <mlt-7/framework/mlt.h>
+#elif __has_include(<framework/mlt.h>)
+#include <framework/mlt.h>
+#else
+#error "MLT headers not found"
+#endif
+#else
+#include <framework/mlt.h>
+#endif
+
+namespace montaduo::media {
+namespace {
+
+double percentile(std::vector<double> values, double p) {
+    if (values.empty()) return 0;
+    std::sort(values.begin(), values.end());
+    const double idx = p / 100.0 * static_cast<double>(values.size() - 1);
+    const auto lo = static_cast<size_t>(std::floor(idx));
+    const auto hi = static_cast<size_t>(std::ceil(idx));
+    if (lo == hi) return values[lo];
+    const double w = idx - static_cast<double>(lo);
+    return values[lo] * (1.0 - w) + values[hi] * w;
+}
+
+void setEnvVar(const char* key, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(key, value.c_str());
+#else
+    setenv(key, value.c_str(), 1);
+#endif
+}
+
+std::mutex g_hwLogMu;
+std::string g_hwLog;
+bool g_hwSuccess = false;
+bool g_hwFailed = false;
+std::string g_hwPixFmt;
+
+void resetHwLog() {
+    std::lock_guard lock(g_hwLogMu);
+    g_hwLog.clear();
+    g_hwSuccess = false;
+    g_hwFailed = false;
+    g_hwPixFmt.clear();
+}
+
+void hwLogCallback(void* /*service*/, int level, const char* format, va_list args) {
+    char buf[2048];
+    va_list copy;
+    va_copy(copy, args);
+    vsnprintf(buf, sizeof(buf), format, copy);
+    va_end(copy);
+    if (level <= MLT_LOG_INFO) fputs(buf, stderr);
+    std::lock_guard lock(g_hwLogMu);
+    g_hwLog.append(buf);
+    if (g_hwLog.size() > 16384) g_hwLog.erase(0, g_hwLog.size() - 16384);
+    const std::string s(buf);
+    auto grabPix = [&](const char* key) {
+        auto pos = s.find(key);
+        if (pos == std::string::npos) return;
+        pos += std::strlen(key);
+        while (pos < s.size() && s[pos] == ' ') ++pos;
+        size_t end = pos;
+        while (end < s.size() && s[end] != ' ' && s[end] != '\n' && s[end] != '\r') ++end;
+        if (end > pos) g_hwPixFmt = s.substr(pos, end - pos);
+    };
+    if (s.find("av_hwdevice_ctx_create() success") != std::string::npos) {
+        g_hwSuccess = true;
+        grabPix("hwaccel ");
+    }
+    if (s.find("av_hwdevice_ctx_create() failed") != std::string::npos ||
+        s.find("failed to find hw_pix_fmt") != std::string::npos) {
+        g_hwFailed = true;
+        grabPix("hwaccel ");
+    }
+}
+
+void installHwLogCallback() {
+    mlt_log_set_level(MLT_LOG_INFO);
+    mlt_log_set_callback(hwLogCallback);
+}
+
+std::string runCommandCapture(const char* cmd) {
+    std::string out;
+#ifdef _WIN32
+    FILE* pipe = _popen(cmd, "r");
+#else
+    FILE* pipe = popen(cmd, "r");
+#endif
+    if (!pipe) return out;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), pipe)) out += buf;
+#ifdef _WIN32
+    _pclose(pipe);
+#else
+    pclose(pipe);
+#endif
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
+    return out;
+}
+
+std::string posixPath(const std::filesystem::path& p) {
+    return montaduo::pathToUtf8(p.lexically_normal());
+}
+
+mlt_profile makeProfile(int width, int height, int fpsNum, int fpsDen) {
+    const char* name = (width >= 3840) ? "uhd_2160p_24" : "atsc_1080p_24";
+    mlt_profile profile = mlt_profile_init(name);
+    if (!profile) profile = mlt_profile_init(nullptr);
+    if (!profile) return nullptr;
+    profile->width = width;
+    profile->height = height;
+    profile->frame_rate_num = fpsNum;
+    profile->frame_rate_den = fpsDen > 0 ? fpsDen : 1;
+    profile->sample_aspect_num = 1;
+    profile->sample_aspect_den = 1;
+    profile->display_aspect_num = width;
+    profile->display_aspect_den = height;
+    profile->progressive = 1;
+    profile->colorspace = mlt_colorspace_bt709;
+    profile->is_explicit = 1;
+    return profile;
+}
+
+}  // namespace
+
+#ifdef _WIN32
+static std::string nvidiaSmiCommand(const char* args) {
+    const char* root = std::getenv("SystemRoot");
+    if (!root || !*root) root = std::getenv("WINDIR");
+    if (!root || !*root) return {};
+    return std::string(root) + "\\System32\\nvidia-smi.exe " + args;
+}
+#endif
+
+std::string detectHardware() {
+    std::string out = "unknown";
+#ifdef _WIN32
+    const std::string fromSystem = nvidiaSmiCommand("--query-gpu=name --format=csv,noheader");
+    const char* pathCmd = "nvidia-smi --query-gpu=name --format=csv,noheader";
+    const char* cmds[] = {fromSystem.empty() ? pathCmd : fromSystem.c_str(), pathCmd};
+    for (const char* cmd : cmds) {
+        FILE* pipe = _popen(cmd, "r");
+        if (!pipe) continue;
+        char buf[256] = {};
+        if (fgets(buf, sizeof(buf), pipe)) {
+            out = buf;
+            while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+        }
+        _pclose(pipe);
+        if (out != "unknown" && !out.empty()) break;
+    }
+#endif
+    return out;
+}
+
+
+std::filesystem::path defaultMltPrefix() {
+#ifdef _WIN32
+    for (const auto* name : {L"MONTADUO_MLT_PREFIX", L"MLT_PREFIX"}) {
+        if (const auto* value = _wgetenv(name); value && *value) return value;
+    }
+    std::wstring executable(32768, L'\0');
+    const auto size = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (size && size < executable.size()) {
+        executable.resize(size);
+        const auto directory = std::filesystem::path(executable).parent_path();
+        if (std::filesystem::is_directory(directory / "lib" / "mlt")
+            || std::filesystem::is_directory(directory / "lib" / "mlt-7")) return directory;
+    }
+#else
+    for (const auto* name : {"MONTADUO_MLT_PREFIX", "MLT_PREFIX"}) {
+        if (const auto* value = std::getenv(name); value && *value) return value;
+    }
+#endif
+    return {};
+}
+
+Engine::Engine(std::filesystem::path mltPrefix)
+    : prefix_(mltPrefix.empty() ? defaultMltPrefix() : std::move(mltPrefix)) {
+    std::filesystem::path repo;
+    std::filesystem::path data;
+    if (!prefix_.empty()) {
+        if (std::filesystem::exists(prefix_ / "lib" / "mlt"))
+            repo = prefix_ / "lib" / "mlt";
+        else if (std::filesystem::exists(prefix_ / "lib" / "mlt-7"))
+            repo = prefix_ / "lib" / "mlt-7";
+        else
+            repo = prefix_;
+        if (std::filesystem::exists(prefix_ / "share" / "mlt"))
+            data = prefix_ / "share" / "mlt";
+        else if (std::filesystem::exists(prefix_ / "share" / "mlt-7"))
+            data = prefix_ / "share" / "mlt-7";
+    }
+    const std::string dataPath = posixPath(data);
+    const std::string repoPath = posixPath(repo);
+    // The factory owns process-wide MLT worker pools. Keep them alive across
+    // timeline graph rebuilds, thumbnail generators and export engines.
+    static const auto factory = [&] {
+        if (!data.empty()) setEnvVar("MLT_DATA", dataPath);
+        if (!repo.empty()) setEnvVar("MLT_REPOSITORY", repoPath);
+        // mlt_factory_init's argument is the module directory (MLT_REPOSITORY), not the install prefix.
+#ifdef _WIN32
+        // The MSVC dirent shim also consults its thread's locale while enumerating modules.
+        const int previousLocaleMode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+        const std::string previousLocale = std::setlocale(LC_CTYPE, nullptr);
+        std::setlocale(LC_CTYPE, ".UTF8");
+#endif
+        const auto factory = mlt_factory_init(repo.empty() ? nullptr : repoPath.c_str());
+#ifdef _WIN32
+        std::setlocale(LC_CTYPE, previousLocale.c_str());
+        _configthreadlocale(previousLocaleMode);
+#endif
+        return factory;
+    }();
+    if (!factory) {
+        error_ = "mlt_factory_init failed repo=" + repoPath + " data=" + dataPath;
+        return;
+    }
+    ok_ = true;
+}
+
+void Engine::applyHwAccelEnvironment() {
+    if (hwAccel_.empty()) return;
+    setEnvVar("MLT_AVFORMAT_HWACCEL", hwAccel_);
+    if (!std::getenv("MLT_AVFORMAT_HWACCEL_DEVICE")) setEnvVar("MLT_AVFORMAT_HWACCEL_DEVICE", "0");
+    // Do not set MLT_AVFORMAT_HWACCEL_PPS; a threshold would disable hwaccel when PPS exceeds it.
+    installHwLogCallback();
+}
+
+void Engine::setHwAccel(std::string name) {
+    hwAccel_ = std::move(name);
+    usedHardwareDecode_ = false;
+    hwEvidence_.clear();
+    hwPixFmt_.clear();
+    resetHwLog();
+    applyHwAccelEnvironment();
+}
+
+void Engine::harvestHwFlag() {
+    std::lock_guard lock(g_hwLogMu);
+    if (!g_hwPixFmt.empty()) hwPixFmt_ = g_hwPixFmt;
+    hwEvidence_ = g_hwLog;
+    // Only claim hardware decode when MLT reports a successful hwdevice context.
+    usedHardwareDecode_ = g_hwSuccess && !g_hwFailed && !hwAccel_.empty();
+    if (g_hwSuccess && g_hwFailed) usedHardwareDecode_ = false;
+}
+
+std::string Engine::sampleNvidiaUtilization() {
+#ifdef _WIN32
+    const std::string fromSystem = nvidiaSmiCommand(
+        "--query-gpu=utilization.decoder,utilization.gpu,utilization.encoder --format=csv,noheader,nounits");
+    const char* pathCmd =
+        "nvidia-smi --query-gpu=utilization.decoder,utilization.gpu,utilization.encoder --format=csv,noheader,nounits";
+    const char* cmds[] = {fromSystem.empty() ? pathCmd : fromSystem.c_str(), pathCmd};
+    for (const char* cmd : cmds) {
+        auto out = runCommandCapture(cmd);
+        if (!out.empty() && out.find("error") == std::string::npos && out.find("Error") == std::string::npos) return out;
+    }
+#endif
+    return {};
+}
+
+int Engine::pumpFrames(int count) {
+    if (!tractor_ || count <= 0) return 0;
+    auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    int pulled = 0;
+    for (int i = 0; i < count; ++i) {
+        mlt_producer_seek(producer, static_cast<mlt_position>(i));
+        mlt_frame fr = nullptr;
+        mlt_service_get_frame(MLT_PRODUCER_SERVICE(producer), &fr, 0);
+        if (!fr) continue;
+        uint8_t* image = nullptr;
+        mlt_image_format fmt = mlt_image_rgb;
+        int w = 0, h = 0;
+        if (mlt_frame_get_image(fr, &image, &fmt, &w, &h, 0) == 0 && image) ++pulled;
+        mlt_frame_close(fr);
+    }
+    harvestHwFlag();
+    return pulled;
+}
+
+Engine::~Engine() {
+    if (tractor_) mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
+    if (profile_) mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
+}
+
+bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio) {
+    if (!ok_) return false;
+    if (tractor_) {
+        mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
+        tractor_ = nullptr;
+    }
+    if (profile_) {
+        mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
+        profile_ = nullptr;
+    }
+    const int width = sequence.width ? sequence.width : 1920;
+    const int height = sequence.height ? sequence.height : 1080;
+    auto* profile = makeProfile(width, height,
+                                static_cast<int>(sequence.frameRate.num),
+                                static_cast<int>(sequence.frameRate.den));
+    if (!profile) {
+        error_ = "mlt_profile_init failed";
+        return false;
+    }
+    profile_ = profile;
+    mlt_tractor tractor = mlt_tractor_new();
+    if (!tractor) {
+        error_ = "mlt_tractor_new failed";
+        return false;
+    }
+    mlt_service_set_profile(MLT_TRACTOR_SERVICE(tractor), profile);
+    tractor_ = tractor;
+    mlt_multitrack multi = mlt_tractor_multitrack(tractor);
+    mlt_service_set_profile(MLT_MULTITRACK_SERVICE(multi), profile);
+    mlt_field field = mlt_tractor_field(tractor);
+
+    std::ostringstream log;
+    log << "profile=" << profile->width << "x" << profile->height << "@"
+        << profile->frame_rate_num << "/" << profile->frame_rate_den
+        << " explicit=" << profile->is_explicit;
+    int produced = 0;
+    int missing = 0;
+    int failed = 0;
+    mlt_position playtime = 0;
+
+    auto connectTrack = [&](mlt_playlist list, int index, bool audioOnly) {
+        auto* producer = MLT_PLAYLIST_PRODUCER(list);
+        playtime = std::max(playtime, mlt_producer_get_playtime(producer));
+        if (audioOnly)
+            mlt_properties_set_int(MLT_PRODUCER_PROPERTIES(producer), "hide", 1);
+        if (mlt_multitrack_connect(multi, producer, index) != 0) {
+            ++failed;
+        } else {
+            if (!audioOnly) {
+                auto* composite = mlt_factory_transition(profile, "composite", nullptr);
+                if (composite) {
+                    auto* properties = MLT_TRANSITION_PROPERTIES(composite);
+                    mlt_properties_set_int(properties, "always_active", 1);
+                    mlt_properties_set_int(properties, "fill", 1);
+                    mlt_properties_set(properties, "halign", "center");
+                    mlt_properties_set(properties, "valign", "middle");
+                    if (mlt_field_plant_transition(field, composite, 0, index) != 0) ++failed;
+                    mlt_transition_close(composite);
+                } else {
+                    ++failed;
+                }
+            }
+            auto* mix = mlt_factory_transition(profile, "mix", "-1");
+            if (mix) {
+                auto* properties = MLT_TRANSITION_PROPERTIES(mix);
+                mlt_properties_set_int(properties, "always_active", 1);
+                mlt_properties_set_int(properties, "sum", 1);
+                if (mlt_field_plant_transition(field, mix, 0, index) != 0) ++failed;
+                mlt_transition_close(mix);
+            } else {
+                ++failed;
+            }
+        }
+        mlt_playlist_close(list);
+    };
+
+    auto appendClips = [&](const Track& track) -> mlt_playlist {
+        mlt_playlist list = mlt_playlist_new(profile);
+        mlt_service_set_profile(MLT_PLAYLIST_SERVICE(list), profile);
+        log << " | track=" << track.trackId << " clips=" << track.clips.size();
+        int64_t position = 0;
+        for (const auto& clip : track.clips) {
+            if (!clip.enabled) continue;
+            auto it = media_.find(clip.assetVersionId);
+            if (it == media_.end()) {
+                ++missing;
+                log << " missing:" << clip.assetVersionId;
+                continue;
+            }
+            const auto resource = posixPath(it->second);
+            if (!hwAccel_.empty()) applyHwAccelEnvironment();
+            // Normalize source dimensions, pixel formats and audio to the graph profile.
+            mlt_producer prod = mlt_factory_producer(profile, "loader-nogl", resource.c_str());
+            if (prod && !hwAccel_.empty()) {
+                mlt_properties_set(MLT_PRODUCER_PROPERTIES(prod), "hwaccel", hwAccel_.c_str());
+            }
+            if (!prod) {
+                ++failed;
+                log << " fail:" << resource;
+                continue;
+            }
+            const auto start = ticksToProjectFrame(clip.sourceStart.pts, clip.sourceStart.timeBase, sequence.frameRate);
+            const auto end = start + clip.timeline.duration();
+            if (start < 0 || end <= start || end - 1 > std::numeric_limits<mlt_position>::max()
+                || clip.timeline.begin < position) {
+                ++failed;
+                log << " invalid-range:" << clip.clipId;
+                mlt_producer_close(prod);
+                continue;
+            }
+            if (clip.timeline.begin > position)
+                mlt_playlist_blank(list, static_cast<mlt_position>(clip.timeline.begin - position - 1));
+            const auto in = static_cast<mlt_position>(start);
+            const auto out = static_cast<mlt_position>(end - 1);
+            const bool isVideo = track.kind == TrackKind::Video;
+            const auto& tr = clip.transform;
+            if (isVideo && (tr.scale != 1.0 || tr.rotationDeg != 0.0 || tr.x != 0.0 || tr.y != 0.0)) {
+                mlt_filter aff = mlt_factory_filter(profile, "affine", "colour:#00000000");
+                if (aff) {
+                    const double sc = tr.scale <= 0.01 ? 0.01 : tr.scale;
+                    const double tw = static_cast<double>(width) * sc;
+                    const double th = static_cast<double>(height) * sc;
+                    const double tx = tr.x + (static_cast<double>(width) - tw) / 2.0;
+                    const double ty = tr.y + (static_cast<double>(height) - th) / 2.0;
+                    char geo[160];
+                    std::snprintf(geo, sizeof(geo), "%f %f %f %f 1", tx, ty, tw, th);
+                    mlt_properties_set(MLT_FILTER_PROPERTIES(aff), "transition.rect", geo);
+                    mlt_properties_set_int(MLT_FILTER_PROPERTIES(aff), "transition.fill", 1);
+                    mlt_properties_set_int(MLT_FILTER_PROPERTIES(aff), "transition.distort", 0);
+                    mlt_properties_set_double(MLT_FILTER_PROPERTIES(aff), "transition.fix_rotate_z", tr.rotationDeg);
+                    mlt_producer_attach(prod, aff);
+                    mlt_filter_close(aff);
+                    log << " affine:s=" << sc << ",r=" << tr.rotationDeg;
+                } else {
+                    ++failed;
+                    log << " affine-unavailable:" << clip.clipId;
+                }
+            }
+            const double gain = clip.audio.gainDb + track.gainDb;
+            const bool muted = clip.audio.muted || track.muted;
+            if (muted || gain != 0.0) {
+                mlt_filter vol = mlt_factory_filter(profile, "volume", nullptr);
+                if (vol) {
+                    mlt_properties_set_double(MLT_FILTER_PROPERTIES(vol), "gain", muted ? -60.0 : gain);
+                    mlt_producer_attach(prod, vol);
+                    mlt_filter_close(vol);
+                }
+            }
+            mlt_playlist_append_io(list, prod, in, out);
+            position = clip.timeline.end;
+            log << " ok:" << resource << " playtime=" << mlt_producer_get_playtime(prod);
+            mlt_producer_close(prod);
+            ++produced;
+        }
+        // Empty tracks stay empty so a black slug cannot cover picture on other tracks.
+        return list;
+    };
+
+    // Keep a continuous picture and silence at the base of the graph.
+    auto* background = mlt_factory_producer(profile, "color", "black");
+    if (!background) {
+        error_ = "MLT black background unavailable";
+        return false;
+    }
+    if (mlt_multitrack_connect(multi, background, 0) != 0) ++failed;
+    int index = 1;
+    for (const auto& track : sequence.videoTracks) {
+        connectTrack(appendClips(track), index++, false);
+    }
+    for (const auto& track : sequence.audioTracks) {
+        connectTrack(appendClips(track), index++, true);
+    }
+    for (const auto& audio : extraAudio) {
+        const auto resource = posixPath(audio);
+        mlt_producer prod = mlt_factory_producer(profile, "loader-nogl", resource.c_str());
+        if (!prod) continue;
+        mlt_playlist list = mlt_playlist_new(profile);
+        mlt_playlist_append(list, prod);
+        mlt_producer_close(prod);
+        connectTrack(list, index++, true);
+        ++produced;
+    }
+    const auto backgroundLength = std::clamp<int64_t>(
+        std::max({int64_t{1}, minFrames_, static_cast<int64_t>(playtime)}),
+        1, std::numeric_limits<mlt_position>::max());
+    mlt_properties_set_position(MLT_PRODUCER_PROPERTIES(background), "length",
+                                static_cast<mlt_position>(backgroundLength));
+    mlt_producer_set_in_and_out(background, 0, static_cast<mlt_position>(backgroundLength - 1));
+    mlt_producer_close(background);
+    mlt_tractor_refresh(tractor);
+    mlt_service_set_profile(MLT_PRODUCER_SERVICE(mlt_tractor_producer(tractor)), profile);
+    if (minFrames_ > 0) {
+        auto* prod = mlt_tractor_producer(tractor);
+        mlt_properties_set(MLT_PRODUCER_PROPERTIES(prod), "eof", "loop");
+        mlt_producer_set_in_and_out(prod, 0, minFrames_ - 1);
+    }
+    auto* tractorProd = mlt_tractor_producer(tractor);
+    log << " | tractorPlaytime=" << mlt_producer_get_playtime(tractorProd)
+        << " tracks=" << index << " produced=" << produced << " missing=" << missing
+        << " failed=" << failed;
+    completeGraph_ = missing == 0 && failed == 0 && produced > 0;
+    graphLog_ = log.str();
+    if (produced == 0) {
+        error_ = "no avformat producers attached: " + graphLog_;
+        return false;
+    }
+    return true;
+}
+
+SeekReport Engine::measureSeek(const std::string& label, int count, uint32_t seed, bool hot, int rounds) {
+    SeekReport report;
+    report.label = label;
+    report.hardware = detectHardware();
+    report.hot = hot;
+    report.count = count;
+    if (!tractor_) {
+        error_ = "graph not built";
+        return report;
+    }
+    auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    const auto length = std::max<mlt_position>(mlt_producer_get_playtime(producer), 24);
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(0, static_cast<int>(length - 1));
+    std::vector<int64_t> frames;
+    frames.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) frames.push_back(dist(rng));
+
+    auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    auto runRound = [&](std::vector<double>& times) {
+        for (auto frame : frames) {
+            const auto t0 = std::chrono::steady_clock::now();
+            mlt_producer_seek(producer, static_cast<mlt_position>(frame));
+            mlt_frame fr = nullptr;
+            mlt_service_get_frame(MLT_PRODUCER_SERVICE(producer), &fr, 0);
+            if (fr) {
+                uint8_t* image = nullptr;
+                mlt_image_format fmt = mlt_image_rgb;
+                int w = profile ? profile->width : 0;
+                int h = profile ? profile->height : 0;
+                mlt_frame_get_image(fr, &image, &fmt, &w, &h, 1);
+                mlt_frame_close(fr);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+    };
+
+    std::vector<double> times;
+    if (hot) {
+        std::vector<double> warmup;
+        for (int r = 0; r < std::max(1, rounds); ++r) runRound(warmup);
+        times.clear();
+        runRound(times);
+    } else {
+        runRound(times);
+    }
+    report.p50Ms = percentile(times, 50);
+    report.p95Ms = percentile(times, 95);
+    if (!times.empty()) report.maxMs = *std::max_element(times.begin(), times.end());
+    for (size_t i = 0; i < frames.size() && i < times.size(); ++i)
+        report.samples.push_back(SeekSample{frames[i], times[i]});
+    return report;
+}
+
+PlayReport Engine::measurePlayback(const std::string& label, double seconds, int fps) {
+    PlayReport report;
+    report.label = label;
+    report.hardware = detectHardware();
+    report.seconds = seconds;
+    report.targetFps = fps;
+    if (!tractor_) return report;
+    auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    const int frames = std::max(1, static_cast<int>(std::lround(seconds * fps)));
+    const auto frameBudget = std::chrono::duration<double>(1.0 / std::max(1, fps));
+    const auto start = std::chrono::steady_clock::now();
+    int late = 0;
+    double maxAv = 0;
+    int64_t audioSamples = 0;
+    int frequency = 48000;
+    for (int i = 0; i < frames; ++i) {
+        const auto deadline = start + frameBudget * (i + 1);
+        mlt_producer_seek(producer, i);
+        mlt_frame fr = nullptr;
+        mlt_service_get_frame(MLT_PRODUCER_SERVICE(producer), &fr, 0);
+        if (fr) {
+            uint8_t* image = nullptr;
+            mlt_image_format fmt = mlt_image_rgb;
+            int w = profile ? profile->width : 0;
+            int h = profile ? profile->height : 0;
+            mlt_frame_get_image(fr, &image, &fmt, &w, &h, 1);
+            void* audio = nullptr;
+            mlt_audio_format afmt = mlt_audio_s16;
+            int channels = 2, samples = 0;
+            mlt_frame_get_audio(fr, &audio, &afmt, &frequency, &channels, &samples);
+            if (audio && samples > 0) audioSamples += samples;
+            const double videoSec = static_cast<double>(i + 1) / std::max(1, fps);
+            const double audioSec = frequency > 0 ? static_cast<double>(audioSamples) / frequency : 0;
+            maxAv = std::max(maxAv, std::abs(audioSec - videoSec) * fps);
+            mlt_frame_close(fr);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now > deadline) late++;
+        else std::this_thread::sleep_until(deadline);
+        report.framesPulled++;
+    }
+    report.lateFrames = late;
+    report.dropPercent = 100.0 * late / std::max(1, frames);
+    report.avErrorFrames = maxAv;
+    harvestHwFlag();
+    report.usedHardwareDecode = usedHardwareDecode_ && !hwAccel_.empty();
+    report.hwAccelRequested = hwAccel_;
+    report.hwDecodePixFmt = hwPixFmt_;
+    report.hwDecodeEvidence = hwEvidence_;
+    return report;
+}
+
+ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps) {
+    ExportReport report;
+    report.outputPath = output.string();
+    if (!tractor_ || !profile_ || !completeGraph_) {
+        report.notes = "graph is missing media or a required effect";
+        return report;
+    }
+    std::filesystem::create_directories(output.parent_path());
+    auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    mlt_consumer consumer = mlt_factory_consumer(profile, "avformat", nullptr);
+    if (!consumer) {
+        report.notes = "avformat consumer unavailable";
+        return report;
+    }
+    const auto target = posixPath(output);
+    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "target", target.c_str());
+    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vcodec", "libx264");
+    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "acodec", "aac");
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "real_time", 0);
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "terminate_on_pause", 1);
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "width", profile->width);
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "height", profile->height);
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "frequency", 48000);
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "channels", 2);
+    auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "eof", "pause");
+    mlt_producer_seek(producer, static_cast<mlt_position>(beginFrame));
+    mlt_producer_set_in_and_out(producer, static_cast<mlt_position>(beginFrame), static_cast<mlt_position>(endFrame - 1));
+    mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer), "in", static_cast<mlt_position>(beginFrame));
+    mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer), "out", static_cast<mlt_position>(endFrame - 1));
+    mlt_consumer_connect(consumer, MLT_PRODUCER_SERVICE(producer));
+    mlt_consumer_start(consumer);
+    const auto exportDeadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(static_cast<long long>(std::max<int64_t>(60, (endFrame - beginFrame) / std::max(1, fps) + 90)));
+    bool timedOut = false;
+    while (!mlt_consumer_is_stopped(consumer)) {
+        if (std::chrono::steady_clock::now() > exportDeadline) {
+            mlt_consumer_stop(consumer);
+            timedOut = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    mlt_consumer_close(consumer);
+    if (timedOut) {
+        report.notes = "export timed out; eof was set to pause";
+        return report;
+    }
+    std::error_code fileError;
+    if (std::filesystem::file_size(output, fileError) == 0 || fileError) {
+        report.notes = "MLT did not write a complete output file";
+        return report;
+    }
+    report.width = profile->width;
+    report.height = profile->height;
+    report.frameCount = static_cast<int>(endFrame - beginFrame);
+    report.sampleRate = 48000;
+    report.notes = "exported via MLT avformat; frame-id and pulse comparison is done by the Python checker";
+    return report;
+}
+
+void Engine::setMinFrames(int64_t frames) { minFrames_ = frames; }
+
+static bool readRgb(mlt_frame frame, mlt_profile profile, int& width, int& height,
+                    std::vector<uint8_t>& rgb) {
+    if (!mlt_frame_has_convert_image(frame)) {
+        if (const auto converter = mlt_factory_filter(profile, "imageconvert", nullptr)) {
+            mlt_filter_process(converter, frame);
+            mlt_filter_close(converter);
+        }
+    }
+    uint8_t* image = nullptr;
+    auto format = mlt_image_rgb;
+    if (mlt_frame_get_image(frame, &image, &format, &width, &height, 0) != 0
+        || !image || width <= 0 || height <= 0 || format != mlt_image_rgb) return false;
+
+    const auto bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3;
+    int bufferedBytes = 0;
+    const auto stored = mlt_properties_get_data(MLT_FRAME_PROPERTIES(frame), "image", &bufferedBytes);
+    if (stored == image && bufferedBytes > 0 && static_cast<size_t>(bufferedBytes) < bytes) return false;
+    rgb.assign(image, image + bytes);
+    return true;
+}
+
+bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb) {
+    if (!tractor_) return false;
+    auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    mlt_producer_seek(producer, static_cast<mlt_position>(frame));
+    mlt_frame fr = nullptr;
+    mlt_service_get_frame(MLT_PRODUCER_SERVICE(producer), &fr, 0);
+    if (!fr) return false;
+    int w = profile ? profile->width : 0;
+    int h = profile ? profile->height : 0;
+    const bool ok = readRgb(fr, profile, w, h, rgb);
+    if (ok) {
+        width = w;
+        height = h;
+    }
+    mlt_frame_close(fr);
+    return ok;
+}
+
+bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
+                              int maxW, int maxH) {
+    if (!ok_ || !profile_) return false;
+    try {
+    auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    const auto resource = posixPath(media);
+    if (!hwAccel_.empty()) applyHwAccelEnvironment();
+    mlt_producer prod = mlt_factory_producer(profile, "avformat", resource.c_str());
+    if (!prod) return false;
+    if (!hwAccel_.empty()) mlt_properties_set(MLT_PRODUCER_PROPERTIES(prod), "hwaccel", hwAccel_.c_str());
+    mlt_producer_seek(prod, static_cast<mlt_position>(frame));
+    mlt_frame fr = nullptr;
+    mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod), &fr, 0);
+    if (!fr) {
+        mlt_producer_close(prod);
+        return false;
+    }
+    int w = (maxW > 0) ? maxW : profile->width;
+    int h = (maxH > 0) ? maxH : profile->height;
+    const bool ok = readRgb(fr, profile, w, h, rgb);
+    if (ok) {
+        width = w;
+        height = h;
+    }
+    mlt_frame_close(fr);
+    mlt_producer_close(prod);
+    harvestHwFlag();
+    return ok;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool Engine::getMediaAudioPeaks(const std::filesystem::path& media, int64_t beginFrame, int64_t endFrame, int buckets,
+                               std::vector<float>& peaks) {
+    peaks.clear();
+    if (!ok_ || !profile_ || buckets <= 0) return false;
+    if (endFrame <= beginFrame) endFrame = beginFrame + 1;
+    auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    const auto resource = posixPath(media);
+    mlt_producer prod = mlt_factory_producer(profile, "avformat", resource.c_str());
+    if (!prod) return false;
+    int fps = 24;
+    if (profile->frame_rate_den > 0) fps = std::max(1, profile->frame_rate_num / profile->frame_rate_den);
+    peaks.assign(static_cast<size_t>(buckets), 0.f);
+    const int64_t span = endFrame - beginFrame;
+    bool any = false;
+    for (int b = 0; b < buckets; ++b) {
+        const int64_t frame = beginFrame + (span * b) / buckets;
+        mlt_producer_seek(prod, static_cast<mlt_position>(frame));
+        mlt_frame fr = nullptr;
+        mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod), &fr, 0);
+        if (!fr) continue;
+        void* audio = nullptr;
+        mlt_audio_format afmt = mlt_audio_s16;
+        int freq = 48000;
+        int ch = 2;
+        int samples = freq / fps;
+        if (mlt_frame_get_audio(fr, &audio, &afmt, &freq, &ch, &samples) == 0 && audio && samples > 0) {
+            auto* s16 = reinterpret_cast<const int16_t*>(audio);
+            int peak = 0;
+            const int count = samples * std::max(1, ch);
+            for (int i = 0; i < count; ++i) {
+                const int a = std::abs(static_cast<int>(s16[i]));
+                if (a > peak) peak = a;
+            }
+            peaks[static_cast<size_t>(b)] = static_cast<float>(peak) / 32768.f;
+            any = true;
+        }
+        mlt_frame_close(fr);
+    }
+    mlt_producer_close(prod);
+    return any;
+}
+
+bool Engine::grabFrame(int64_t frame, const std::filesystem::path& ppmPath) {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgb;
+    if (!getFrameRgb(frame, w, h, rgb)) return false;
+    std::filesystem::create_directories(ppmPath.parent_path());
+    std::ofstream out(ppmPath, std::ios::binary);
+    out << "P6\n" << w << " " << h << "\n255\n";
+    out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+    harvestHwFlag();
+    return out.good();
+}
+
+bool Engine::getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vector<int16_t>& pcm) {
+    pcm.clear();
+    if (!tractor_) return false;
+    auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    if (!producer) return false;
+    mlt_producer_seek(producer, static_cast<mlt_position>(frame));
+    mlt_frame fr = nullptr;
+    mlt_service_get_frame(MLT_PRODUCER_SERVICE(producer), &fr, 0);
+    if (!fr) return false;
+    void* audio = nullptr;
+    mlt_audio_format afmt = mlt_audio_s16;
+    int freq = 48000;
+    int ch = 2;
+    int fps = 24;
+    if (profile && profile->frame_rate_den > 0) fps = std::max(1, profile->frame_rate_num / profile->frame_rate_den);
+    int samples = freq / fps;
+    if (mlt_frame_get_audio(fr, &audio, &afmt, &freq, &ch, &samples) != 0 || !audio || samples <= 0) {
+        mlt_frame_close(fr);
+        return false;
+    }
+    auto* s16 = reinterpret_cast<const int16_t*>(audio);
+    pcm.assign(s16, s16 + static_cast<size_t>(samples) * static_cast<size_t>(std::max(1, ch)));
+    sampleRate = freq;
+    channels = ch;
+    mlt_frame_close(fr);
+    return true;
+}
+
+AuditionReport Engine::auditionToSpeakers(int64_t startFrame, int milliseconds) {
+    AuditionReport report;
+    if (milliseconds < 40) milliseconds = 40;
+    if (milliseconds > 400) milliseconds = 400;  // keep self-test brief and quiet
+    report.durationMs = milliseconds;
+    std::vector<int16_t> pcm;
+    int rate = 48000;
+    int channels = 2;
+    if (tractor_) {
+        const int fps = 24;
+        const int frames = std::max(1, (milliseconds * fps + 999) / 1000);
+        for (int i = 0; i < frames; ++i) {
+            int sr = 0, ch = 0;
+            std::vector<int16_t> part;
+            if (getAudioS16(startFrame + i, sr, ch, part) && !part.empty()) {
+                if (sr > 0) rate = sr;
+                if (ch > 0) channels = ch;
+                pcm.insert(pcm.end(), part.begin(), part.end());
+                report.framesPulled++;
+            }
+        }
+    }
+    if (pcm.empty()) {
+        // Device-path fallback: a short quiet tone so the speaker route can still be verified.
+        const int samples = rate * milliseconds / 1000;
+        pcm.resize(static_cast<size_t>(samples) * static_cast<size_t>(channels));
+        const double amp = 0.05 * 32767.0;  // about -26 dBFS
+        for (int i = 0; i < samples; ++i) {
+            const auto s = static_cast<int16_t>(amp * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / rate));
+            for (int c = 0; c < channels; ++c) pcm[static_cast<size_t>(i * channels + c)] = s;
+        }
+        report.notes = "tone-fallback";
+    }
+    int peak = 0;
+    for (auto s : pcm) peak = std::max(peak, std::abs(static_cast<int>(s)));
+    report.peak = peak;
+    report.signalDetected = peak >= 32;
+    // Courtesy attenuation if the source is very loud.
+    if (peak > 8000) {
+        const double g = 8000.0 / peak;
+        for (auto& s : pcm) s = static_cast<int16_t>(s * g);
+    }
+#ifdef _WIN32
+    WAVEFORMATEX fmt{};
+    fmt.wFormatTag = WAVE_FORMAT_PCM;
+    fmt.nChannels = static_cast<WORD>(channels);
+    fmt.nSamplesPerSec = static_cast<DWORD>(rate);
+    fmt.wBitsPerSample = 16;
+    fmt.nBlockAlign = static_cast<WORD>(fmt.nChannels * fmt.wBitsPerSample / 8);
+    fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign;
+    HWAVEOUT out = nullptr;
+    if (waveOutOpen(&out, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+        report.notes = (report.notes.empty() ? "" : report.notes + "; ") + "waveOutOpen failed";
+        return report;
+    }
+    report.deviceOpened = true;
+    WAVEOUTCAPS caps{};
+    if (waveOutGetDevCaps(reinterpret_cast<UINT_PTR>(out), &caps, sizeof(caps)) == MMSYSERR_NOERROR ||
+        waveOutGetDevCaps(WAVE_MAPPER, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
+        report.deviceName = caps.szPname;
+    } else {
+        report.deviceName = "WAVE_MAPPER";
+    }
+    WAVEHDR hdr{};
+    hdr.lpData = reinterpret_cast<LPSTR>(pcm.data());
+    hdr.dwBufferLength = static_cast<DWORD>(pcm.size() * sizeof(int16_t));
+    if (waveOutPrepareHeader(out, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+        if (waveOutWrite(out, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+            report.samplesWritten = static_cast<int>(pcm.size() / std::max(1, channels));
+            const auto waitUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds + 80);
+            while (!(hdr.dwFlags & WHDR_DONE) && std::chrono::steady_clock::now() < waitUntil) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        waveOutUnprepareHeader(out, &hdr, sizeof(hdr));
+    }
+    waveOutReset(out);
+    waveOutClose(out);
+#else
+    report.notes = (report.notes.empty() ? "" : report.notes + "; ") + "speaker audition is Windows-only in this build";
+#endif
+    return report;
+}
+
+}  // namespace montaduo::media

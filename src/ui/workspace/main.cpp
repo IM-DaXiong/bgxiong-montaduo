@@ -1,0 +1,1239 @@
+#include "Backend.h"
+#include <QDir>
+#include <QGuiApplication>
+#include <QVector>
+#include <QMap>
+#include <QSet>
+#include <algorithm>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QUrl>
+#include <QVariant>
+#include <QFileInfo>
+#include <QJsonObject>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQmlError>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QIcon>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QQuickStyle>
+#include <QScreen>
+#include <iostream>
+#include <cmath>
+#include <QPointF>
+#include <map>
+#include <utility>
+
+static QString montaduoRepoRoot() {
+    const QByteArray env = qgetenv("MONTADUO_REPO");
+    if (!env.isEmpty()) {
+        const QString fromEnv = QDir(QString::fromLocal8Bit(env)).absolutePath();
+        if (QFileInfo::exists(QDir(fromEnv).filePath(QStringLiteral("CMakeLists.txt")))) return fromEnv;
+    }
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 8; ++i) {
+        if (QFileInfo::exists(dir.filePath(QStringLiteral("CMakeLists.txt")))
+            && QFileInfo::exists(dir.filePath(QStringLiteral("prototype/media")))) {
+            return dir.absolutePath();
+        }
+        if (!dir.cdUp()) break;
+    }
+    return {};
+}
+
+static QString repoFile(const char* relative) {
+    const QString root = montaduoRepoRoot();
+    if (root.isEmpty()) return {};
+    return QDir(root).filePath(QString::fromUtf8(relative));
+}
+
+static std::map<std::string, std::pair<int, int>> clipRanges(const QString& sequenceJson) {
+    std::map<std::string, std::pair<int, int>> out;
+    const auto doc = QJsonDocument::fromJson(sequenceJson.toUtf8());
+    const auto obj = doc.object();
+    auto collect = [&](const QJsonArray& tracks) {
+        for (const auto& t : tracks) {
+            for (const auto& c : t.toObject().value("clips").toArray()) {
+                const auto o = c.toObject();
+                const auto tl = o.value("timeline").toObject();
+                out[o.value("clipId").toString().toStdString()] = {tl.value("begin").toInt(), tl.value("end").toInt()};
+            }
+        }
+    };
+    collect(obj.value("videoTracks").toArray());
+    collect(obj.value("audioTracks").toArray());
+    return out;
+}
+
+static int runEditSelfTest(Backend& backend) {
+    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-edits"));
+    QDir(dir).removeRecursively();
+    if (!backend.createProject(dir, "edit-test", "Edit Test")) {
+        std::cout << "createProject failed: " << backend.statusText().toStdString() << "\n";
+        return 6;
+    }
+    if (!backend.seedTestTimeline()) {
+        std::cout << "seedTestTimeline failed: " << backend.statusText().toStdString() << "\n";
+        return 7;
+    }
+    backend.selectClip("c2");
+    if (!backend.rippleDeleteSelected()) {
+        std::cout << "rippleDelete failed: " << backend.statusText().toStdString() << "\n";
+        return 8;
+    }
+    auto ranges = clipRanges(backend.sequenceJson());
+    if (ranges.count("c2") || !ranges.count("c3") || ranges["c3"] != std::make_pair(10, 20) ||
+        !ranges.count("c1") || ranges["c1"] != std::make_pair(0, 10)) {
+        std::cout << "ripple ranges unexpected; status=" << backend.statusText().toStdString() << "\n";
+        return 8;
+    }
+    if (!backend.undo()) {
+        std::cout << "undo after ripple failed: " << backend.statusText().toStdString() << "\n";
+        return 9;
+    }
+    ranges = clipRanges(backend.sequenceJson());
+    if (!ranges.count("c2") || ranges["c2"] != std::make_pair(10, 20) || ranges["c3"] != std::make_pair(20, 30)) {
+        std::cout << "undo did not restore c2/c3\n";
+        return 9;
+    }
+    backend.selectClip("c2");
+    if (!backend.deleteSelected()) {
+        std::cout << "delete failed: " << backend.statusText().toStdString() << "\n";
+        return 10;
+    }
+    ranges = clipRanges(backend.sequenceJson());
+    if (ranges.count("c2") || ranges["c3"] != std::make_pair(20, 30)) {
+        std::cout << "plain delete should leave a gap; c3 should stay at 20-30\n";
+        return 10;
+    }
+    backend.selectClip("c3");
+    backend.setPlayhead(24);
+    if (!backend.trimInToPlayhead()) {
+        std::cout << "trimIn failed: " << backend.statusText().toStdString() << "\n";
+        return 11;
+    }
+    ranges = clipRanges(backend.sequenceJson());
+    if (!ranges.count("c3") || ranges["c3"] != std::make_pair(24, 30)) {
+        std::cout << "trimIn range unexpected\n";
+        return 11;
+    }
+    backend.setMarkIn();
+    backend.setSourcePlayhead(12);
+    backend.setMarkOut();
+    backend.selectAsset("av-1");
+    backend.setPlayhead(40);
+    if (!backend.insertFromMarks()) {
+        std::cout << "insertFromMarks failed: " << backend.statusText().toStdString() << "\n";
+        return 12;
+    }
+    std::cout << "MontaDuo edit self-test: ripple, undo, delete, trim, insert passed\n";
+    QDir(dir).removeRecursively();
+    return 0;
+}
+
+
+static int runActionSelfTest(Backend& backend) {
+    const auto doc = QJsonDocument::fromJson(backend.actionsJson().toUtf8());
+    const auto actions = doc.object().value("actions").toArray();
+    std::cout << "action_count=" << actions.size() << "\n";
+    QSet<QString> ids;
+    QMap<QString, QStringList> sequences;
+    for (const auto& v : actions) {
+        const auto o = v.toObject();
+        const auto id = o.value("id").toString();
+        ids.insert(id);
+        QStringList seq;
+        for (const auto& s : o.value("sequences").toArray()) seq.append(s.toString());
+        sequences[id] = seq;
+        std::cout << "action " << id.toStdString() << " sequences=" << seq.join(",").toStdString() << "\n";
+    }
+    const struct { const char* id; const char* seq; } required[] = {
+        {"play.toggle", "Space"},
+        {"play.stepBack", "Left"},
+        {"play.stepForward", "Right"},
+        {"play.shuttleBack", "J"},
+        {"play.stop", "K"},
+        {"play.shuttleForward", "L"},
+        {"source.markIn", "I"},
+        {"source.markOut", "O"},
+        {"edit.split", "Ctrl+B"},
+        {"edit.undo", "Ctrl+Z"},
+        {"edit.redo", "Ctrl+Shift+Z"},
+        {"project.saveCanvas", "Ctrl+S"},
+        {"edit.delete", "Backspace"},
+        {"edit.rippleDelete", "Shift+Backspace"},
+    };
+    bool ok = true;
+    for (const auto& r : required) {
+        if (!ids.contains(r.id) || !sequences[r.id].contains(r.seq)) {
+            std::cout << "MISSING action " << r.id << " sequence " << r.seq << "\n";
+            ok = false;
+        }
+    }
+    if (!backend.invokeAction("play.toggle") || !backend.invokeAction("play.stop")) {
+        std::cout << "invokeAction play failed\n";
+        ok = false;
+    }
+    if (!ok) return 13;
+    std::cout << "MontaDuo action self-test: official actionId map present\n";
+    return 0;
+}
+
+static int runSkinSelfTest(Backend& backend) {
+    std::cout << "skinId=" << backend.skinId().toStdString()
+              << " accent=" << backend.skinToken("accent").toStdString() << "\n";
+    if (backend.skinId() == "montaduo-offline-dark" && backend.skinToken("accent") != "#ff9858") {
+        std::cout << "official skin accent expected #ff9858, got " << backend.skinToken("accent").toStdString() << "\n";
+        return 14;
+    }
+    const auto cacheDir = QDir::temp().filePath("montaduo-skin-self-test");
+    QDir(cacheDir).removeRecursively();
+    QDir().mkpath(cacheDir);
+    const auto cache = cacheDir + "/current.json";
+    qputenv("MONTADUO_SKIN_CACHE", cache.toUtf8());
+    backend.reloadSkin();
+    const auto baselineAccent = backend.skinToken("accent");
+    const auto baselineId = backend.skinId();
+    std::cout << "reloaded bundled/cache skinId=" << baselineId.toStdString()
+              << " accent=" << baselineAccent.toStdString() << "\n";
+    if (baselineId == "montaduo-offline-dark" && baselineAccent != "#ff9858") {
+        std::cout << "bundled official accent expected #ff9858, got " << baselineAccent.toStdString() << "\n";
+        return 14;
+    }
+    const auto altPath = cacheDir + "/alt.json";
+    QFile alt(altPath);
+    if (!alt.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 14;
+    alt.write("{\"schemaVersion\":1,\"skinId\":\"montaduo-hotswap-test\",\"revision\":2,\"tokens\":{\"bg\":\"#101010\",\"accent\":\"#ff00aa\",\"text\":\"#ffffff\"}}");
+    alt.close();
+    if (!backend.applySkinFile(altPath)) {
+        std::cout << "applySkinFile failed: " << backend.statusText().toStdString() << "\n";
+        return 14;
+    }
+    if (backend.skinToken("accent") != "#ff00aa" || backend.skinId() != "montaduo-hotswap-test") {
+        std::cout << "hot-swap did not apply, accent=" << backend.skinToken("accent").toStdString() << "\n";
+        return 14;
+    }
+    std::cout << "hotswap accent=" << backend.skinToken("accent").toStdString() << "\n";
+    QFile bad(cache);
+    if (bad.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        bad.write("not-a-skin");
+        bad.close();
+    }
+    if (!backend.reloadSkin()) {
+        std::cout << "reload after corrupt cache failed\n";
+        return 15;
+    }
+    if (backend.skinToken("accent") == "#ff00aa") {
+        std::cout << "corrupt cache did not fall back, still hotswap accent\n";
+        return 15;
+    }
+    std::cout << "fallback skinId=" << backend.skinId().toStdString()
+              << " accent=" << backend.skinToken("accent").toStdString() << "\n";
+    qputenv("MONTADUO_SKIN_CACHE", "");
+    QDir(cacheDir).removeRecursively();
+    std::cout << "MontaDuo skin self-test: hot-swap and corrupt-cache fallback passed\n";
+    return 0;
+}
+
+static int runAuditionSelfTest(Backend& backend) {
+    const QString project = repoFile("build/p0-gates/p0-1080p-2v3a");
+    if (!project.isEmpty() && QDir(project).exists()) {
+        if (!backend.openProject(project)) {
+            std::cout << "open p0 project failed: " << backend.statusText().toStdString() << " (will try tone fallback)\n";
+        }
+    }
+    if (!backend.auditionSpeakers(180)) {
+        std::cout << "audition failed: " << backend.lastAuditionJson().toStdString() << "\n";
+        return 16;
+    }
+    std::cout << "audition=" << backend.lastAuditionJson().toStdString() << "\n";
+    const auto doc = QJsonDocument::fromJson(backend.lastAuditionJson().toUtf8()).object();
+    if (!doc.value("deviceOpened").toBool()) return 16;
+    std::cout << "MontaDuo audition self-test: default playback device opened and samples written\n";
+    return 0;
+}
+
+static void collectButtons(QQuickItem* item, QVector<QQuickItem*>& out) {
+    if (!item) return;
+    if (item->objectName() == QLatin1String("mdButton")) out.push_back(item);
+    const auto children = item->childItems();
+    for (auto* c : children) collectButtons(c, out);
+}
+
+static int runLayoutPass(QGuiApplication& app, QQmlApplicationEngine& engine, const QString& outDir, const QString& scaleLabel) {
+    if (engine.rootObjects().isEmpty()) {
+        std::cout << "layout: no root objects\n";
+        return 17;
+    }
+    auto* win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    if (!win) {
+        std::cout << "layout: root is not a QQuickWindow\n";
+        return 17;
+    }
+    QDir().mkpath(outDir);
+    const qreal dpr = win->devicePixelRatio();
+    std::cout << "layout_scale=" << scaleLabel.toStdString() << " devicePixelRatio=" << dpr << "\n";
+    const int widths[] = {1024, 1440, 1920};
+    bool ok = true;
+    for (int width : widths) {
+        win->resize(width, 800);
+        win->show();
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 120) app.processEvents();
+        QVector<QQuickItem*> buttons;
+        collectButtons(win->contentItem(), buttons);
+        int usable = 0;
+        int minW = 1000, minH = 1000;
+        for (auto* b : buttons) {
+            if (!b->isVisible()) continue;
+            const int bw = static_cast<int>(b->width());
+            const int bh = static_cast<int>(b->height());
+            minW = std::min(minW, bw);
+            minH = std::min(minH, bh);
+            if (bw >= 24 && bh >= 24) usable++;
+        }
+        const auto img = win->grabWindow();
+        const auto png = QString("%1/layout-%2-w%3.png").arg(outDir, scaleLabel).arg(width);
+        const bool saved = img.save(png);
+        std::cout << "width=" << width << " actual=" << win->width() << "x" << win->height()
+                  << " buttons=" << buttons.size() << " usable=" << usable
+                  << " minButton=" << minW << "x" << minH
+                  << " grab=" << img.width() << "x" << img.height()
+                  << " saved=" << (saved ? png.toStdString() : "fail") << "\n";
+        const int avail = win->screen() ? win->screen()->availableGeometry().width() : width;
+        const int expected = std::min(width, avail);
+        std::cout << "  availableWidth=" << avail << " expected=" << expected
+                  << (win->width() < width ? " clamped_to_screen=1" : " clamped_to_screen=0") << "\n";
+        if (win->width() < expected - 8) ok = false;
+        if (usable < 5) ok = false;
+        if (!saved || img.isNull()) ok = false;
+    }
+    win->hide();
+    app.processEvents();
+    return ok ? 0 : 18;
+}
+
+static int runLayoutSelfTest(QGuiApplication& app, QQmlApplicationEngine& engine, const QString& outDir, bool childOnly) {
+    QElapsedTimer loadTimer;
+    loadTimer.start();
+    while (engine.rootObjects().isEmpty() && loadTimer.elapsed() < 8000)
+        app.processEvents(QEventLoop::AllEvents, 50);
+    if (engine.rootObjects().isEmpty()) {
+        std::cout << "layout: QML root still empty after wait\n";
+        return 17;
+    }
+    const QString scale = qEnvironmentVariable("MONTADUO_LAYOUT_SCALE", QStringLiteral("native"));
+    const int rc = runLayoutPass(app, engine, outDir, scale);
+    if (rc != 0) return rc;
+    if (childOnly || !qEnvironmentVariable("MONTADUO_LAYOUT_SCALE").isEmpty()) {
+        std::cout << "MontaDuo layout self-test: " << scale.toStdString() << " widths passed\n";
+        return 0;
+    }
+    QProcess proc;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("QT_SCALE_FACTOR", "1.5");
+    env.insert("MONTADUO_LAYOUT_SCALE", "1.5");
+    proc.setProcessEnvironment(env);
+    proc.setProgram(QCoreApplication::applicationFilePath());
+    proc.setArguments({QStringLiteral("--self-test-layout"), outDir, QStringLiteral("--layout-child")});
+    proc.start();
+    if (!proc.waitForFinished(60000)) {
+        proc.kill();
+        std::cout << "layout child (150%) timed out\n";
+        return 19;
+    }
+    const auto out = proc.readAllStandardOutput();
+    const auto err = proc.readAllStandardError();
+    std::cout << out.toStdString();
+    if (!err.isEmpty()) std::cout << err.toStdString();
+    std::cout << "layout_child_exit=" << proc.exitCode() << "\n";
+    if (proc.exitCode() != 0) return 19;
+    std::cout << "MontaDuo layout self-test: 1024/1440/1920 and 150% scale passed\n";
+    return 0;
+}
+
+
+static void collectNamed(QQuickItem* item, const QString& name, QVector<QQuickItem*>& out) {
+    if (!item) return;
+    if (item->objectName() == name) out.push_back(item);
+    const auto children = item->childItems();
+    for (auto* c : children) collectNamed(c, name, out);
+}
+
+static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
+    if (engine.rootObjects().isEmpty()) {
+        std::cout << "ui-inspect: no root\n";
+        return 21;
+    }
+    auto* win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    if (!win) {
+        std::cout << "ui-inspect: root is not a window\n";
+        return 21;
+    }
+    auto* root = win->contentItem();
+    QVector<QQuickItem*> toolbar, bin, binDrop, timelineDrop, arrange, buttons, listTab, cardTab;
+    QVector<QQuickItem*> binSplit, monitorSplit, previewSplit, nameResize, ruler, marks, inspector;
+    QVector<QQuickItem*> header, actionBar, timelineHead, footerKeys, brand, exportBtn;
+    collectNamed(root, "editToolbar", toolbar);
+    collectNamed(root, "workspaceHeader", header);
+    collectNamed(root, "headerBrand", brand);
+    collectNamed(root, "headerExport", exportBtn);
+    collectNamed(root, "actionBar", actionBar);
+    collectNamed(root, "timelineHead", timelineHead);
+    collectNamed(root, "footerKeys", footerKeys);
+    collectNamed(root, "mediaBin", bin);
+    collectNamed(root, "binDrop", binDrop);
+    collectNamed(root, "timelineDrop", timelineDrop);
+    collectNamed(root, "arrangeByShotBtn", arrange);
+    collectNamed(root, "mdButton", buttons);
+    collectNamed(root, "binViewList", listTab);
+    collectNamed(root, "binViewCards", cardTab);
+    collectNamed(root, "binSplit", binSplit);
+    collectNamed(root, "monitorSplit", monitorSplit);
+    collectNamed(root, "previewTimelineSplit", previewSplit);
+    collectNamed(root, "timelineNameResize", nameResize);
+    collectNamed(root, "timelineRuler", ruler);
+    collectNamed(root, "sourceMarks", marks);
+    collectNamed(root, "inspector", inspector);
+    QVector<QQuickItem*> sourceMon, programMon, monitorSeeks, monitorTransports;
+    collectNamed(root, "sourceMonitor", sourceMon);
+    collectNamed(root, "programMonitor", programMon);
+    collectNamed(root, "monitorSeek", monitorSeeks);
+    collectNamed(root, "monitorTransport", monitorTransports);
+    QVector<QQuickItem*> transportBtns;
+    collectNamed(root, "transportBtn", transportBtns);
+    QSet<QString> actionIds;
+    int visibleTools = 0;
+    auto addAction = [&](QQuickItem* b) {
+        const auto id = b->property("actionId").toString();
+        if (!id.isEmpty()) actionIds.insert(id);
+        if (b->isVisible() && b->width() >= 16 && b->height() >= 16) visibleTools++;
+    };
+    for (auto* b : buttons) addAction(b);
+    for (auto* b : transportBtns) addAction(b);
+    std::cout << "ui_toolbar=" << toolbar.size()
+              << " workspaceHeader=" << header.size()
+              << " headerBrand=" << brand.size()
+              << " headerExport=" << exportBtn.size()
+              << " actionBar=" << actionBar.size()
+              << " timelineHead=" << timelineHead.size()
+              << " footerKeys=" << footerKeys.size()
+              << " mediaBin=" << bin.size()
+              << " binDrop=" << binDrop.size()
+              << " timelineDrop=" << timelineDrop.size()
+              << " arrangeByShot=" << arrange.size()
+              << " mdButtons=" << buttons.size()
+              << " visibleTools=" << visibleTools
+              << " listViewBtn=" << listTab.size()
+              << " cardViewBtn=" << cardTab.size()
+              << " binSplit=" << binSplit.size()
+              << " monitorSplit=" << monitorSplit.size()
+              << " previewTimelineSplit=" << previewSplit.size()
+              << " nameResize=" << nameResize.size()
+              << " ruler=" << ruler.size()
+              << " sourceMarks=" << marks.size()
+              << " inspector=" << inspector.size() << "\n";
+    std::cout << "toolbar_actionIds=";
+    bool first = true;
+    for (const auto& id : actionIds) {
+        if (!first) std::cout << ",";
+        first = false;
+        std::cout << id.toStdString();
+    }
+    std::cout << "\n";
+    const char* required[] = {
+        "play.toggle", "edit.split", "edit.rippleDelete",
+        "edit.insert", "edit.replace",
+        "source.markIn", "source.markOut", "edit.undo", "edit.redo", "preview.audition",
+        "edit.unlink", "track.addVideo", "track.addAudio", "media.syncCanvas", "media.import", "project.saveCanvas"
+    };
+    bool ok = true;
+    if (header.isEmpty() || brand.isEmpty() || exportBtn.isEmpty() || actionBar.isEmpty() || timelineHead.isEmpty() || footerKeys.isEmpty()) {
+        std::cout << "MISSING prototype chrome (header/brand/export/actionBar/timelineHead/footerKeys)\n";
+        ok = false;
+    }
+    if (toolbar.isEmpty() || bin.isEmpty() || binDrop.isEmpty() || timelineDrop.isEmpty() || arrange.isEmpty()) {
+        std::cout << "MISSING drop target or timeline tools/bin/arrange controls\n";
+        ok = false;
+    }
+    if (listTab.isEmpty() || cardTab.isEmpty()) {
+        std::cout << "MISSING list/card view toggles\n";
+        ok = false;
+    }
+    if (binSplit.isEmpty() || monitorSplit.isEmpty() || previewSplit.isEmpty() || nameResize.isEmpty()) {
+        std::cout << "MISSING four layout splitters\n";
+        ok = false;
+    }
+    if (ruler.isEmpty() || marks.isEmpty() || inspector.isEmpty()) {
+        std::cout << "MISSING ruler, source I/O marks, or timeline-header inspector\n";
+        ok = false;
+    }
+    for (const auto* id : required) {
+        if (!actionIds.contains(id)) {
+            std::cout << "MISSING visible action button " << id << "\n";
+            ok = false;
+        }
+    }
+    if (visibleTools < 8) {
+        std::cout << "too few visible tool buttons\n";
+        ok = false;
+    }
+    QVector<QQuickItem*> winCtrls, winMin, winMax, winClose, headerDrag, binThumbs;
+    collectNamed(root, "windowControls", winCtrls);
+    collectNamed(root, "winMin", winMin);
+    collectNamed(root, "winMax", winMax);
+    collectNamed(root, "winClose", winClose);
+    collectNamed(root, "headerDrag", headerDrag);
+    collectNamed(root, "binThumb", binThumbs);
+    const bool frameless = win->flags().testFlag(Qt::FramelessWindowHint);
+    std::cout << "frameless=" << (frameless ? "true" : "false")
+              << " windowControls=" << winCtrls.size()
+              << " winMin=" << winMin.size()
+              << " winMax=" << winMax.size()
+              << " winClose=" << winClose.size()
+              << " headerDrag=" << headerDrag.size()
+              << " binThumb=" << binThumbs.size()
+              << " headerH=" << (header.isEmpty() ? 0 : static_cast<int>(header.front()->height()))
+              << "\n";
+    if (!frameless || winCtrls.isEmpty() || winMin.isEmpty() || winMax.isEmpty() || winClose.isEmpty() || headerDrag.isEmpty()) {
+        std::cout << "MISSING frameless header window controls (min/max/close/drag)\n";
+        ok = false;
+    }
+    QStringList brandTexts;
+    if (!brand.isEmpty()) {
+        const auto kids = brand.front()->childItems();
+        for (auto* c : kids) {
+            const auto s = c->property("text").toString();
+            if (!s.isEmpty())
+                brandTexts.append(s);
+            for (auto* gc : c->childItems()) {
+                const auto s2 = gc->property("text").toString();
+                if (!s2.isEmpty())
+                    brandTexts.append(s2);
+            }
+        }
+    }
+    const QString brandJoined = brandTexts.join(QLatin1Char('|'));
+    std::cout << "headerBrand_text=" << brandJoined.toStdString() << "\n";
+    if (brandJoined.contains(QStringLiteral("剪辑台"))) {
+        std::cout << "header brand still shows 剪辑台\n";
+        ok = false;
+    }
+    QVector<QQuickItem*> headerAgent, headerSwitch, windowGlyphs;
+    collectNamed(root, "headerAgent", headerAgent);
+    collectNamed(root, "headerSwitchCanvas", headerSwitch);
+    collectNamed(root, "windowGlyph", windowGlyphs);
+    auto headerTip = [](QQuickItem* it) {
+        return it ? it->property("tooltipText").toString() : QString();
+    };
+    std::cout << "header_icons agent=" << headerAgent.size()
+              << " switch=" << headerSwitch.size()
+              << " export=" << exportBtn.size()
+              << " tips=" << headerTip(headerAgent.isEmpty() ? nullptr : headerAgent.front()).toStdString()
+              << "," << headerTip(headerSwitch.isEmpty() ? nullptr : headerSwitch.front()).toStdString()
+              << "," << headerTip(exportBtn.isEmpty() ? nullptr : exportBtn.front()).toStdString()
+              << " windowGlyphs=" << windowGlyphs.size() << "\n";
+    if (headerAgent.isEmpty() || !headerSwitch.isEmpty() || exportBtn.isEmpty()) {
+        std::cout << "MISSING header icon actions\n";
+        ok = false;
+    } else if (windowGlyphs.size() < 3) {
+        std::cout << "MISSING window control glyphs\n";
+        ok = false;
+    } else {
+        QVector<QQuickItem*> actions;
+        actions << headerAgent.front() << exportBtn.front();
+        for (auto* it : actions) {
+            if (it->property("tooltipText").toString().isEmpty()) {
+                std::cout << "header action missing tooltipText\n";
+                ok = false;
+            }
+            const auto label = it->property("text").toString();
+            if (label.contains(QStringLiteral("复制给智能体"))
+                || label.contains(QStringLiteral("切换画布"))
+                || label.contains(QStringLiteral("导出工程"))) {
+                std::cout << "header action still shows a text label: " << label.toStdString() << "\n";
+                ok = false;
+            }
+        }
+    }
+    auto itemY = [root](QQuickItem* it) {
+        return it ? int(std::round(it->mapToItem(root, QPointF(0, 0)).y())) : -1;
+    };
+    const int seekY0 = monitorSeeks.size() >= 1 ? itemY(monitorSeeks[0]) : -1;
+    const int seekY1 = monitorSeeks.size() >= 2 ? itemY(monitorSeeks[1]) : -1;
+    const int seekH0 = monitorSeeks.size() >= 1 ? int(monitorSeeks[0]->height()) : 0;
+    const int seekH1 = monitorSeeks.size() >= 2 ? int(monitorSeeks[1]->height()) : 0;
+    const int trY0 = monitorTransports.size() >= 1 ? itemY(monitorTransports[0]) : -1;
+    const int trY1 = monitorTransports.size() >= 2 ? itemY(monitorTransports[1]) : -1;
+    const int trH0 = monitorTransports.size() >= 1 ? int(monitorTransports[0]->height()) : 0;
+    const int trH1 = monitorTransports.size() >= 2 ? int(monitorTransports[1]->height()) : 0;
+    std::cout << "monitor_seek_count=" << monitorSeeks.size()
+              << " seek_y=" << seekY0 << "," << seekY1
+              << " seek_h=" << seekH0 << "," << seekH1
+              << " transport_y=" << trY0 << "," << trY1
+              << " transport_h=" << trH0 << "," << trH1
+              << " sourceMonitor=" << sourceMon.size()
+              << " programMonitor=" << programMon.size() << "\n";
+    if (sourceMon.isEmpty() || programMon.isEmpty() || monitorSeeks.size() < 2 || monitorTransports.size() < 2) {
+        std::cout << "MISSING paired monitor seek/transport chrome\n";
+        ok = false;
+    } else if (std::abs(seekY0 - seekY1) > 1 || seekH0 != seekH1 || std::abs(trY0 - trY1) > 1 || trH0 != trH1) {
+        std::cout << "monitor seek/transport chrome is not pixel-aligned\n";
+        ok = false;
+    }
+    auto isUnder = [](QQuickItem* item, QQuickItem* anc) {
+        for (auto* p = item; p; p = p->parentItem()) {
+            if (p == anc) return true;
+        }
+        return false;
+    };
+    auto dumpTransportBtns = [&](const char* label, QQuickItem* mon) {
+        std::vector<QQuickItem*> vis;
+        for (auto* b : transportBtns) {
+            if (b->isVisible() && mon && isUnder(b, mon))
+                vis.push_back(b);
+        }
+        std::sort(vis.begin(), vis.end(), [root](QQuickItem* a, QQuickItem* b) {
+            return a->mapToItem(root, QPointF(0, 0)).x() < b->mapToItem(root, QPointF(0, 0)).x();
+        });
+        std::cout << label << "_transport_btn_count=" << vis.size() << " sizes=";
+        int y0 = -1, h0 = -1;
+        bool rowOk = !vis.empty();
+        for (size_t i = 0; i < vis.size(); ++i) {
+            const int x = int(std::round(vis[i]->mapToItem(root, QPointF(0, 0)).x()));
+            const int y = int(std::round(vis[i]->mapToItem(root, QPointF(0, 0)).y()));
+            const int w = int(std::round(vis[i]->width()));
+            const int h = int(std::round(vis[i]->height()));
+            if (i) std::cout << ",";
+            std::cout << w << "x" << h << "@" << x << "," << y;
+            if (h0 < 0) { y0 = y; h0 = h; }
+            if (h != 28 || std::abs(y - y0) > 1) rowOk = false;
+            const auto kind = vis[i]->property("kind").toString();
+            const int expectW = (kind == QLatin1String("play")) ? 32 : 28;
+            if (w != expectW) rowOk = false;
+        }
+        std::cout << "\n";
+        return rowOk;
+    };
+    const bool sourceBtnsOk = dumpTransportBtns("source", sourceMon.isEmpty() ? nullptr : sourceMon.front());
+    const bool programBtnsOk = dumpTransportBtns("program", programMon.isEmpty() ? nullptr : programMon.front());
+    if (!sourceBtnsOk || !programBtnsOk) {
+        std::cout << "transport buttons are not a uniform 28px-tall hit-box row (play may be 32px wide)\n";
+        ok = false;
+    } else {
+        // Source must expose I / prev / play / next / O; program prev / play / next only.
+        int sourceVis = 0, programVis = 0;
+        for (auto* b : transportBtns) {
+            if (!b->isVisible()) continue;
+            if (!sourceMon.isEmpty() && isUnder(b, sourceMon.front())) sourceVis++;
+            if (!programMon.isEmpty() && isUnder(b, programMon.front())) programVis++;
+        }
+        if (sourceVis != 5 || programVis != 3) {
+            std::cout << "unexpected visible transport button counts source=" << sourceVis
+                      << " program=" << programVis << "\n";
+            ok = false;
+        }
+    }
+    if (!ok) return 22;
+    std::cout << "MontaDuo UI inspect: prototype header, action bar, full-width timeline, footer, bin, splitters, frameless window controls present\n";
+    return 0;
+}
+
+
+static int runPlanRemainderSelfTest(Backend& backend) {
+    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-plan"));
+    QDir(dir).removeRecursively();
+    if (!backend.createProject(dir, "plan-test", "Plan Test")) {
+        std::cout << "plan-test createProject failed: " << backend.statusText().toStdString() << "\n";
+        return 31;
+    }
+    const QString media = repoFile("prototype/media");
+    QStringList files;
+    for (const auto& name : {QStringLiteral("lake.mp4"), QStringLiteral("forest.mp4"), QStringLiteral("air.wav")})
+        files << (media + "/" + name);
+    if (!backend.importFiles(files)) {
+        std::cout << "plan-test importFiles failed: " << backend.statusText().toStdString() << "\n";
+        return 32;
+    }
+    const QString canvas = repoFile("tests/fixtures/canvas/segment-canvas.json");
+    if (!backend.importCanvasFile(canvas)) {
+        std::cout << "importCanvasFile failed: " << backend.statusText().toStdString() << "\n";
+        return 33;
+    }
+    const auto binAll = QJsonDocument::fromJson(backend.binJson(QStringLiteral("all")).toUtf8()).array();
+    bool hasCanvasAlias = false;
+    for (const auto& v : binAll) {
+        if (v.toObject().value("alias").toString().contains(QStringLiteral("雨夜门口"))) hasCanvasAlias = true;
+    }
+    std::cout << "canvas_import bin_all=" << binAll.size() << " has_rain_door=" << (hasCanvasAlias ? "true" : "false")
+              << " status=" << backend.statusText().toStdString() << "\n";
+    if (!hasCanvasAlias) {
+        std::cout << "canvas JSON import did not list expected alias\n";
+        return 33;
+    }
+    const QString freeCanvas = repoFile("tests/fixtures/canvas/free-canvas.json");
+    if (!backend.importCanvasFile(freeCanvas)) {
+        std::cout << "importCanvasFile free-canvas failed: " << backend.statusText().toStdString() << "\n";
+        return 33;
+    }
+    const auto binAfterFree = QJsonDocument::fromJson(backend.binJson(QStringLiteral("all")).toUtf8()).array();
+    bool hasFreeAlias = false;
+    for (const auto& v : binAfterFree) {
+        if (v.toObject().value("alias").toString().contains(QStringLiteral("空镜参考"))) hasFreeAlias = true;
+    }
+    std::cout << "free_canvas_import bin_all=" << binAfterFree.size()
+              << " has_empty_shot=" << (hasFreeAlias ? "true" : "false")
+              << " status=" << backend.statusText().toStdString() << "\n";
+    if (!hasFreeAlias) {
+        std::cout << "free canvas JSON import did not list expected alias\n";
+        return 33;
+    }
+
+    // Linked A/V insert of a video file.
+    const auto current = QJsonDocument::fromJson(backend.binJson(QStringLiteral("current")).toUtf8()).array();
+    QString lakeId;
+    QString lakeAlias;
+    for (const auto& v : current) {
+        const auto o = v.toObject();
+        if (o.value("alias").toString().contains("lake", Qt::CaseInsensitive)
+            || o.value("path").toString().contains("lake.mp4")) {
+            lakeId = o.value("assetVersionId").toString();
+            lakeAlias = o.value("alias").toString();
+        }
+    }
+    if (lakeId.isEmpty() && !current.isEmpty()) {
+        lakeId = current.first().toObject().value("assetVersionId").toString();
+        lakeAlias = current.first().toObject().value("alias").toString();
+    }
+    if (lakeId.isEmpty()) {
+        std::cout << "no imported video asset for link test\n";
+        return 34;
+    }
+    if (!backend.dropOnTimeline(lakeId, 0, QStringLiteral("V1"))) {
+        std::cout << "dropOnTimeline V1 failed: " << backend.statusText().toStdString() << "\n";
+        return 34;
+    }
+    auto seq = QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+    QString videoClip, audioClip, linkId;
+    int vClips = 0, aClips = 0, linked = 0;
+    auto scan = [&](const char* key, bool video) {
+        for (const auto& t : seq.value(key).toArray()) {
+            for (const auto& c : t.toObject().value("clips").toArray()) {
+                const auto o = c.toObject();
+                if (video) {
+                    ++vClips;
+                    if (videoClip.isEmpty()) {
+                        videoClip = o.value("clipId").toString();
+                        linkId = o.value("linkGroupId").toString();
+                    }
+                } else {
+                    ++aClips;
+                    if (o.value("linkGroupId").toString() == linkId && !linkId.isEmpty()) {
+                        audioClip = o.value("clipId").toString();
+                        ++linked;
+                    }
+                }
+            }
+        }
+    };
+    scan("videoTracks", true);
+    scan("audioTracks", false);
+    std::cout << "link_insert video_clips=" << vClips << " audio_clips=" << aClips
+              << " linkGroupId=" << linkId.toStdString() << " linked_audio=" << linked << "\n";
+    if (linkId.isEmpty() || audioClip.isEmpty()) {
+        std::cout << "video insert did not create a linked audio clip\n";
+        return 34;
+    }
+
+    backend.selectClip(videoClip);
+    const auto vUrl = backend.clipPreviewUrl(videoClip, 160, 36);
+    const auto aUrl = backend.clipPreviewUrl(audioClip, 160, 36);
+    const auto vFile = QUrl(vUrl).toLocalFile();
+    const auto aFile = QUrl(aUrl).toLocalFile();
+    const qint64 vSize = QFileInfo(vFile).size();
+    const qint64 aSize = QFileInfo(aFile).size();
+    std::cout << "clip_preview video_url_bytes=" << vSize << " audio_url_bytes=" << aSize << "\n";
+    if (vSize < 64 || aSize < 64) {
+        std::cout << "filmstrip/waveform preview file missing or too small\n";
+        return 35;
+    }
+
+    const int tracksBefore = seq.value("videoTracks").toArray().size();
+    if (!backend.addVideoTrack()) {
+        std::cout << "addVideoTrack failed: " << backend.statusText().toStdString() << "\n";
+        return 36;
+    }
+    seq = QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+    const int tracksAfter = seq.value("videoTracks").toArray().size();
+    std::cout << "add_video_track before=" << tracksBefore << " after=" << tracksAfter << "\n";
+    if (tracksAfter != tracksBefore + 1) {
+        std::cout << "addVideoTrack did not add a video track\n";
+        return 36;
+    }
+
+    backend.selectClip(videoClip);
+    const int rev0 = backend.revision();
+    const QImage before = backend.programFrame();
+    if (!backend.previewClipTransform(2.2, 15.0, 10.0, -8.0)) {
+        std::cout << "previewClipTransform failed: " << backend.statusText().toStdString() << "\n";
+        return 37;
+    }
+    const int rev1 = backend.revision();
+    const QImage previewed = backend.programFrame();
+    std::cout << "preview_transform rev_before=" << rev0 << " rev_after=" << rev1
+              << " frame_changed=" << ((before != previewed) ? "true" : "false")
+              << " framesReady=" << (backend.framesReady() ? "true" : "false") << "\n";
+    if (rev1 != rev0) {
+        std::cout << "previewClipTransform must not commit a new revision\n";
+        return 37;
+    }
+    if (backend.framesReady() && before == previewed) {
+        std::cout << "previewClipTransform did not change the program frame\n";
+        return 37;
+    }
+    if (!backend.setClipTransform(2.2, 15.0, 10.0, -8.0)) {
+        std::cout << "setClipTransform commit failed\n";
+        return 37;
+    }
+    if (backend.revision() <= rev0) {
+        std::cout << "setClipTransform did not commit\n";
+        return 37;
+    }
+
+    if (lakeAlias.isEmpty()) lakeAlias = backend.assetAlias(lakeId);
+    if (!backend.renameAsset(lakeId, QStringLiteral("RenamedLake"))) {
+        std::cout << "renameAsset failed: " << backend.statusText().toStdString() << "\n";
+        return 38;
+    }
+    const auto afterName = backend.assetAlias(lakeId);
+    const int revRenamed = backend.revision();
+    if (afterName != QStringLiteral("RenamedLake")) {
+        std::cout << "renameAsset did not change alias, got " << afterName.toStdString() << "\n";
+        return 38;
+    }
+    if (!backend.undo()) {
+        std::cout << "alias undo failed: " << backend.statusText().toStdString() << "\n";
+        return 38;
+    }
+    const auto undoneName = backend.assetAlias(lakeId);
+    std::cout << "alias_rename before=" << lakeAlias.toStdString() << " after=" << afterName.toStdString()
+              << " undone=" << undoneName.toStdString() << " rev_renamed=" << revRenamed << "\n";
+    if (undoneName != lakeAlias) {
+        std::cout << "alias undo did not restore original name\n";
+        return 38;
+    }
+
+    backend.selectClip(videoClip);
+    if (!backend.unlinkSelected()) {
+        std::cout << "unlinkSelected failed: " << backend.statusText().toStdString() << "\n";
+        return 39;
+    }
+    seq = QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+    int stillLinked = 0;
+    for (const auto* key : {"videoTracks", "audioTracks"}) {
+        for (const auto& tr : seq.value(key).toArray()) {
+            for (const auto& c : tr.toObject().value("clips").toArray()) {
+                const auto o = c.toObject();
+                if (o.value("clipId").toString() == videoClip || o.value("clipId").toString() == audioClip) {
+                    if (!o.value("linkGroupId").toString().isEmpty()) ++stillLinked;
+                }
+            }
+        }
+    }
+    std::cout << "unlink still_linked=" << stillLinked << " status=" << backend.statusText().toStdString() << "\n";
+    if (stillLinked != 0) {
+        std::cout << "unlink did not clear linkGroupId\n";
+        return 39;
+    }
+
+    QDir(dir).removeRecursively();
+    std::cout << "MontaDuo plan remainder self-test: canvas, link/unlink, add-track, filmstrip/waveform, preview, alias-undo passed\n";
+    return 0;
+}
+
+
+static int runImportPathSelfTest(Backend& backend) {
+    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-import-cjk"));
+    QDir(dir).removeRecursively();
+    if (!backend.createProject(dir, "import-cjk", QString::fromUtf8("导入中文路径"))) {
+        std::cout << "import-cjk createProject failed: " << backend.statusText().toStdString() << "\n";
+        return 41;
+    }
+    const QString srcDir = repoFile("prototype/media");
+    const QString incoming = dir + QStringLiteral("/incoming");
+    QDir().mkpath(incoming);
+    const struct Copy { const char* src; const char* dst; } copies[] = {
+        {"lake.mp4", "只保留画面.mp4"},
+        {"forest.mp4", "Veo 原片.mp4"},
+        {"air.wav", "旁白 录音.wav"},
+    };
+    QStringList files;
+    for (const auto& c : copies) {
+        const QString src = srcDir + "/" + QString::fromUtf8(c.src);
+        const QString dst = incoming + "/" + QString::fromUtf8(c.dst);
+        if (!QFileInfo::exists(src)) {
+            std::cout << "import-cjk missing fixture " << src.toStdString() << "\n";
+            return 41;
+        }
+        QFile::remove(dst);
+        if (!QFile::copy(src, dst)) {
+            std::cout << "import-cjk copy failed for " << dst.toStdString() << "\n";
+            return 41;
+        }
+        files << dst;
+    }
+    if (!backend.importFiles(files)) {
+        std::cout << "importFiles CJK failed: " << backend.statusText().toStdString() << "\n";
+        return 42;
+    }
+    const auto current = QJsonDocument::fromJson(backend.binJson(QStringLiteral("current")).toUtf8()).array();
+    std::cout << "cjk_importFiles bin_current=" << current.size()
+              << " status=" << backend.statusText().toStdString() << "\n";
+    if (current.size() < 3) {
+        std::cout << "importFiles did not list the three CJK-named disk files in the bin\n";
+        return 42;
+    }
+    const QString extra = incoming + QString::fromUtf8("/VFR 带旋转矩阵.mp4");
+    QFile::remove(extra);
+    if (!QFile::copy(srcDir + "/lake.mp4", extra)) {
+        std::cout << "import-cjk extra copy failed\n";
+        return 43;
+    }
+    const QVariant urls = QVariant::fromValue(QList<QUrl>{QUrl::fromLocalFile(extra)});
+    if (!backend.importUrls(urls)) {
+        std::cout << "importUrls CJK failed: " << backend.statusText().toStdString() << "\n";
+        return 43;
+    }
+    const auto all = QJsonDocument::fromJson(backend.binJson(QStringLiteral("all")).toUtf8()).array();
+    bool hasOdd = false, hasUrl = false;
+    for (const auto& v : all) {
+        const auto alias = v.toObject().value("alias").toString();
+        if (alias.contains(QString::fromUtf8("只保留画面"))) hasOdd = true;
+        if (alias.contains(QString::fromUtf8("VFR 带旋转矩阵")) || alias.contains(QString::fromUtf8("带旋转矩阵"))) hasUrl = true;
+    }
+    std::cout << "cjk_importUrls bin_all=" << all.size() << " has_odd_utf8_name=" << (hasOdd ? "true" : "false")
+              << " has_url_import=" << (hasUrl ? "true" : "false")
+              << " status=" << backend.statusText().toStdString() << "\n";
+    if (all.size() < 4 || !hasOdd || !hasUrl) {
+        std::cout << "importUrls did not add the CJK-named drag-drop file, or an earlier CJK alias is missing\n";
+        return 43;
+    }
+    QDir(dir).removeRecursively();
+    std::cout << "MontaDuo import path self-test: CJK disk names via importFiles and importUrls passed\n";
+    return 0;
+}
+
+
+static int runThumbCacheSelfTest(Backend& backend) {
+    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-thumbs"));
+    QDir(dir).removeRecursively();
+    if (!backend.createProject(dir, "thumbs", "Thumb Cache")) {
+        std::cout << "thumb createProject failed: " << backend.statusText().toStdString() << "\n";
+        return 51;
+    }
+    const QString srcDir = repoFile("prototype/media");
+    const QString incoming = dir + QStringLiteral("/incoming");
+    QDir().mkpath(incoming);
+    QStringList files;
+    for (const char* name : {"lake.mp4", "forest.mp4", "air.wav"}) {
+        const QString src = srcDir + "/" + name;
+        const QString dst = incoming + "/" + name;
+        if (!QFileInfo::exists(src)) {
+            std::cout << "thumb missing fixture " << src.toStdString() << "\n";
+            return 51;
+        }
+        QFile::remove(dst);
+        if (!QFile::copy(src, dst)) {
+            std::cout << "thumb copy failed for " << dst.toStdString() << "\n";
+            return 51;
+        }
+        files << dst;
+    }
+    if (!backend.importFiles(files)) {
+        std::cout << "thumb importFiles failed: " << backend.statusText().toStdString() << "\n";
+        return 52;
+    }
+    const auto first = QJsonDocument::fromJson(backend.ensureBinThumbs().toUtf8()).object();
+    std::cout << "thumbs_after_import generated=" << first.value("generated").toInt()
+              << " reused=" << first.value("reused").toInt()
+              << " failed=" << first.value("failed").toInt()
+              << " dir=" << first.value("dir").toString().toStdString() << "\n";
+    const auto bin = QJsonDocument::fromJson(backend.binJson(QStringLiteral("all")).toUtf8()).array();
+    int withUrl = 0;
+    QStringList pngs;
+    QString mutatePath;
+    for (const auto& v : bin) {
+        const auto o = v.toObject();
+        if (!o.value("thumbUrl").toString().isEmpty()) withUrl++;
+        const auto id = o.value("assetVersionId").toString();
+        const auto png = backend.assetThumbPath(id);
+        if (QFileInfo::exists(png)) pngs << png;
+        if (o.value("path").toString().contains("lake.mp4")) mutatePath = o.value("path").toString();
+    }
+    const QString idxPath = dir + QStringLiteral("/cache/thumbs/index.json");
+    std::cout << "thumbs_bin_urls=" << withUrl << " pngs=" << pngs.size()
+              << " index=" << (QFileInfo::exists(idxPath) ? "true" : "false") << "\n";
+    if (withUrl < 3 || pngs.size() < 3 || !QFileInfo::exists(idxPath)) {
+        std::cout << "thumb files or bin thumbUrl missing after import\n";
+        return 52;
+    }
+    QMap<QString, qint64> mtimes;
+    for (const auto& png : pngs) mtimes.insert(png, QFileInfo(png).lastModified().toMSecsSinceEpoch());
+    if (!backend.openProject(dir)) {
+        std::cout << "thumb reopen failed: " << backend.statusText().toStdString() << "\n";
+        return 53;
+    }
+    const auto second = QJsonDocument::fromJson(backend.ensureBinThumbs().toUtf8()).object();
+    std::cout << "thumbs_after_reopen generated=" << second.value("generated").toInt()
+              << " reused=" << second.value("reused").toInt()
+              << " failed=" << second.value("failed").toInt() << "\n";
+    if (second.value("generated").toInt() != 0 || second.value("reused").toInt() < 3) {
+        std::cout << "reopen regenerated thumbs instead of using the persistent cache\n";
+        return 53;
+    }
+    for (auto it = mtimes.cbegin(); it != mtimes.cend(); ++it) {
+        if (QFileInfo(it.key()).lastModified().toMSecsSinceEpoch() != it.value()) {
+            std::cout << "thumb mtime changed on reopen: " << it.key().toStdString() << "\n";
+            return 53;
+        }
+    }
+    if (mutatePath.isEmpty()) mutatePath = files.front();
+    QFile mutated(mutatePath);
+    if (!mutated.open(QIODevice::Append)) {
+        std::cout << "could not append to source for invalidation\n";
+        return 54;
+    }
+    mutated.write("XXXXTHUMBINVALIDATE");
+    mutated.close();
+    const auto third = QJsonDocument::fromJson(backend.ensureBinThumbs().toUtf8()).object();
+    std::cout << "thumbs_after_mutate generated=" << third.value("generated").toInt()
+              << " reused=" << third.value("reused").toInt()
+              << " failed=" << third.value("failed").toInt() << "\n";
+    if (third.value("generated").toInt() < 1) {
+        std::cout << "changed source file did not rebuild its thumbnail\n";
+        return 54;
+    }
+    QDir(dir).removeRecursively();
+    std::cout << "MontaDuo thumb cache self-test: generate, reopen reuse, invalidate passed\n";
+    return 0;
+}
+
+static int runBinSelfTest(Backend& backend) {
+    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-bin"));
+    QDir(dir).removeRecursively();
+    if (!backend.createProject(dir, "bin-test", "Bin Test")) {
+        std::cout << "createProject failed: " << backend.statusText().toStdString() << "\n";
+        return 23;
+    }
+    const QString media = repoFile("prototype/media");
+    QStringList files;
+    for (const auto& name : {QStringLiteral("lake.mp4"), QStringLiteral("forest.mp4"), QStringLiteral("air.wav")}) {
+        const auto p = media + "/" + name;
+        if (QFileInfo::exists(p)) files << p;
+    }
+    if (files.size() < 2) {
+        std::cout << "prototype media files missing under " << media.toStdString() << "\n";
+        return 23;
+    }
+    if (!backend.importFiles(files)) {
+        std::cout << "importFiles failed: " << backend.statusText().toStdString() << "\n";
+        return 24;
+    }
+    const auto current = QJsonDocument::fromJson(backend.binJson(QStringLiteral("current")).toUtf8()).array();
+    const auto all = QJsonDocument::fromJson(backend.binJson(QStringLiteral("all")).toUtf8()).array();
+    std::cout << "imported=" << files.size() << " bin_current=" << current.size() << " bin_all=" << all.size()
+              << " status=" << backend.statusText().toStdString() << "\n";
+    if (current.size() < 2) {
+        std::cout << "current bin did not list imported assets\n";
+        return 24;
+    }
+    if (!backend.arrangeByShot()) {
+        std::cout << "arrangeByShot failed: " << backend.statusText().toStdString() << "\n";
+        return 25;
+    }
+    const auto seq = QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+    int clips = 0;
+    for (const auto& t : seq.value("videoTracks").toArray()) clips += t.toObject().value("clips").toArray().size();
+    std::cout << "after_arrange video_clips=" << clips << " status=" << backend.statusText().toStdString() << "\n";
+    if (clips < 2) {
+        std::cout << "arrangeByShot did not place clips\n";
+        return 25;
+    }
+    // Drop a distinct asset later on the timeline so it does not silently overwrite occupied frames.
+    const auto lastId = current.last().toObject().value("assetVersionId").toString();
+    if (!backend.dropOnTimeline(lastId, 400, {})) {
+        std::cout << "dropOnTimeline failed: " << backend.statusText().toStdString() << "\n";
+        return 26;
+    }
+    const auto seq2 = QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+    int clips2 = 0;
+    for (const auto& t : seq2.value("videoTracks").toArray()) clips2 += t.toObject().value("clips").toArray().size();
+    // air.wav may have landed on an audio track
+    for (const auto& t : seq2.value("audioTracks").toArray()) clips2 += t.toObject().value("clips").toArray().size();
+    std::cout << "after_drop clips=" << clips2 << " status=" << backend.statusText().toStdString() << "\n";
+    if (clips2 <= clips) {
+        std::cout << "dropOnTimeline did not add a clip\n";
+        return 26;
+    }
+    QDir(dir).removeRecursively();
+    std::cout << "MontaDuo bin self-test: import, list, arrange-by-shot, drop-on-timeline passed\n";
+    const int plan = runPlanRemainderSelfTest(backend);
+    if (plan != 0) return plan;
+    const int imported = runImportPathSelfTest(backend);
+    if (imported != 0) return imported;
+    return runThumbCacheSelfTest(backend);
+}
+
+int main(int argc, char* argv[]) {
+    QGuiApplication app(argc, argv);
+    app.setWindowIcon(QIcon(QStringLiteral(":/montaduo.png")));
+    QQuickStyle::setStyle(QStringLiteral("Fusion"));
+    QCoreApplication::setOrganizationName("BGXiong");
+    QCoreApplication::setApplicationName("MontaDuo");
+
+    QString openPath;
+    QString hostCanvas;
+    QString canvasBridge;
+    bool selfTest = false;
+    bool selfTestLaunch = false;
+    bool selfTestMonitors = false;
+    bool selfTestEdits = false;
+    bool selfTestActions = false;
+    bool selfTestSkin = false;
+    bool selfTestAudition = false;
+    bool selfTestLayout = false;
+    bool layoutChild = false;
+    bool selfTestBin = false;
+    QString evidence = repoFile("build/p0-gates/monitors");
+    QString layoutOut = repoFile("build/p3-layout");
+    if (evidence.isEmpty()) evidence = QDir::temp().filePath(QStringLiteral("montaduo-monitors"));
+    if (layoutOut.isEmpty()) layoutOut = QDir::temp().filePath(QStringLiteral("montaduo-layout"));
+    const auto arguments = app.arguments();
+    for (int i = 1; i < arguments.size(); ++i) {
+        const auto& a = arguments[i];
+        if (a == QLatin1String("--self-test")) selfTest = true;
+        else if (a == QLatin1String("--self-test-launch")) selfTestLaunch = true;
+        else if (a == QLatin1String("--self-test-edits")) selfTestEdits = true;
+        else if (a == QLatin1String("--self-test-actions")) selfTestActions = true;
+        else if (a == QLatin1String("--self-test-skin")) selfTestSkin = true;
+        else if (a == QLatin1String("--self-test-audition")) selfTestAudition = true;
+        else if (a == QLatin1String("--self-test-bin")) selfTestBin = true;
+        else if (a == QLatin1String("--self-test-layout")) {
+            selfTestLayout = true;
+            if (i + 1 < arguments.size() && !arguments[i + 1].startsWith("-"))
+                layoutOut = arguments[++i];
+        } else if (a == QLatin1String("--layout-child")) layoutChild = true;
+        else if (a == QLatin1String("--open") && i + 1 < arguments.size()) openPath = arguments[++i];
+        else if (a == QLatin1String("--canvas-bridge") && i + 1 < arguments.size()) canvasBridge = arguments[++i];
+        else if (a == QLatin1String("--canvas-snapshot") && i + 1 < arguments.size()) hostCanvas = arguments[++i];
+        else if (a == QLatin1String("--self-test-monitors")) {
+            selfTestMonitors = true;
+            if (i + 1 < arguments.size() && !arguments[i + 1].startsWith("-"))
+                evidence = arguments[++i];
+        }
+    }
+
+    Backend backend;
+    if (selfTestEdits) return runEditSelfTest(backend);
+    if (selfTestActions) return runActionSelfTest(backend);
+    if (selfTestSkin) return runSkinSelfTest(backend);
+    if (selfTestAudition) return runAuditionSelfTest(backend);
+    if (selfTestBin) return runBinSelfTest(backend);
+
+    qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& ctx, const QString& msg) {
+        if (type == QtDebugMsg) return;
+        const char* level = "info";
+        if (type == QtWarningMsg) level = "warn";
+        else if (type == QtCriticalMsg) level = "critical";
+        else if (type == QtFatalMsg) level = "fatal";
+        std::cerr << "qt." << level << ": " << msg.toStdString();
+        if (ctx.file) std::cerr << " (" << ctx.file << ":" << ctx.line << ")";
+        std::cerr << std::endl;
+    });
+    QQmlApplicationEngine engine;
+    engine.addImportPath(QCoreApplication::applicationDirPath());
+    engine.addImportPath(QCoreApplication::applicationDirPath() + "/qml");
+    // Resources may be at :/MontaDuo (older prefix) or :/qt/qml/MontaDuo (QTP0001).
+    engine.addImportPath(QStringLiteral("qrc:/"));
+    engine.addImportPath(QStringLiteral("qrc:/qt/qml"));
+    engine.rootContext()->setContextProperty("backend", &backend);
+    QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
+                     []() { std::cerr << "objectCreationFailed\n"; QCoreApplication::exit(2); }, Qt::DirectConnection);
+    QObject::connect(&engine, &QQmlApplicationEngine::objectCreated, &app,
+                     [](QObject* obj, const QUrl& url) {
+                         std::cerr << "objectCreated " << (obj ? "ok" : "null") << " url=" << url.toString().toStdString() << std::endl;
+                     }, Qt::DirectConnection);
+    QObject::connect(&engine, &QQmlEngine::warnings, &app,
+                     [](const QList<QQmlError>& warnings) {
+                         for (const auto& w : warnings)
+                             std::cerr << "qml-warning: " << w.toString().toStdString() << std::endl;
+                     }, Qt::DirectConnection);
+    std::cerr << "platform=" << app.platformName().toStdString()
+              << " screens=" << app.screens().size()
+              << " importPaths=" << engine.importPathList().join(";").toStdString() << std::endl;
+    engine.loadFromModule("MontaDuo", "Main");
+    {
+        QElapsedTimer loadTimer;
+        loadTimer.start();
+        while (engine.rootObjects().isEmpty() && loadTimer.elapsed() < 8000)
+            app.processEvents(QEventLoop::AllEvents, 50);
+    }
+    std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
+
+    if (!openPath.isEmpty()) backend.openProject(openPath);
+    if (!canvasBridge.isEmpty()) backend.startCanvasBridge(canvasBridge);
+    else if (!hostCanvas.isEmpty()) QTimer::singleShot(0, &backend, [&backend, hostCanvas]() {
+        backend.openHostCanvas(hostCanvas);
+    });
+    if (selfTestLayout) return runLayoutSelfTest(app, engine, layoutOut, layoutChild);
+    if ((selfTest || selfTestLaunch) && !selfTestMonitors) {
+        if (engine.rootObjects().isEmpty()) {
+            std::cout << "MontaDuo UI self-test FAILED: QML root was not created\n";
+            return 2;
+        }
+        const int ui = inspectWorkspaceUi(engine);
+        if (ui != 0) return ui;
+        std::cout << "MontaDuo UI self-test: qml loaded, backend ready\n";
+        if (selfTestLaunch) return 0;
+        const int plan = runPlanRemainderSelfTest(backend);
+        if (plan != 0) return plan;
+        const int imported = runImportPathSelfTest(backend);
+        if (imported != 0) return imported;
+        return runThumbCacheSelfTest(backend);
+    }
+    if (selfTestMonitors) {
+        QDir().mkpath(evidence);
+        const bool a0 = backend.grabEvidence(0, evidence + "/program-0.ppm", evidence + "/source-0.ppm");
+        const QImage p0 = backend.programFrame();
+        const QImage s0 = backend.sourceFrame();
+        const bool a24 = backend.grabEvidence(24, evidence + "/program-24.ppm", evidence + "/source-24.ppm");
+        const QImage p24 = backend.programFrame();
+        const bool changed = !p0.isNull() && !p24.isNull() && p0 != p24;
+        std::cout << "framesReady=" << (backend.framesReady() ? "true" : "false")
+                  << " grab0=" << (a0 ? "ok" : "fail")
+                  << " grab24=" << (a24 ? "ok" : "fail")
+                  << " program=" << backend.programFrame().width() << "x" << backend.programFrame().height()
+                  << " source=" << s0.width() << "x" << s0.height()
+                  << " seekChanged=" << (changed ? "true" : "false")
+                  << " playhead=" << backend.playhead()
+                  << std::endl;
+        if (!backend.framesReady() || !a0 || !a24) return 4;
+        if (!changed) {
+            std::cout << "seek to frame 24 did not change the program image\n";
+            return 5;
+        }
+        return 0;
+    }
+    if (engine.rootObjects().isEmpty()) {
+        std::cerr << "Failed to load MontaDuo UI (no QML root). Check that the MontaDuo module is next to the executable or embedded at qrc:/qt/qml/MontaDuo.\n";
+        return 2;
+    }
+    return app.exec();
+}

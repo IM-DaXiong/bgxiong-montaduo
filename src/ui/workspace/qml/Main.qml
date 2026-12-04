@@ -1,0 +1,509 @@
+import QtQuick
+import QtQuick.Window
+import QtQml
+import QtQuick.Controls
+import QtQuick.Layouts
+import MontaDuo
+
+ApplicationWindow {
+    id: root
+    objectName: "mainWindow"
+    width: 1440
+    height: 900
+    visible: true
+    flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint
+    title: "MontaDuo 剪辑台 — " + (backend.projectName || "未打开")
+    color: backend.displaySkin.bg
+    palette.window: backend.displaySkin.bgRaised
+    palette.windowText: backend.displaySkin.text
+    palette.base: backend.displaySkin.bgSunken
+    palette.text: backend.displaySkin.text
+    palette.button: backend.displaySkin.button
+    palette.buttonText: backend.displaySkin.text
+    palette.highlight: backend.displaySkin.accentFill
+    palette.highlightedText: backend.displaySkin.accentText
+    palette.toolTipBase: backend.displaySkin.bgRaised
+    palette.toolTipText: backend.displaySkin.text
+    font.family: "Segoe UI"
+    font.pixelSize: 14
+    property bool isMaximized: visibility === Window.Maximized
+    function toggleMaximized() {
+        if (root.visibility === Window.Maximized) root.showNormal()
+        else root.showMaximized()
+    }
+
+    readonly property bool shortcutOk: {
+        var it = activeFocusItem
+        return !(it && (it instanceof TextInput || it instanceof TextEdit || it instanceof TextField || it instanceof TextArea))
+    }
+
+    function tc(frame) {
+        var fps = 24
+        var f = Math.max(0, Math.floor(frame))
+        var ff = f % fps
+        var tot = Math.floor(f / fps)
+        var ss = tot % 60
+        var mm = Math.floor(tot / 60) % 60
+        var hh = Math.floor(tot / 3600)
+        function p(n) { return (n < 10 ? "0" : "") + n }
+        return p(hh) + ":" + p(mm) + ":" + p(ss) + ":" + p(ff)
+    }
+
+    Rectangle {
+        objectName: "workspaceFrame"
+        anchors.fill: parent
+        z: 10
+        color: "transparent"
+        border.width: 1
+        border.color: backend.displaySkin.windowFrame
+    }
+
+    Instantiator {
+        model: {
+            try { return JSON.parse(backend.actionsJson || "{}").actions || [] }
+            catch (e) { return [] }
+        }
+        Shortcut {
+            required property var modelData
+            context: Qt.ApplicationShortcut
+            enabled: root.shortcutOk && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
+            sequences: modelData.sequences
+            onActivated: backend.invokeAction(modelData.id)
+        }
+    }
+
+    property real splitRatio: Number(backend.layoutValue("splitRatio", 0.5))
+    property real binRatio: Number(backend.layoutValue("binRatio", 0.21))
+    property real previewTimelineRatio: Number(backend.layoutValue("previewTimelineRatio", 0.5556))
+
+    ColumnLayout {
+        id: rootLayout
+        anchors.fill: parent
+        spacing: 0
+
+        Rectangle {
+            id: workspaceHeader
+            objectName: "workspaceHeader"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 60
+            color: backend.displaySkin.bgRaised
+            Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: backend.displaySkin.border }
+
+            MouseArea {
+                id: headerDrag
+                objectName: "headerDrag"
+                anchors.fill: parent
+                acceptedButtons: Qt.LeftButton
+                onPressed: root.startSystemMove()
+                onDoubleClicked: root.toggleMaximized()
+            }
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 22
+                anchors.rightMargin: 146
+                spacing: 12
+                z: 1
+                clip: true
+
+                Row {
+                    id: headerBrand
+                    objectName: "headerBrand"
+                    spacing: 6
+                    height: parent.height
+                    Rectangle {
+                        width: 31; height: 29; radius: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: backend.displaySkin.accentFill
+                        Text { anchors.centerIn: parent; text: "◩"; color: backend.displaySkin.accentText; font.pixelSize: 24 }
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "MontaDuo"
+                        color: backend.displaySkin.text
+                        font.pixelSize: 18
+                        font.bold: true
+                    }
+                }
+
+                Rectangle { width: 1; height: 22; color: backend.displaySkin.border }
+
+                Text {
+                    id: projectCrumb
+                    text: "工程  /  " + backend.projectName
+                    color: backend.displaySkin.textMuted
+                    font.pixelSize: 14
+                    MouseArea {
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: projectMenu.open()
+                    }
+                    MdMenu {
+                        id: projectMenu
+                        y: projectCrumb.height
+                        Action { text: "新建工程"; enabled: !backend.canvasLinked; onTriggered: backend.createProjectPrompt("") }
+                        Action { text: "打开工程"; enabled: !backend.canvasLinked; onTriggered: backend.openProjectPrompt("") }
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: backend.statusText
+                    color: backend.displaySkin.textMuted
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                    Layout.maximumWidth: 180
+                }
+                MdIconButton { objectName: "headerAgent"; kind: "copyAgent"; tooltipText: "复制给智能体"; onClicked: backend.copyAgentHandoff() }
+                MdButton {
+                    actionId: "project.saveCanvas"
+                    text: "保存"
+                    enabled: backend.canSaveCanvas && !backend.canvasBusy
+                    onClicked: backend.saveCanvas()
+                }
+                MdIconButton {
+                    objectName: "headerExport"
+                    kind: "exportProject"
+                    primary: true
+                    tooltipText: "导出工程"
+                    onClicked: exportMenu.popup()
+                    MdMenu {
+                        id: exportMenu
+                        MenuItem { text: "导出成片"; onTriggered: backend.exportMediaPrompt() }
+                        MenuItem { text: "导出工程"; onTriggered: backend.exportProjectPrompt() }
+                    }
+                }
+            }
+
+            Row {
+                id: windowControls
+                objectName: "windowControls"
+                anchors.right: parent.right
+                anchors.rightMargin: 2
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 0
+                z: 2000
+                Repeater {
+                    model: [
+                        { id: "winMin", icon: "winMin", tip: "最小化", danger: false, kind: "min" },
+                        { id: "winMax", icon: root.isMaximized ? "winRestore" : "winMax", tip: root.isMaximized ? "还原" : "最大化", danger: false, kind: "max" },
+                        { id: "winClose", icon: "winClose", tip: "关闭", danger: true, kind: "close" }
+                    ]
+                    delegate: Rectangle {
+                        objectName: modelData.id
+                        width: 46
+                        height: 32
+                        radius: 4
+                        color: closeHover.hovered && modelData.danger ? backend.displaySkin.bgLocked : (btnHover.hovered ? backend.displaySkin.buttonHover : "transparent")
+                        MdChromeIcon {
+                            objectName: "windowGlyph"
+                            anchors.centerIn: parent
+                            width: 12
+                            height: 12
+                            kind: modelData.icon
+                            ink: closeHover.hovered && modelData.danger ? backend.displaySkin.danger : backend.displaySkin.textMuted
+                        }
+                        HoverHandler { id: btnHover }
+                        HoverHandler { id: closeHover; enabled: modelData.danger }
+                        MouseArea {
+                            anchors.fill: parent
+                            acceptedButtons: Qt.LeftButton
+                            hoverEnabled: false
+                            z: 1
+                            onClicked: {
+                                if (modelData.kind === "min") backend.minimizeMainWindow()
+                                else if (modelData.kind === "max") root.toggleMaximized()
+                                else backend.closeMainWindow()
+                            }
+                        }
+                        ToolTip.visible: btnHover.hovered || closeHover.hovered
+                        ToolTip.delay: 400
+                        ToolTip.text: modelData.tip
+                    }
+                }
+            }
+        }
+
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            MdSplit {
+                id: previewTimelineSplit
+                objectName: "previewTimelineSplit"
+                anchors.fill: parent
+                vertical: true
+                defaultRatio: 0.5556
+                minRatio: 0.28
+                maxRatio: 0.82
+                minFirst: 240
+                minSecond: 165
+                ratio: root.previewTimelineRatio
+                onRatioChanged: {
+                    root.previewTimelineRatio = ratio
+                    backend.setLayoutValue("previewTimelineRatio", ratio)
+                }
+                topItem: MdSplit {
+                    id: binSplit
+                    objectName: "binSplit"
+                    anchors.fill: parent
+                    defaultRatio: 0.21
+                    minRatio: 0.12
+                    maxRatio: 0.45
+                    minFirst: 150
+                    minSecond: 360
+                    ratio: root.binRatio
+                    onRatioChanged: {
+                        root.binRatio = ratio
+                        backend.setLayoutValue("binRatio", ratio)
+                    }
+                    leftItem: MdBin {
+                        anchors.fill: parent
+                        onAssetDragMoved: (position, alias) => timelineSurface.previewAssetDrag(position, alias)
+                        onAssetDragFinished: (position, assetId, alias) => timelineSurface.finishAssetDrag(position, assetId, alias)
+                        onAssetDragCanceled: timelineSurface.cancelAssetDrag()
+                    }
+                    rightItem: Rectangle {
+                        anchors.fill: parent
+                        color: backend.displaySkin.bgScreens
+                        MdSplit {
+                            id: monitorSplit
+                            objectName: "monitorSplit"
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.bottom: actionBar.top
+                            defaultRatio: 0.5
+                            minRatio: 0.22
+                            maxRatio: 0.78
+                            minFirst: 95
+                            minSecond: 95
+                            ratio: root.splitRatio
+                            onRatioChanged: {
+                                root.splitRatio = ratio
+                                backend.setLayoutValue("splitRatio", ratio)
+                            }
+                            leftItem: MdMonitor {
+                                objectName: "sourceMonitor"
+                                anchors.fill: parent
+                                title: "原素材监视器"
+                                playhead: backend.sourcePlayhead
+                                program: false
+                                onActivated: backend.activateMonitor("source")
+                            }
+                            rightItem: MdMonitor {
+                                objectName: "programMonitor"
+                                anchors.fill: parent
+                                title: "时间线监视器"
+                                playhead: backend.playhead
+                                program: true
+                                onActivated: backend.activateMonitor("program")
+                            }
+                        }
+                        Rectangle {
+                            id: actionBar
+                            objectName: "actionBar"
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: 40
+                            color: backend.displaySkin.bgScreens
+                            Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; height: 1; color: backend.displaySkin.border }
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 14
+                                anchors.rightMargin: 14
+                                spacing: 6
+                                Rectangle { width: 6; height: 6; radius: 3; color: backend.displaySkin.dot; Layout.alignment: Qt.AlignVCenter }
+                                Text {
+                                    text: backend.selectedAssetId ? (backend.assetAlias(backend.selectedAssetId) || backend.selectedAssetId) : "未选素材"
+                                    color: backend.displaySkin.text
+                                    font.pixelSize: 12
+                                }
+                                MdButton {
+                                    flat: true
+                                    text: "ⓘ"
+                                    tooltipText: "查看所选版本的素材信息"
+                                    onClicked: assetInfoDialog.open()
+                                }
+                                Text {
+                                    text: "选区 " + root.tc(backend.markIn).slice(3) + " – " + root.tc(backend.markOut).slice(3)
+                                    color: backend.displaySkin.textMuted
+                                    font.pixelSize: 12
+                                }
+                                Item { Layout.fillWidth: true }
+                                MdButton {
+                                    objectName: "mdButton"
+                                    actionId: "edit.insert"
+                                    text: "＋ 加入主轨"
+                                    pixelSize: 12
+                                    onClicked: backend.invokeAction("edit.insert")
+                                }
+                                MdButton {
+                                    objectName: "mdButton"
+                                    actionId: "edit.replace"
+                                    text: "替换所选镜头"
+                                    pixelSize: 12
+                                    onClicked: backend.invokeAction("edit.replace")
+                                }
+                            }
+                        }
+                    }
+                }
+                bottomItem: MdTimeline { id: timelineSurface; anchors.fill: parent }
+            }
+        }
+
+        Rectangle {
+            id: footerBar
+            objectName: "footerBar"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 32
+            color: backend.displaySkin.bgRaised
+            Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; height: 1; color: backend.displaySkin.border }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 17
+                anchors.rightMargin: 10
+                spacing: 22
+                Row {
+                    spacing: 6
+                    Layout.alignment: Qt.AlignVCenter
+                    Rectangle { width: 6; height: 6; radius: 3; color: backend.displaySkin.dot; anchors.verticalCenter: parent.verticalCenter }
+                    Text { text: backend.statusText || "就绪"; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
+                }
+                Text { text: backend.formatSummary; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
+                Item { Layout.fillWidth: true }
+                MdButton {
+                    id: footerKeys
+                    objectName: "footerKeys"
+                    flat: true
+                    text: "⌨ 快捷键"
+                    pixelSize: 12
+                    font.pixelSize: 12
+                    onClicked: keysDialog.open()
+                }
+            }
+        }
+    }
+
+    MdDialog {
+        id: keysDialog
+        objectName: "keysDialog"
+        heading: "快捷键"
+        anchors.centerIn: parent
+        width: Math.min(420, root.width * 0.95)
+        Column {
+            width: keysDialog.availableWidth
+            spacing: 8
+            Repeater {
+                model: [
+                    "滚轮　横向缩放时间线",
+                    "Shift＋滚轮　调整指针下的单条轨道高度",
+                    "拖动面板分界线调整布局，双击恢复默认。",
+                    "空格　播放或暂停（最近激活的监视器）",
+                    "← / →　逐帧　　J / K / L　倒放 / 停 / 正放（连按 1×/2×/4×）",
+                    "I / O　标记原素材入点和出点",
+                    "Ctrl+B　在播放头分割　　S　同一分割动作",
+                    "Backspace　普通删除　　Shift+Backspace　波纹删除",
+                    "E 插入　 D 覆盖　 R 换条",
+                    "Ctrl + Z / Ctrl + Shift + Z　撤销 / 重做",
+                    "双击媒体池节点可编辑文件别名。拖动片段两端可修剪。"
+                ]
+                Text { text: modelData; color: backend.displaySkin.textMuted; font.pixelSize: 14; wrapMode: Text.Wrap; width: keysDialog.availableWidth }
+            }
+        }
+    }
+
+    property bool closeApproved: false
+    onClosing: function(event) {
+        event.accepted = closeApproved || backend.requestCanvasClose()
+    }
+
+    Connections {
+        target: backend
+        function onConfirmCanvasChange(name, closing) {
+            canvasDialog.projectToSave = name
+            canvasDialog.switching = !closing
+            canvasDialog.open()
+        }
+        function onCanvasCloseApproved() {
+            root.closeApproved = true
+            root.close()
+        }
+    }
+
+    MdDialog {
+        id: canvasDialog
+        heading: "保存剪辑进度"
+        anchors.centerIn: parent
+        width: Math.min(480, root.width * 0.95)
+        property string projectToSave
+        property bool switching
+        property string choice: "cancel"
+        onAboutToShow: choice = "cancel"
+        onOpened: saveProgress.forceActiveFocus()
+        onClosed: backend.resolveCanvasChange(choice)
+
+        ColumnLayout {
+            width: canvasDialog.availableWidth
+            spacing: 16
+            Text {
+                Layout.fillWidth: true
+                text: "要保存「" + canvasDialog.projectToSave + "」的剪辑进度吗？"
+                color: backend.displaySkin.text
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                MdButton { text: "取消"; onClicked: canvasDialog.close() }
+                MdButton {
+                    text: canvasDialog.switching ? "放弃并同步" : "放弃并关闭"
+                    onClicked: { canvasDialog.choice = "discard"; canvasDialog.close() }
+                }
+                MdButton {
+                    id: saveProgress
+                    primary: true
+                    text: canvasDialog.switching ? "保存并同步" : "保存并关闭"
+                    onClicked: { canvasDialog.choice = "save"; canvasDialog.close() }
+                }
+            }
+        }
+    }
+
+    MdDialog {
+        id: assetInfoDialog
+        objectName: "assetInfoDialog"
+        heading: "素材信息"
+        anchors.centerIn: parent
+        width: Math.min(420, root.width * 0.95)
+        Text {
+            width: assetInfoDialog.availableWidth
+            text: backend.selectedAssetId ? ("别名　" + (backend.assetAlias(backend.selectedAssetId) || "—") + "\n版本　" + backend.selectedAssetId) : "未选择素材"
+            color: backend.displaySkin.textMuted
+            font.pixelSize: 14
+            wrapMode: Text.Wrap
+        }
+    }
+
+
+    // Frameless resize edges (hidden when maximized), following a custom title-bar window.
+    Item {
+        id: resizeBorders
+        objectName: "resizeBorders"
+        anchors.fill: parent
+        visible: !root.isMaximized
+        z: 1000
+        enabled: visible
+        property int grip: 6
+        function edgeMove(edges) { root.startSystemResize(edges) }
+        MouseArea { anchors.left: parent.left; anchors.top: parent.top; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeFDiagCursor; onPressed: resizeBorders.edgeMove(Qt.LeftEdge | Qt.TopEdge) }
+        MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.rightMargin: 150; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeBDiagCursor; onPressed: resizeBorders.edgeMove(Qt.RightEdge | Qt.TopEdge) }
+        MouseArea { anchors.left: parent.left; anchors.bottom: parent.bottom; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeBDiagCursor; onPressed: resizeBorders.edgeMove(Qt.LeftEdge | Qt.BottomEdge) }
+        MouseArea { anchors.right: parent.right; anchors.bottom: parent.bottom; width: parent.grip; height: parent.grip; cursorShape: Qt.SizeFDiagCursor; onPressed: resizeBorders.edgeMove(Qt.RightEdge | Qt.BottomEdge) }
+        MouseArea { anchors.left: parent.left; anchors.top: parent.top; anchors.topMargin: parent.grip; anchors.bottom: parent.bottom; anchors.bottomMargin: parent.grip; width: parent.grip; cursorShape: Qt.SizeHorCursor; onPressed: resizeBorders.edgeMove(Qt.LeftEdge) }
+        MouseArea { anchors.right: parent.right; anchors.top: parent.top; anchors.topMargin: 60; anchors.bottom: parent.bottom; anchors.bottomMargin: parent.grip; width: parent.grip; cursorShape: Qt.SizeHorCursor; onPressed: resizeBorders.edgeMove(Qt.RightEdge) }
+        MouseArea { anchors.top: parent.top; anchors.left: parent.left; anchors.leftMargin: parent.grip; anchors.right: parent.right; anchors.rightMargin: 150; height: parent.grip; cursorShape: Qt.SizeVerCursor; onPressed: resizeBorders.edgeMove(Qt.TopEdge) }
+        MouseArea { anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.leftMargin: parent.grip; anchors.right: parent.right; anchors.rightMargin: parent.grip; height: parent.grip; cursorShape: Qt.SizeVerCursor; onPressed: resizeBorders.edgeMove(Qt.BottomEdge) }
+    }
+}

@@ -1,0 +1,189 @@
+cmake_minimum_required(VERSION 3.24)
+project(MontaDuo VERSION 0.1.1 LANGUAGES C CXX)
+
+include(FetchContent)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/MontaDuoDependencies.cmake")
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Prefer the pinned single header. FetchContent of the upstream repo is a last resort because
+# that repository includes a large test suite and is slow to clone on some networks.
+set(MONTADUO_JSON_HPP "${MONTADUO_THIRD_PARTY}/src/nlohmann/json.hpp")
+if(EXISTS "${MONTADUO_JSON_HPP}")
+  add_library(nlohmann_json INTERFACE)
+  add_library(nlohmann_json::nlohmann_json ALIAS nlohmann_json)
+  target_include_directories(nlohmann_json INTERFACE "${MONTADUO_THIRD_PARTY}/src")
+  message(STATUS "Using vendored nlohmann/json.hpp from ${MONTADUO_JSON_HPP}")
+else()
+  set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(json GIT_REPOSITORY https://github.com/nlohmann/json.git GIT_TAG 55f93686c01528224f448c19128836e7df245f72)
+  FetchContent_MakeAvailable(json)
+endif()
+
+if(NOT EXISTS "${MONTADUO_SQLITE_DIR}/sqlite3.c")
+  message(FATAL_ERROR "SQLite amalgamation not found under ${MONTADUO_SQLITE_DIR}. Set MONTADUO_THIRD_PARTY or MONTADUO_SQLITE_DIR.")
+endif()
+
+add_library(montaduo_sqlite STATIC "${MONTADUO_SQLITE_DIR}/sqlite3.c")
+target_include_directories(montaduo_sqlite PUBLIC "${MONTADUO_SQLITE_DIR}")
+target_compile_definitions(montaduo_sqlite PUBLIC SQLITE_ENABLE_FTS5 SQLITE_DQS=0 SQLITE_THREADSAFE=1)
+if(MSVC)
+  target_compile_options(montaduo_sqlite PRIVATE /W3)
+endif()
+
+add_library(montaduo_domain STATIC src/domain/CommandApply.cpp)
+target_include_directories(montaduo_domain PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(montaduo_domain PUBLIC cxx_std_20)
+if(MSVC)
+  target_compile_options(montaduo_domain PRIVATE /utf-8 /W4 /wd4324)
+endif()
+
+add_library(montaduo_project STATIC src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/ProjectOps.cpp)
+target_include_directories(montaduo_project PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(montaduo_project PUBLIC montaduo_domain montaduo_sqlite nlohmann_json::nlohmann_json)
+if(MSVC)
+  target_compile_options(montaduo_project PRIVATE /utf-8 /W4 /wd4324)
+endif()
+
+add_executable(montaduo-cli src/cli/main.cpp)
+target_link_libraries(montaduo-cli PRIVATE montaduo_project)
+if(MSVC)
+  target_compile_options(montaduo-cli PRIVATE /utf-8 /W4)
+endif()
+
+add_executable(montaduo-domain-test tests/unit/test_domain.cpp)
+target_link_libraries(montaduo-domain-test PRIVATE montaduo_domain montaduo_project)
+if(MSVC)
+  target_compile_options(montaduo-domain-test PRIVATE /utf-8 /W4)
+endif()
+
+# Existing MCP stdio component. Additional write tools are compiled when the application layer is linked.
+add_executable(montaduo-mcp src/agent/main.cpp)
+target_compile_features(montaduo-mcp PRIVATE cxx_std_20)
+target_link_libraries(montaduo-mcp PRIVATE nlohmann_json::nlohmann_json montaduo_project)
+if(MSVC)
+  target_compile_options(montaduo-mcp PRIVATE /utf-8)
+endif()
+set(guide "${CMAKE_CURRENT_SOURCE_DIR}/src/agent/接入说明.md")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${guide}")
+file(READ "${guide}" guide_text)
+configure_file(src/agent/guide.h.in generated/guide.h @ONLY)
+target_include_directories(montaduo-mcp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
+install(TARGETS montaduo-cli montaduo-mcp RUNTIME DESTINATION .)
+install(FILES "${guide}" DESTINATION .)
+if(DEFINED json_SOURCE_DIR AND EXISTS "${json_SOURCE_DIR}/LICENSE.MIT")
+  install(FILES "${json_SOURCE_DIR}/LICENSE.MIT" DESTINATION licenses RENAME nlohmann-json.MIT)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/register-mcp.ps1")
+  install(FILES scripts/register-mcp.ps1 DESTINATION .)
+endif()
+
+option(MONTADUO_ENABLE_QT "Build the Qt Quick workspace" ON)
+option(MONTADUO_ENABLE_MLT "Build the MLT media engine" ON)
+
+if(MONTADUO_ENABLE_QT)
+  find_package(Qt6 QUIET COMPONENTS Core Gui Quick QuickControls2 ShaderTools Concurrent)
+  if(Qt6_FOUND)
+    set(MONTADUO_HAVE_QT ON)
+    message(STATUS "Qt6 found: ${Qt6_DIR}")
+  else()
+    message(WARNING "Qt6 not found; UI targets will be skipped until the locked prefix is installed.")
+  endif()
+endif()
+
+if(MONTADUO_ENABLE_MLT)
+  find_package(MLT QUIET)
+  if(NOT MLT_FOUND)
+    find_path(MLT_INCLUDE_DIR NAMES framework/mlt.h mlt-7/framework/mlt.h)
+    find_library(MLT_LIBRARY NAMES mlt-7 mlt mlt-7.0)
+    find_library(MLTXX_LIBRARY NAMES mlt++-7 mlt++ mlt++-7.0)
+    if(MLT_INCLUDE_DIR AND MLT_LIBRARY)
+      set(MONTADUO_HAVE_MLT ON)
+      message(STATUS "MLT libraries found: ${MLT_LIBRARY}")
+    else()
+      message(WARNING "MLT not found; media bench and export targets will be skipped.")
+    endif()
+  else()
+    set(MONTADUO_HAVE_MLT ON)
+  endif()
+endif()
+
+if(MONTADUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp")
+  add_library(montaduo_media STATIC src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/CutWriteback.cpp)
+  target_include_directories(montaduo_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  if(MLT_FOUND)
+    target_link_libraries(montaduo_media PUBLIC mlt++)
+  else()
+    target_include_directories(montaduo_media PUBLIC "${MLT_INCLUDE_DIR}")
+    target_link_libraries(montaduo_media PUBLIC ${MLT_LIBRARY} ${MLTXX_LIBRARY})
+  endif()
+  target_link_libraries(montaduo_media PUBLIC montaduo_project)
+  if(DEFINED MONTADUO_VCPKG_INSTALLED)
+    target_include_directories(montaduo_media PUBLIC "${MONTADUO_VCPKG_INSTALLED}/include")
+    target_link_directories(montaduo_media PUBLIC "${MONTADUO_VCPKG_INSTALLED}/lib")
+  endif()
+  if(MSVC)
+    target_compile_options(montaduo_media PRIVATE /utf-8)
+    # MLT loads modules with an ANSI Windows API. Its paths are UTF-8.
+    target_link_options(montaduo_media INTERFACE
+      "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/cmake/windows-utf8.manifest")
+  endif()
+  add_executable(montaduo-media-bench tests/acceptance/media-bench/bench_main.cpp)
+  target_link_libraries(montaduo-media-bench PRIVATE montaduo_media)
+  if(MSVC)
+    target_compile_options(montaduo-media-bench PRIVATE /utf-8)
+  endif()
+  install(TARGETS montaduo-media-bench RUNTIME DESTINATION .)
+  target_link_libraries(montaduo-cli PRIVATE montaduo_media)
+  target_compile_definitions(montaduo-cli PRIVATE MONTADUO_HAS_MEDIA=1)
+  target_link_libraries(montaduo-mcp PRIVATE montaduo_media)
+  target_compile_definitions(montaduo-mcp PRIVATE MONTADUO_HAS_MEDIA=1)
+endif()
+
+if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.cpp")
+  qt_standard_project_setup()
+  # Put the MontaDuo QML module at qrc:/qt/qml/MontaDuo, which QQmlApplicationEngine
+  # already searches. Without this, the module is embedded at :/MontaDuo and is only
+  # discovered if a MontaDuo/qmldir folder sits next to the executable (true in the
+  # build tree, false in a default package).
+  if(QT_KNOWN_POLICY_QTP0001)
+    qt_policy(SET QTP0001 NEW)
+  endif()
+  qt_add_executable(montaduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp)
+  set_target_properties(montaduo-app PROPERTIES WIN32_EXECUTABLE TRUE AUTOMOC ON)
+  if(WIN32)
+    target_sources(montaduo-app PRIVATE src/ui/shared/montaduo.rc)
+    target_include_directories(montaduo-app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/shared")
+  endif()
+  qt_add_resources(montaduo-app app_icon PREFIX "/" BASE "src/ui/shared" FILES "src/ui/shared/montaduo.png")
+  qt_add_qml_module(montaduo-app
+    URI MontaDuo
+    VERSION 1.0
+    QML_FILES
+      src/ui/workspace/qml/Main.qml
+      src/ui/shared/qml/MdButton.qml
+      src/ui/shared/qml/MdSplit.qml
+      src/ui/shared/qml/MdMonitor.qml
+      src/ui/shared/qml/MdTimeline.qml
+      src/ui/shared/qml/MdDragGhost.qml
+      src/ui/shared/qml/MdBin.qml
+      src/ui/shared/qml/MdInspector.qml
+      src/ui/shared/qml/MdDialog.qml
+      src/ui/shared/qml/MdMenu.qml
+      src/ui/shared/qml/MdTransportButton.qml
+      src/ui/shared/qml/MdIconButton.qml
+      src/ui/shared/qml/MdChromeIcon.qml
+  )
+  target_link_libraries(montaduo-app PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Core Qt6::Concurrent montaduo_project)
+  if(WIN32)
+    target_link_libraries(montaduo-app PRIVATE comdlg32 ole32 uuid)
+  endif()
+  if(TARGET montaduo_media)
+    target_link_libraries(montaduo-app PRIVATE montaduo_media)
+    target_compile_definitions(montaduo-app PRIVATE MONTADUO_HAS_MEDIA=1)
+  endif()
+  install(TARGETS montaduo-app RUNTIME DESTINATION .)
+endif()

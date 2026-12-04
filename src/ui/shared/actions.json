@@ -1,0 +1,261 @@
+{
+  "schemaVersion": 1,
+  "actions": [
+    {
+      "id": "play.toggle",
+      "label": "播放/暂停",
+      "sequences": [
+        "Space"
+      ],
+      "command": "togglePlay"
+    },
+    {
+      "id": "play.shuttleBack",
+      "label": "倒放",
+      "sequences": [
+        "J"
+      ],
+      "command": "pressJ"
+    },
+    {
+      "id": "play.stop",
+      "label": "停止",
+      "sequences": [
+        "K"
+      ],
+      "command": "pressK"
+    },
+    {
+      "id": "play.shuttleForward",
+      "label": "正放",
+      "sequences": [
+        "L"
+      ],
+      "command": "pressL"
+    },
+    {
+      "id": "play.stepBack",
+      "label": "上一帧",
+      "sequences": [
+        "Left"
+      ],
+      "command": "stepBack"
+    },
+    {
+      "id": "play.stepForward",
+      "label": "下一帧",
+      "sequences": [
+        "Right"
+      ],
+      "command": "stepForward"
+    },
+    {
+      "id": "play.stepBackAlias",
+      "label": "上一帧",
+      "sequences": [
+        ","
+      ],
+      "command": "stepBack",
+      "aliasOf": "play.stepBack"
+    },
+    {
+      "id": "play.stepForwardAlias",
+      "label": "下一帧",
+      "sequences": [
+        "."
+      ],
+      "command": "stepForward",
+      "aliasOf": "play.stepForward"
+    },
+    {
+      "id": "source.markIn",
+      "label": "标入点",
+      "sequences": [
+        "I"
+      ],
+      "command": "setMarkIn"
+    },
+    {
+      "id": "source.markOut",
+      "label": "标出点",
+      "sequences": [
+        "O"
+      ],
+      "command": "setMarkOut"
+    },
+    {
+      "id": "edit.split",
+      "label": "分割",
+      "sequences": [
+        "Ctrl+B"
+      ],
+      "command": "splitAtPlayhead"
+    },
+    {
+      "id": "edit.splitAlias",
+      "label": "分割",
+      "sequences": [
+        "S"
+      ],
+      "command": "splitAtPlayhead",
+      "aliasOf": "edit.split"
+    },
+    {
+      "id": "edit.undo",
+      "label": "撤销",
+      "sequences": [
+        "Ctrl+Z"
+      ],
+      "command": "undo"
+    },
+    {
+      "id": "edit.redo",
+      "label": "重做",
+      "sequences": [
+        "Ctrl+Shift+Z",
+        "Ctrl+Y"
+      ],
+      "command": "redo"
+    },
+    {
+      "id": "edit.delete",
+      "label": "普通删除",
+      "sequences": [
+        "Backspace"
+      ],
+      "command": "deleteSelected"
+    },
+    {
+      "id": "edit.rippleDelete",
+      "label": "波纹删除",
+      "sequences": [
+        "Shift+Backspace"
+      ],
+      "command": "rippleDeleteSelected"
+    },
+    {
+      "id": "edit.insert",
+      "label": "插入",
+      "sequences": [
+        "E"
+      ],
+      "command": "insertFromMarks"
+    },
+    {
+      "id": "edit.overwrite",
+      "label": "覆盖",
+      "sequences": [
+        "D"
+      ],
+      "command": "overwriteFromMarks"
+    },
+    {
+      "id": "edit.replace",
+      "label": "换条",
+      "sequences": [
+        "R"
+      ],
+      "command": "replaceSelected"
+    },
+    {
+      "id": "edit.trimIn",
+      "label": "修剪入点",
+      "sequences": [
+        "["
+      ],
+      "command": "trimInToPlayhead"
+    },
+    {
+      "id": "edit.trimOut",
+      "label": "修剪出点",
+      "sequences": [
+        "]"
+      ],
+      "command": "trimOutToPlayhead"
+    },
+    {
+      "id": "edit.slipBack",
+      "label": "滑移-1",
+      "sequences": [
+        "Alt+Left"
+      ],
+      "command": "slipBack"
+    },
+    {
+      "id": "edit.slipForward",
+      "label": "滑移+1",
+      "sequences": [
+        "Alt+Right"
+      ],
+      "command": "slipForward"
+    },
+    {
+      "id": "edit.slideBack",
+      "label": "滑动-1",
+      "sequences": [
+        "Ctrl+Left"
+      ],
+      "command": "slideBack"
+    },
+    {
+      "id": "edit.slideForward",
+      "label": "滑动+1",
+      "sequences": [
+        "Ctrl+Right"
+      ],
+      "command": "slideForward"
+    },
+    {
+      "id": "preview.audition",
+      "label": "扬声器试听",
+      "sequences": [
+        "Shift+Space"
+      ],
+      "command": "auditionSpeakers"
+    },
+    {
+      "id": "media.import",
+      "label": "导入素材",
+      "sequences": [
+        "Ctrl+I"
+      ],
+      "command": "importPrompt"
+    },
+    {
+      "id": "edit.arrangeByShot",
+      "label": "按分镜铺轨",
+      "sequences": [],
+      "command": "arrangeByShot"
+    },
+    {
+      "id": "edit.unlink",
+      "label": "解除音画关联",
+      "sequences": ["Ctrl+U"],
+      "command": "unlinkSelected"
+    },
+    {
+      "id": "track.addVideo",
+      "label": "加视频轨",
+      "sequences": [],
+      "command": "addVideoTrack"
+    },
+    {
+      "id": "track.addAudio",
+      "label": "加音轨",
+      "sequences": [],
+      "command": "addAudioTrack"
+    },
+    {
+      "id": "media.syncCanvas",
+      "label": "同步画布",
+      "sequences": [],
+      "command": "syncCanvas"
+    },
+    {
+      "id": "project.saveCanvas",
+      "label": "保存",
+      "sequences": ["Ctrl+S"],
+      "command": "saveCanvas"
+    }
+  ]
+}

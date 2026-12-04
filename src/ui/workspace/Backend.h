@@ -1,0 +1,263 @@
+#pragma once
+#include "application/Session.h"
+#include "project/ProjectStore.h"
+#include <QImage>
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QTimer>
+#include <QTemporaryDir>
+#include <QVariant>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifdef MONTADUO_HAS_MEDIA
+#include "media/Engine.h"
+#endif
+
+class Backend : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectChanged)
+    Q_PROPERTY(QString projectId READ projectId NOTIFY projectChanged)
+    Q_PROPERTY(QString projectName READ projectName NOTIFY projectChanged)
+    Q_PROPERTY(QString canvasName READ canvasName NOTIFY projectChanged)
+    Q_PROPERTY(QString formatSummary READ formatSummary NOTIFY projectChanged)
+    Q_PROPERTY(int revision READ revision NOTIFY projectChanged)
+    Q_PROPERTY(QString sequenceJson READ sequenceJson NOTIFY projectChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
+    Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
+    Q_PROPERTY(int playhead READ playhead NOTIFY playheadChanged)
+    Q_PROPERTY(int sourcePlayhead READ sourcePlayhead NOTIFY sourcePlayheadChanged)
+    Q_PROPERTY(int markIn READ markIn NOTIFY marksChanged)
+    Q_PROPERTY(int markOut READ markOut NOTIFY marksChanged)
+    Q_PROPERTY(int shuttleRate READ shuttleRate NOTIFY playingChanged)
+    Q_PROPERTY(QString activeMonitor READ activeMonitor NOTIFY activeMonitorChanged)
+    Q_PROPERTY(QString selectedClipId READ selectedClipId NOTIFY selectionChanged)
+    Q_PROPERTY(QString selectedAssetId READ selectedAssetId NOTIFY selectionChanged)
+    Q_PROPERTY(QString selectedClipJson READ selectedClipJson NOTIFY selectionChanged)
+    Q_PROPERTY(bool framesReady READ framesReady NOTIFY framesChanged)
+    Q_PROPERTY(QImage programFrame READ programFrame NOTIFY framesChanged)
+    Q_PROPERTY(QImage sourceFrame READ sourceFrame NOTIFY framesChanged)
+    Q_PROPERTY(QString programFrameUrl READ programFrameUrl NOTIFY framesChanged)
+    Q_PROPERTY(QString sourceFrameUrl READ sourceFrameUrl NOTIFY framesChanged)
+    Q_PROPERTY(QString actionsJson READ actionsJson CONSTANT)
+    Q_PROPERTY(QString skinJson READ skinJson NOTIFY skinChanged)
+    Q_PROPERTY(QString skinId READ skinId NOTIFY skinChanged)
+    Q_PROPERTY(QVariantMap displaySkin READ displaySkin NOTIFY skinChanged)
+    Q_PROPERTY(bool canvasLinked READ canvasLinked NOTIFY canvasWorkflowChanged)
+    Q_PROPERTY(bool canvasBusy READ canvasBusy NOTIFY canvasWorkflowChanged)
+    Q_PROPERTY(bool canSaveCanvas READ canSaveCanvas NOTIFY projectChanged)
+public:
+    explicit Backend(QObject* parent = nullptr);
+    QString projectPath() const;
+    QString projectId() const;
+    QString projectName() const;
+    QString canvasName() const { return canvasName_; }
+    QString formatSummary() const;
+    int revision() const;
+    QString sequenceJson() const;
+    QString statusText() const { return status_; }
+    bool playing() const { return playing_; }
+    int playhead() const { return playhead_; }
+    int sourcePlayhead() const { return sourcePlayhead_; }
+    int markIn() const { return markIn_; }
+    int markOut() const { return markOut_; }
+    int shuttleRate() const { return shuttleRate_; }
+    QString activeMonitor() const { return activeMonitor_; }
+    QString selectedClipId() const { return selectedClipId_; }
+    QString selectedAssetId() const { return selectedAssetId_; }
+    QString selectedClipJson() const;
+    bool framesReady() const { return framesReady_; }
+    QImage programFrame() const { return programFrame_; }
+    QImage sourceFrame() const { return sourceFrame_; }
+    QString programFrameUrl() const { return programUrl_; }
+    QString sourceFrameUrl() const { return sourceUrl_; }
+
+    Q_INVOKABLE bool createProject(const QString& path, const QString& id, const QString& name);
+    Q_INVOKABLE bool openProject(const QString& path);
+    Q_INVOKABLE bool createProjectPrompt(const QString& fallbackPath = {});
+    Q_INVOKABLE bool openProjectPrompt(const QString& fallbackPath = {});
+    Q_INVOKABLE QString search(const QString& text) const;
+    Q_INVOKABLE bool undo();
+    Q_INVOKABLE bool redo();
+    Q_INVOKABLE bool splitAtPlayhead();
+    Q_INVOKABLE bool saveAs(const QString& path);
+    Q_INVOKABLE void togglePlay();
+    Q_INVOKABLE void pause();
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void step(int frames);
+    Q_INVOKABLE void setPlayhead(int frame);
+    Q_INVOKABLE void setSourcePlayhead(int frame);
+    Q_INVOKABLE void activateMonitor(const QString& which);
+    Q_INVOKABLE void pressJ();
+    Q_INVOKABLE void pressK();
+    Q_INVOKABLE void pressL();
+    Q_INVOKABLE void selectClip(const QString& clipId);
+    Q_INVOKABLE void selectAsset(const QString& assetVersionId);
+    Q_INVOKABLE bool setMarkIn();
+    Q_INVOKABLE bool setMarkOut();
+    Q_INVOKABLE bool deleteSelected();
+    Q_INVOKABLE bool rippleDeleteSelected();
+    Q_INVOKABLE bool trimInToPlayhead();
+    Q_INVOKABLE bool trimOutToPlayhead();
+    Q_INVOKABLE bool trimSelected(int newBegin, int newEnd);
+    Q_INVOKABLE bool slipSelected(int deltaFrames);
+    Q_INVOKABLE bool slideSelected(int deltaFrames);
+    Q_INVOKABLE bool moveSelected(int toBegin, const QString& toTrackId);
+    Q_INVOKABLE bool insertFromMarks();
+    Q_INVOKABLE bool insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId = {});
+    Q_INVOKABLE bool overwriteFromMarks();
+    Q_INVOKABLE bool importPrompt();
+    Q_INVOKABLE bool importFiles(const QStringList& paths);
+    Q_INVOKABLE bool importUrls(const QVariant& urls);
+    Q_INVOKABLE QString binJson(const QString& scope = QStringLiteral("all"), const QString& text = {}) const;
+    Q_INVOKABLE QString assetThumbUrl(const QString& assetVersionId);
+    Q_INVOKABLE QString assetThumbPath(const QString& assetVersionId) const;
+    Q_INVOKABLE QString ensureBinThumbs();
+    Q_INVOKABLE void minimizeMainWindow();
+    Q_INVOKABLE void closeMainWindow();
+    Q_INVOKABLE bool dropOnTimeline(const QString& assetId, int atFrame, const QString& trackId = {});
+    Q_INVOKABLE bool importAndDropUrls(const QVariant& urls, int atFrame, const QString& trackId = {});
+    Q_INVOKABLE bool arrangeByShot();
+    Q_INVOKABLE bool renameAsset(const QString& assetVersionId, const QString& alias);
+    Q_INVOKABLE QString assetAlias(const QString& assetVersionId) const;
+    Q_INVOKABLE int sourceDurationFrames() const;
+    Q_INVOKABLE bool replaceSelected();
+    Q_INVOKABLE bool addVideoTrack();
+    Q_INVOKABLE bool addAudioTrack();
+    Q_INVOKABLE bool unlinkSelected();
+    Q_INVOKABLE bool importCanvasPrompt();
+    Q_INVOKABLE bool importCanvasFile(const QString& path);
+    Q_INVOKABLE QVariantList canvasProjects() const;
+    Q_INVOKABLE bool switchCanvasProject(const QString& id);
+    Q_INVOKABLE bool openCanvasFile(const QString& path);
+    Q_INVOKABLE QString chooseCanvasFile();
+    bool openHostCanvas(const QString& path);
+    void startCanvasBridge(const QString& directory);
+    bool canvasLinked() const { return !canvasBridge_.isEmpty(); }
+    bool canvasBusy() const { return !canvasRequest_.isEmpty() || canvasJob_; }
+    bool canSaveCanvas() const;
+    Q_INVOKABLE void syncCanvas();
+    Q_INVOKABLE void saveCanvas();
+    Q_INVOKABLE bool requestCanvasClose();
+    Q_INVOKABLE void resolveCanvasChange(const QString& action);
+    Q_INVOKABLE bool copyAgentHandoff();
+    Q_INVOKABLE QString agentHandoffText() const;
+    Q_INVOKABLE bool exportProjectPrompt();
+    Q_INVOKABLE bool exportMediaPrompt();
+    Q_INVOKABLE bool exportProjectFile(const QString& path);
+    Q_INVOKABLE bool previewClipTransform(double scale, double rotationDeg, double x, double y);
+    Q_INVOKABLE bool previewClipGain(double gainDb);
+    Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height);
+    Q_INVOKABLE bool setClipTransform(double scale, double rotationDeg, double x, double y);
+    Q_INVOKABLE bool setClipGain(double gainDb);
+    Q_INVOKABLE bool setTrackLocked(const QString& trackId, bool locked);
+    Q_INVOKABLE bool setTrackMuted(const QString& trackId, bool muted);
+    Q_INVOKABLE bool seedTestTimeline();
+    Q_INVOKABLE QVariant layoutValue(const QString& key, const QVariant& fallback) const;
+    Q_INVOKABLE void setLayoutValue(const QString& key, const QVariant& value);
+    Q_INVOKABLE QString actionsJson() const;
+    Q_INVOKABLE QString actionLabel(const QString& actionId) const;
+    Q_INVOKABLE bool invokeAction(const QString& actionId);
+    Q_INVOKABLE QString skinJson() const;
+    Q_INVOKABLE QString skinId() const;
+    QVariantMap displaySkin() const { return displaySkin_; }
+    Q_INVOKABLE QString skinToken(const QString& name) const;
+    Q_INVOKABLE bool applySkinFile(const QString& path);
+    Q_INVOKABLE bool reloadSkin();
+    Q_INVOKABLE QString lastAuditionJson() const;
+    Q_INVOKABLE bool auditionSpeakers(int milliseconds = 180);
+    bool grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm);
+
+signals:
+    void projectChanged();
+    void playingChanged();
+    void playheadChanged();
+    void sourcePlayheadChanged();
+    void marksChanged();
+    void activeMonitorChanged();
+    void selectionChanged();
+    void framesChanged();
+    void skinChanged();
+    void importRequested();
+    void canvasWorkflowChanged();
+    void confirmCanvasChange(const QString& name, bool closing);
+    void canvasCloseApproved();
+
+private:
+    void activateProject(std::shared_ptr<montaduo::application::Session> next);
+    void refresh(const QString& status);
+    void rebuildEngine();
+    void pullFrames();
+    QString thumbCacheDir() const;
+    QString cachedThumbUrl(const montaduo::project::AssetVersionRecord& rec) const;
+    bool writeAssetThumb(const montaduo::project::AssetVersionRecord& rec);
+    void applyShuttleTimer();
+    bool commitOps(std::vector<montaduo::Command> ops, const QString& label);
+    const montaduo::Clip* resolveTargetClip(const montaduo::Sequence& seq, montaduo::Track** trackOut = nullptr,
+                                           bool atPlayhead = false) const;
+    montaduo::SourceTime sourceAtFrame(const montaduo::SourceTime& start, int64_t frames, const montaduo::Rational& rate) const;
+    montaduo::SourceTime sourceFromFrames(int64_t frames, const montaduo::Rational& rate) const;
+    bool placeFromMarks(bool overwrite);
+    std::string newClipId(const std::string& prefix) const;
+    void readCanvasReply();
+    void acceptCanvasSnapshot(const QJsonObject& snapshot);
+    void switchToPendingCanvas();
+    void finishCanvasChange();
+    bool canvasDirty() const;
+    QTemporaryDir canvasScratch_;
+    std::shared_ptr<montaduo::application::Session> session_;
+    QString canvasBridge_;
+    QString canvasRequest_;
+    QString liveCanvasId_;
+    QString liveCanvasName_;
+    QJsonObject pendingCanvas_;
+    QTimer canvasPoll_;
+    int canvasPollCount_{0};
+    bool initialCanvasSync_{true};
+    int savedCanvasRevision_{-1};
+    int canvasMediaEdits_{0};
+    int savedCanvasMediaEdits_{0};
+    bool canvasJob_{false};
+    bool canvasClosePending_{false};
+    QString status_{"未打开"};
+    bool playing_{false};
+    int playhead_{0};
+    int sourcePlayhead_{0};
+    int markIn_{0};
+    int markOut_{0};
+    int shuttleRate_{0};
+    QString activeMonitor_{"program"};
+    QString selectedClipId_;
+    QString selectedAssetId_;
+    bool framesReady_{false};
+    QImage programFrame_;
+    QImage sourceFrame_;
+    QString programUrl_;
+    QString sourceUrl_;
+    QString programTemp_;
+    QString sourceTemp_;
+    QTimer playTimer_;
+    bool exportInProgress_{false};
+#ifdef MONTADUO_HAS_MEDIA
+    std::unique_ptr<montaduo::media::Engine> media_;
+    std::filesystem::path sourceMedia_;
+#endif
+    QString actionsJson_;
+    QString skinJson_;
+    QString skinId_;
+    QJsonObject skinTokens_;
+    QVariantMap displaySkin_;
+    void updateDisplaySkin();
+    QString lastAuditionJson_{"{}"};
+    QString canvasName_{"未选画布"};
+    void loadActionCatalog();
+    void loadSkinFromStores();
+    bool applySkinDocument(const QString& jsonText, bool writeCache);
+    QString bundledSkinPath() const;
+    QString skinCachePath() const;
+    void refreshHostSkin(const QString& path);
+};
+

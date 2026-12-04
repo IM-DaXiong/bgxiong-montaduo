@@ -1,0 +1,38 @@
+{
+  "canvasKind": "segment",
+  "canvasId": "canvas-segment-demo",
+  "episodeId": "ep-01",
+  "versions": [
+    {
+      "assetVersionId": "av-shot-01",
+      "sourceNodeId": "sn-shot-01",
+      "alias": "雨夜门口",
+      "isCurrent": true,
+      "shotIndex": 1,
+      "keywords": "雨夜 门口 跟拍",
+      "mood": "紧张",
+      "characters": "女主",
+      "intent": "开场建立气氛",
+      "prompt": "cinematic rain night door"
+    },
+    {
+      "assetVersionId": "av-shot-01-alt",
+      "sourceNodeId": "sn-shot-01",
+      "alias": "雨夜门口 备选",
+      "isCurrent": false,
+      "shotIndex": 1,
+      "keywords": "雨夜 备选",
+      "mood": "紧张"
+    },
+    {
+      "assetVersionId": "av-shot-02",
+      "sourceNodeId": "sn-shot-02",
+      "alias": "室内对白",
+      "isCurrent": true,
+      "shotIndex": 2,
+      "keywords": "对白 closeup",
+      "mood": "温暖",
+      "characters": "女主"
+    }
+  ]
+}
