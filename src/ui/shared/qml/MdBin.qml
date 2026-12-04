@@ -283,8 +283,15 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            cellWidth: 112
-            cellHeight: 108
+            readonly property int cardGap: 8
+            readonly property int minimumCellWidth: 112
+            readonly property int columns: Math.max(1, Math.floor(width / minimumCellWidth))
+            readonly property real cardWidth: Math.max(0, cellWidth - cardGap)
+            readonly property int thumbnailHeight: Math.round(Math.max(0, cardWidth - 12) * 9 / 16)
+            // GridView includes a trailing gap in every cell. Place the last one outside the content inset.
+            Layout.rightMargin: -cardGap
+            cellWidth: Math.max(1, width / columns)
+            cellHeight: thumbnailHeight + 56
             model: root.hits
             delegate: Rectangle {
                 id: card
@@ -292,8 +299,8 @@ Rectangle {
                 required property int index
                 objectName: "binAsset"
                 property string assetId: modelData.assetVersionId || ""
-                width: 104
-                height: 100
+                width: cardView.cardWidth
+                height: cardView.cellHeight - cardView.cardGap
                 color: backend.selectedAssetId === card.assetId ? backend.displaySkin.clipVideo : backend.displaySkin.bgTrack
                 border.color: backend.displaySkin.border
                 radius: 4
@@ -303,7 +310,7 @@ Rectangle {
                     spacing: 4
                     Item {
                         width: parent.width
-                        height: Math.round(parent.width * 9 / 16)
+                        height: cardView.thumbnailHeight
                         Rectangle { anchors.fill: parent; radius: 3; color: backend.displaySkin.mediaMatte }
                         Image {
                             objectName: "binThumb"
