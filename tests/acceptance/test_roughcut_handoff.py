@@ -9,6 +9,10 @@ from test_roughcut_plan import plan_inserts
 from test_roughcut_music import music_attach_plan
 
 def main():
+    handoff = (ROOT / "docs" / "dev" / "reports" / "20261205-roughcut-handoff.md").read_text(encoding="utf-8")
+    assert "t11-real/jianguo-trailer-30s" in handoff
+    assert "t04-evidence/jianguo-t04-two-shot" in handoff
+    assert "夹具" in handoff and "sidecar" in handoff
     ranked = [
         {"candidateId": "ep1", "assetVersionId": "ep1-av", "durationSec": 2.0},
         {"candidateId": "ep2", "assetVersionId": "ep2-av", "durationSec": 2.0},

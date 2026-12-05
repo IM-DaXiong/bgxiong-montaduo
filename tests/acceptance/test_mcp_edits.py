@@ -90,6 +90,39 @@ def main():
         assert cli.returncode == 0, cli.stderr
         status = json.loads(cli.stdout.strip().splitlines()[-1])
         assert status["revision"] == 2 and status["projectId"] == "mcp-p1", status
+        preview_tool = next(t for t in by_id[2]["result"]["tools"] if t["name"] == "montaduo_preview_edit")
+        batch_schema = preview_tool["inputSchema"]["properties"]["batch"]
+        assert "projectId" in batch_schema["properties"] and "operations" in batch_schema["required"], batch_schema
+        insert_schema = next(item for item in batch_schema["properties"]["operations"]["items"]["oneOf"] if item["properties"]["op"]["const"] == "insertClip")
+        assert {"trackId", "clipId", "assetVersionId", "timeline", "sourceStart", "sourceEnd"} <= set(insert_schema["required"])
+        conflict = {
+            "requestId": "mcp-ins",
+            "projectId": "mcp-p1",
+            "sequenceId": "seq-1",
+            "expectedRevision": 0,
+            "operations": [{"op": "deleteClip", "clipId": "missing"}],
+        }
+        stale = dict(insert)
+        stale["requestId"] = "mcp-stale"
+        stale["expectedRevision"] = 0
+        extra = rpc([
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                                                         "clientInfo": {"name": "mcp-edits", "version": "1"}}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "resources/read", "params": {"uri": "montaduo://contracts/roughcut/v1/edit-batch.schema.json"}},
+            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": conflict}}},
+            {"id": 5, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": stale}}},
+            {"id": 6, "method": "tools/call", "params": {"name": "montaduo_project_status", "arguments": {}}},
+        ])
+        extra_by = {r["id"]: r for r in extra}
+        assert "insertClip" in extra_by[3]["result"]["contents"][0]["text"]
+        payload_conflict = payload(extra_by[4])
+        assert payload_conflict["ok"] is False and payload_conflict["conflictCode"] == "request_payload_conflict", payload_conflict
+        revision_conflict = payload(extra_by[5])
+        assert revision_conflict["ok"] is False and revision_conflict["error"]["code"] == "revision_conflict", revision_conflict
+        assert revision_conflict["error"]["expected"] == 0 and revision_conflict["error"]["actual"] == 2, revision_conflict
+        assert payload(extra_by[6])["revision"] == 2
         print("PASS: MCP write tools share ProjectStore with CLI; split visible after reopen")
 
 

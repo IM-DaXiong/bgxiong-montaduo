@@ -3394,6 +3394,15 @@ QString Backend::checkProgramUpdateJson(const QString& latestJson, const QString
     }
 }
 
+QString Backend::updateStatusJson(const QString& argsJson) {
+    try {
+        const auto args = nlohmann::json::parse(argsJson.isEmpty() ? "{}" : argsJson.toStdString());
+        return QString::fromStdString(montaduo::application::ProgramUpdate::queryStatus(args).dump());
+    } catch (const std::exception& ex) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"error", {{"code", "exception"}, {"message", ex.what()}}}}).dump());
+    }
+}
+
 QString Backend::planRulePackSwitchJson(const QString& activeJson, const QString& incomingJson, bool compileOk) {
     try {
         nlohmann::json active = nlohmann::json::parse(activeJson.isEmpty() ? "null" : activeJson.toStdString());

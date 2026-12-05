@@ -114,6 +114,8 @@ struct OperationError {
     int index{-1};
     std::string code;
     std::string message;
+    std::optional<int64_t> expected;
+    std::optional<int64_t> actual;
 };
 
 struct AppliedChange {

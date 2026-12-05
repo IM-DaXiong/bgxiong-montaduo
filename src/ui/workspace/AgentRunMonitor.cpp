@@ -2,8 +2,9 @@
 #include "application/RoughCutRun.h"
 #include "application/Session.h"
 #include <QSettings>
+#include <QUuid>
 
-AgentRunMonitor::AgentRunMonitor(QObject* parent) : QObject(parent) {
+AgentRunMonitor::AgentRunMonitor(QObject* parent) : QObject(parent), windowId_(QUuid::createUuid().toString(QUuid::WithoutBraces)) {
     QSettings s("BGXiong", "MontaDuo");
     followLive_ = s.value("agent/followLive", true).toBool();
 }
@@ -17,6 +18,13 @@ void AgentRunMonitor::setFollowLive(bool on) {
 }
 
 void AgentRunMonitor::setSession(const std::shared_ptr<montaduo::application::Session>& session) {
+    if (session_) {
+        try {
+            montaduo::application::RoughCutRun run(session_->store());
+            run.clearSubscription(windowId_.toStdString());
+        } catch (...) {
+        }
+    }
     session_ = session;
     runId_.clear();
     status_.clear();
@@ -43,6 +51,7 @@ void AgentRunMonitor::poll() {
         }
         auto active = run.activeForSequence(seqIds.front());
         if (!active) {
+            run.clearSubscription(windowId_.toStdString());
             // Keep last terminal snapshot briefly readable via latest stopped/completed if any.
             if (active_) {
                 active_ = false;
@@ -53,10 +62,12 @@ void AgentRunMonitor::poll() {
             }
             return;
         }
+        const auto incomingRun = QString::fromStdString(active->runId);
+        if (incomingRun != runId_) eventCursor_ = 0;
         const auto beforeRev = revision_;
         const bool wasActive = active_;
         active_ = true;
-        runId_ = QString::fromStdString(active->runId);
+        runId_ = incomingRun;
         status_ = QString::fromStdString(active->status);
         revision_ = active->revision;
         auto st = run.status(active->runId, eventCursor_);
@@ -86,6 +97,7 @@ void AgentRunMonitor::poll() {
             status_ = QString::fromStdString(snap.value("status", active->status));
             revision_ = snap.value("revision", revision_);
         }
+        run.touchSubscription(windowId_.toStdString(), active->runId);
         if (!wasActive || beforeRev != revision_ || !stepSummary_.isEmpty()) emit changed();
         else emit changed();
     } catch (...) {

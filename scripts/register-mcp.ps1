@@ -4,7 +4,12 @@ param(
     [string]$Server,
     [string]$Guide,
     [switch]$CopyForAgent,
-    [switch]$AllowDiscoveryOnly
+    [switch]$AllowDiscoveryOnly,
+    [switch]$ProbeOnly,
+    [int]$ProbeTimeoutSec = 20,
+    [string]$FragmentPath,
+    [string]$CursorConfig,
+    [switch]$ApplyCursor
 )
 $ErrorActionPreference = 'Stop'
 
@@ -38,50 +43,75 @@ function Resolve-CurrentPayload([string]$root) {
     return $null
 }
 
-function Get-McpCapability([string]$exe) {
+function Get-McpCapability([string]$exe, [int]$timeoutSec) {
     $probe = @'
 import json, subprocess, sys
 from pathlib import Path
 exe = sys.argv[1]
+timeout = float(sys.argv[2])
+import os
+command = [exe]
+if exe.lower().endswith(".cmd") or exe.lower().endswith(".bat"):
+    command = ["cmd.exe", "/d", "/c", exe]
+flags = 0x08000000 if os.name == "nt" else 0
 messages = [
   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"register-mcp","version":"1"}}},
   {"jsonrpc":"2.0","method":"notifications/initialized"},
   {"jsonrpc":"2.0","id":2,"method":"tools/list"},
 ]
 inp = "\n".join(json.dumps(m, ensure_ascii=False) for m in messages) + "\n"
-proc = subprocess.run([exe], input=inp, capture_output=True, text=True, encoding="utf-8", timeout=20, cwd=str(Path(exe).parent))
+try:
+    proc = subprocess.run(command, input=inp, capture_output=True, text=True, encoding="utf-8", timeout=timeout, cwd=str(Path(exe).parent), creationflags=flags)
+except subprocess.TimeoutExpired as exc:
+    print("TIMED_OUT 1")
+    print("RC 124")
+    print("COUNT 0")
+    sys.exit(0)
+print("TIMED_OUT 0")
+print("RC", proc.returncode)
 names = []
+seen = set()
 for line in proc.stdout.splitlines():
     try:
         obj = json.loads(line)
     except Exception:
         continue
     if obj.get("id") == 2 and "result" in obj:
-        names = [t["name"] for t in obj["result"].get("tools", [])]
-print("RC", proc.returncode)
+        for tool in obj["result"].get("tools", []):
+            name = tool.get("name")
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
 print("COUNT", len(names))
 for name in names:
-    print(name)
+    print("TOOL", name)
 '@
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('montaduo-mcp-probe-' + [guid]::NewGuid().ToString('N') + '.py')
+    $timedOut = $false
+    $returnCode = -1
+    $names = @()
     try {
         [IO.File]::WriteAllText($temp, $probe, [Text.UTF8Encoding]::new($false))
-        $output = & python $temp $exe 2>&1 | Out-String
-        $names = @()
+        $output = & python $temp $exe $timeoutSec 2>&1 | Out-String
         foreach ($line in ($output -split "`r?`n")) {
-            if ($line -match '^(montaduo_[A-Za-z0-9_]+)$') { $names += $Matches[1] }
-        }
-        return [pscustomobject]@{
-            Output = $output
-            Names = $names
-            HasEdit = ($names -contains 'montaduo_create_project' -and $names -contains 'montaduo_commit_edit' -and $names -contains 'montaduo_import_asset' -and $names -contains 'montaduo_preview_edit' -and $names -contains 'montaduo_dump_sequence' -and $names -contains 'montaduo_open_project')
+            if ($line -eq 'TIMED_OUT 1') { $timedOut = $true }
+            elseif ($line -match '^RC (-?\d+)$') { $returnCode = [int]$Matches[1] }
+            elseif ($line -match '^TOOL (montaduo_[A-Za-z0-9_]+)$') { $names += $Matches[1] }
         }
     } finally {
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
     }
+    $unique = @($names | Select-Object -Unique)
+    return [pscustomobject]@{
+        Output = $output
+        Names = $unique
+        ReturnCode = $returnCode
+        TimedOut = $timedOut
+        Exited = ((-not $timedOut) -and $returnCode -ne 0)
+    }
 }
 
-$requiredEdit = @(
+$baseEdit = @(
     'montaduo_create_project',
     'montaduo_open_project',
     'montaduo_import_asset',
@@ -89,12 +119,19 @@ $requiredEdit = @(
     'montaduo_commit_edit',
     'montaduo_dump_sequence'
 )
+$roughCut = @(
+    'montaduo_import_canvas',
+    'montaduo_run_start',
+    'montaduo_run_status',
+    'montaduo_run_observe',
+    'montaduo_run_stop',
+    'montaduo_run_finish'
+)
 
 if (-not $Server) {
     if ($PackageRoot) {
         $payload = $PackageRoot
     } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'montaduo-mcp.exe')) {
-        # Installer/dev payload copies register-mcp.ps1 beside montaduo-mcp.exe; prefer that batch.
         $payload = $PSScriptRoot
     } else {
         $devRoot = Resolve-DevelopmentRoot
@@ -136,25 +173,149 @@ if (-not $Guide -or -not (Test-Path -LiteralPath $Guide)) {
     throw 'Guide markdown not found beside the package or repository.'
 }
 
-$capability = Get-McpCapability $Server
-$missing = @($requiredEdit | Where-Object { $capability.Names -notcontains $_ })
-if ($missing.Count -gt 0) {
-    $message = @(
-        'Registered MCP binary only exposes discovery or incomplete edit tools.',
-        ("Server: " + $Server),
-        ("Tools: " + ($capability.Names -join ', ')),
-        ("Missing: " + ($missing -join ', ')),
-        'Publish/package the current development batch and re-run register-mcp.ps1 against that payload.'
-    ) -join [Environment]::NewLine
-    if (-not $AllowDiscoveryOnly) { throw $message }
+$capability = Get-McpCapability $Server $ProbeTimeoutSec
+$missingBase = @($baseEdit | Where-Object { $capability.Names -notcontains $_ })
+$missingRough = @($roughCut | Where-Object { $capability.Names -notcontains $_ })
+$profile = 'discovery'
+if ($missingBase.Count -eq 0 -and $missingRough.Count -eq 0) { $profile = 'full-roughcut' }
+elseif ($missingBase.Count -eq 0) { $profile = 'base-edit' }
+$batch = Split-Path -Leaf $payload
+$buildReceipt = Join-Path $payload 'montaduo.build.json'
+$sourceCommit = $null
+if (Test-Path -LiteralPath $buildReceipt) {
+    try {
+        $receipt = Get-Content -LiteralPath $buildReceipt -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($receipt.sourceCommit) { $sourceCommit = [string]$receipt.sourceCommit }
+    } catch {
+        $sourceCommit = $null
+    }
+}
+$fullAcceptance = ($profile -eq 'full-roughcut' -and -not $capability.TimedOut -and -not $capability.Exited)
+$probeKind = 'ok'
+if ($capability.TimedOut) { $probeKind = 'timeout' }
+elseif ($capability.Exited) { $probeKind = 'process_exit' }
+elseif ($missingRough.Count -gt 0 -or $missingBase.Count -gt 0) { $probeKind = 'missing_names' }
+
+$reregister = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $PSScriptRoot 'register-mcp.ps1') + '" -PackageRoot "' + $payload + '"'
+if (-not $fullAcceptance) {
+    $lines = @(
+        'MontaDuo MCP probe did not accept this binary as a full rough-cut package.',
+        ('Probe: ' + $probeKind),
+        ('Server: ' + $Server),
+        ('Batch: ' + $batch),
+        ('Profile: ' + $profile),
+        ('ToolCount: ' + $capability.Names.Count),
+        ('Tools: ' + ($capability.Names -join ', ')),
+        ('MissingBase: ' + ($(if ($missingBase.Count) { $missingBase -join ', ' } else { '(none)' }))),
+        ('MissingRoughCut: ' + ($(if ($missingRough.Count) { $missingRough -join ', ' } else { '(none)' }))),
+        ('BaseEditComplete: ' + ($missingBase.Count -eq 0)),
+        ('ReturnCode: ' + $capability.ReturnCode),
+        ('ReRegister: ' + $reregister)
+    )
+    $message = $lines -join [Environment]::NewLine
+    if ($ProbeOnly -or -not $AllowDiscoveryOnly) { throw $message }
     Write-Warning $message
 }
 
-$guideText = Get-Content -Raw -Encoding UTF8 -LiteralPath $Guide
-$handoffPath = Join-Path $payload 'mcp-handoff.txt'
-if (-not (Test-Path -LiteralPath $handoffPath)) {
-    $handoffPath = Join-Path $PSScriptRoot 'mcp-handoff.txt'
+$entry = [ordered]@{
+    command = $Server
+    args = @()
+    cwd = $payload
 }
+$fragment = [ordered]@{
+    mcpServers = [ordered]@{
+        'bgxiong-montaduo' = $entry
+    }
+}
+$fragmentJson = $fragment | ConvertTo-Json -Depth 6
+if ($FragmentPath) {
+    $fragmentDir = Split-Path -Parent $FragmentPath
+    if ($fragmentDir) { [IO.Directory]::CreateDirectory($fragmentDir) | Out-Null }
+    [IO.File]::WriteAllText($FragmentPath, $fragmentJson, [Text.UTF8Encoding]::new($false))
+}
+
+function Test-SameEntry($left, $right) {
+    if ($null -eq $left -or $null -eq $right) { return $false }
+    $la = @()
+    $ra = @()
+    if ($left.args) { $la = @($left.args) }
+    if ($right.args) { $ra = @($right.args) }
+    return ([string]$left.command -eq [string]$right.command -and [string]$left.cwd -eq [string]$right.cwd -and (($la -join '|') -eq ($ra -join '|')))
+}
+
+if ($CursorConfig) {
+    if (-not (Test-Path -LiteralPath $CursorConfig)) {
+        throw ('Cursor config does not exist: ' + $CursorConfig)
+    }
+    $originalBytes = [IO.File]::ReadAllBytes($CursorConfig)
+    $originalText = [Text.Encoding]::UTF8.GetString($originalBytes)
+    try {
+        $doc = $originalText | ConvertFrom-Json
+    } catch {
+        Write-Output $fragmentJson
+        throw ('Cursor config is not JSON. Original file was left unchanged: ' + $CursorConfig)
+    }
+    $props = @($doc.PSObject.Properties.Name)
+    if ($props -notcontains 'mcpServers') {
+        Write-Output $fragmentJson
+        throw 'Cursor config has no mcpServers object. Original file was left unchanged.'
+    }
+    $current = $doc.mcpServers.'bgxiong-montaduo'
+    if (Test-SameEntry $current $entry) {
+        Write-Output 'CURSOR_UNCHANGED same entry'
+    } elseif (-not $ApplyCursor) {
+        $currentJson = if ($current) { $current | ConvertTo-Json -Depth 6 } else { '{}' }
+        Write-Output 'CURSOR_DIFF'
+        Write-Output 'CURRENT'
+        Write-Output $currentJson
+        Write-Output 'PROPOSED'
+        Write-Output ($entry | ConvertTo-Json -Depth 6)
+        throw 'Cursor entry differs. Re-run with -ApplyCursor to back up and replace that one entry.'
+    } else {
+        $again = [IO.File]::ReadAllBytes($CursorConfig)
+        if ([Convert]::ToBase64String($again) -ne [Convert]::ToBase64String($originalBytes)) {
+            throw 'Cursor config changed while it was being read. Original file was left unchanged.'
+        }
+        $backup = $CursorConfig + '.bak-' + [guid]::NewGuid().ToString('N')
+        [IO.File]::Copy($CursorConfig, $backup, $false)
+        $entryObject = [pscustomobject]@{
+            command = $Server
+            args = @()
+            cwd = $payload
+        }
+        $doc.mcpServers | Add-Member -NotePropertyName 'bgxiong-montaduo' -NotePropertyValue $entryObject -Force
+        $tempFile = $CursorConfig + '.tmp-' + [guid]::NewGuid().ToString('N')
+        $merged = $doc | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText($tempFile, $merged, [Text.UTF8Encoding]::new($false))
+        $third = [IO.File]::ReadAllBytes($CursorConfig)
+        if ([Convert]::ToBase64String($third) -ne [Convert]::ToBase64String($originalBytes)) {
+            Remove-Item -LiteralPath $tempFile -Force
+            throw 'Cursor config changed before replace. Original file was left unchanged.'
+        }
+        [IO.File]::Copy($tempFile, $CursorConfig, $true)
+        Remove-Item -LiteralPath $tempFile -Force
+        Write-Output ('CURSOR_REPLACED backup=' + $backup)
+    }
+}
+
+if ($ProbeOnly) {
+    [pscustomobject]@{
+        ProbeOnly = $true
+        Server = $Server
+        PackageRoot = $payload
+        Batch = $batch
+        SourceCommit = $sourceCommit
+        Profile = $profile
+        ToolCount = $capability.Names.Count
+        Tools = $capability.Names
+        FullAcceptance = [bool]$fullAcceptance
+        Probe = $probeKind
+        AllowDiscoveryOnly = [bool]$AllowDiscoveryOnly
+    } | ConvertTo-Json -Depth 4
+    return
+}
+
+$guideText = Get-Content -Raw -Encoding UTF8 -LiteralPath $Guide
 $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\MontaDuo\mcp-connect'
 [IO.Directory]::CreateDirectory($dir) | Out-Null
 
@@ -172,32 +333,42 @@ function Write-ConnectionFile([string]$name, [string]$content) {
     }
 }
 
-$config = @{
-    mcpServers = @{
-        'bgxiong-montaduo' = @{
-            command = $Server
-            args = @()
-            cwd = $payload
-        }
+$config = [ordered]@{
+    mcpServers = [ordered]@{
+        'bgxiong-montaduo' = $entry
     }
-    montaduo = @{
+    montaduo = [ordered]@{
         packageRoot = $payload
+        batch = $batch
+        sourceCommit = $sourceCommit
+        profile = $profile
         toolCount = $capability.Names.Count
         tools = $capability.Names
         registeredAt = (Get-Date).ToString('o')
-        hasEditTools = [bool]$capability.HasEdit
+        hasEditTools = ($missingBase.Count -eq 0)
+        fullAcceptance = [bool]$fullAcceptance
+        probe = $probeKind
     }
 }
 Write-ConnectionFile '接入说明.md' $guideText
 Write-ConnectionFile 'mcp.json' ($config | ConvertTo-Json -Depth 6)
-if ($CopyForAgent -and (Test-Path -LiteralPath $handoffPath)) {
-    Set-Clipboard -Value (Get-Content -Raw -Encoding UTF8 -LiteralPath $handoffPath)
+if ($CopyForAgent) {
+    $handoffPath = Join-Path $payload 'mcp-handoff.txt'
+    if (-not (Test-Path -LiteralPath $handoffPath)) {
+        $handoffPath = Join-Path $PSScriptRoot 'mcp-handoff.txt'
+    }
+    if (Test-Path -LiteralPath $handoffPath) {
+        Set-Clipboard -Value (Get-Content -Raw -Encoding UTF8 -LiteralPath $handoffPath)
+    }
 }
 [pscustomobject]@{
     ConnectDir = $dir
     Server = $Server
     PackageRoot = $payload
+    Batch = $batch
+    Profile = $profile
     ToolCount = $capability.Names.Count
-    HasEditTools = [bool]$capability.HasEdit
+    FullAcceptance = [bool]$fullAcceptance
+    Probe = $probeKind
     Tools = $capability.Names
 } | ConvertTo-Json -Depth 4

@@ -46,4 +46,5 @@ private:
     QString stepSummary_;
     qint64 revision_{0};
     qint64 eventCursor_{0};
+    QString windowId_;
 };

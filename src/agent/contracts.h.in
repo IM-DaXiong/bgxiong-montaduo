@@ -1,0 +1,4 @@
+#pragma once
+inline constexpr char editBatchSchemaText[] = R"SCHEMA(@edit_batch_schema@)SCHEMA";
+inline constexpr char observationSchemaText[] = R"SCHEMA(@observation_schema@)SCHEMA";
+inline constexpr char canvasSnapshotSchemaText[] = R"SCHEMA(@canvas_snapshot_schema@)SCHEMA";

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <thread>
 #include <random>
@@ -96,6 +97,20 @@ CREATE TABLE IF NOT EXISTS roughcut_event (
   created_at TEXT NOT NULL,
   PRIMARY KEY(run_id, event_seq),
   FOREIGN KEY(run_id) REFERENCES roughcut_run(run_id)
+);
+CREATE TABLE IF NOT EXISTS roughcut_subscription (
+  window_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  sequence_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS roughcut_music_link (
+  run_id TEXT PRIMARY KEY,
+  request_key TEXT NOT NULL,
+  host_task_id TEXT,
+  state TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 )SQL";
     check(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), db, "roughcut schema");
@@ -310,15 +325,83 @@ nlohmann::json RoughCutRun::status(const std::string& runId, int64_t afterEventS
         if (sqlite3_column_type(stmt.get(), 5) != SQLITE_NULL) ev.receiptId = columnText(stmt.get(), 5);
         events.push_back(toJson(ev));
     }
-    return {{"ok", true}, {"run", toJson(*snap)}, {"events", events}};
+    nlohmann::json lastObservation = nullptr;
+    auto obs = prepare(store_.raw(),
+                       "SELECT step_id,event_seq FROM roughcut_event WHERE run_id=? AND phase='observe' "
+                       "ORDER BY event_seq DESC LIMIT 1");
+    bindText(obs.get(), 1, runId);
+    if (sqlite3_step(obs.get()) == SQLITE_ROW) {
+        lastObservation = {{"stepId", columnText(obs.get(), 0)}, {"eventSeq", sqlite3_column_int64(obs.get(), 1)}};
+    }
+    nlohmann::json lastCommit = nullptr;
+    auto committed = prepare(store_.raw(),
+                             "SELECT step_id,revision,receipt_id FROM roughcut_event WHERE run_id=? AND phase='committed' "
+                             "ORDER BY event_seq DESC LIMIT 1");
+    bindText(committed.get(), 1, runId);
+    if (sqlite3_step(committed.get()) == SQLITE_ROW) {
+        lastCommit = {{"requestId", columnText(committed.get(), 0)},
+                      {"revision", sqlite3_column_int64(committed.get(), 1)}};
+        if (sqlite3_column_type(committed.get(), 2) != SQLITE_NULL) {
+            const auto receiptId = columnText(committed.get(), 2);
+            lastCommit["receiptId"] = receiptId;
+            auto body = prepare(store_.raw(), "SELECT body FROM receipt WHERE receipt_id=?");
+            bindText(body.get(), 1, receiptId);
+            if (sqlite3_step(body.get()) == SQLITE_ROW) {
+                const auto parsed = nlohmann::json::parse(columnText(body.get(), 0), nullptr, false);
+                if (!parsed.is_discarded() && parsed.contains("undoToken")) lastCommit["undoToken"] = parsed["undoToken"];
+            }
+        }
+    }
+    const bool humanEdit = (snap->status == "running" || snap->status == "waiting") &&
+                           store_.currentRevision() != snap->revision;
+    const bool canContinue = (snap->status == "running" || snap->status == "waiting") && !humanEdit;
+    nlohmann::json subscriptions = nlohmann::json::array();
+    auto sub = prepare(store_.raw(),
+                       "SELECT window_id,sequence_id,run_id,updated_at FROM roughcut_subscription WHERE project_id=?");
+    bindText(sub.get(), 1, snap->projectId);
+    while (sqlite3_step(sub.get()) == SQLITE_ROW) {
+        subscriptions.push_back({{"windowId", columnText(sub.get(), 0)},
+                                 {"sequenceId", columnText(sub.get(), 1)},
+                                 {"runId", columnText(sub.get(), 2)},
+                                 {"updatedAt", columnText(sub.get(), 3)}});
+    }
+    nlohmann::json live = nlohmann::json::array();
+    const auto cutoff = std::chrono::system_clock::now() - std::chrono::seconds(30);
+    const auto cutoffTime = std::chrono::system_clock::to_time_t(cutoff);
+    std::tm cutoffTm{};
+#if defined(_WIN32)
+    gmtime_s(&cutoffTm, &cutoffTime);
+#else
+    gmtime_r(&cutoffTime, &cutoffTm);
+#endif
+    char cutoffBuf[32];
+    std::strftime(cutoffBuf, sizeof(cutoffBuf), "%Y-%m-%dT%H:%M:%SZ", &cutoffTm);
+    for (const auto& row : subscriptions) {
+        if (row.value("updatedAt", "") >= std::string(cutoffBuf)) live.push_back(row);
+    }
+    const auto visibility = live.empty() ? "unknown" : "live";
+    return {{"ok", true},
+            {"run", toJson(*snap)},
+            {"events", events},
+            {"lastObservation", lastObservation},
+            {"lastCommit", lastCommit},
+            {"canContinue", canContinue},
+            {"humanEditSuperseded", humanEdit},
+            {"resume", snap->status == "stopped" ? "start_new_run" : nullptr},
+            {"subscriptions", live},
+            {"visibility", visibility},
+            {"headlessOk", true},
+            {"recovery", live.empty() ? nlohmann::json("Open the project window to follow this run. Stdio without a window stays available.")
+                                      : nullptr}};
 }
 
 nlohmann::json RoughCutRun::observe(const std::string& runId, const nlohmann::json& observation) {
+    if (!load(runId)) return err("unknown_run", "run not found");
+    Transaction tx(store_.raw());
     auto snap = load(runId);
     if (!snap) return err("unknown_run", "run not found");
     if (isTerminal(snap->status)) return err("run_terminal", "run is " + snap->status);
     if (snap->status == "stopping") return err("run_stopping", "run is stopping");
-    Transaction tx(store_.raw());
     const auto stepId = newId("step-");
     auto ins = prepare(store_.raw(),
                        "INSERT INTO roughcut_step(step_id,run_id,kind,request_id,body,created_at) VALUES(?,?,?,?,?,?)");
@@ -414,6 +497,70 @@ nlohmann::json RoughCutRun::finish(const std::string& runId, bool failed, const 
     tx.commit();
     snap = load(runId);
     return {{"ok", true}, {"run", toJson(*snap)}};
+}
+
+void RoughCutRun::touchSubscription(const std::string& windowId, const std::string& runId) {
+    auto snap = load(runId);
+    if (!snap || windowId.empty()) return;
+    auto stmt = prepare(store_.raw(),
+                        "INSERT INTO roughcut_subscription(window_id,project_id,sequence_id,run_id,updated_at) "
+                        "VALUES(?,?,?,?,?) ON CONFLICT(window_id) DO UPDATE SET "
+                        "project_id=excluded.project_id, sequence_id=excluded.sequence_id, "
+                        "run_id=excluded.run_id, updated_at=excluded.updated_at");
+    bindText(stmt.get(), 1, windowId);
+    bindText(stmt.get(), 2, snap->projectId);
+    bindText(stmt.get(), 3, snap->sequenceId);
+    bindText(stmt.get(), 4, snap->runId);
+    bindText(stmt.get(), 5, nowIso());
+    check(sqlite3_step(stmt.get()), store_.raw(), "touch subscription");
+}
+
+void RoughCutRun::clearSubscription(const std::string& windowId) {
+    if (windowId.empty()) return;
+    auto stmt = prepare(store_.raw(), "DELETE FROM roughcut_subscription WHERE window_id=?");
+    bindText(stmt.get(), 1, windowId);
+    check(sqlite3_step(stmt.get()), store_.raw(), "clear subscription");
+}
+
+nlohmann::json RoughCutRun::rememberMusicIntent(const std::string& runId, const std::string& requestKey,
+                                                const std::optional<std::string>& hostTaskId) {
+    auto snap = load(runId);
+    if (!snap) return err("unknown_run", "run not found");
+    if (requestKey.empty()) return err("invalid_request_key", "requestKey is required");
+    auto existing = prepare(store_.raw(), "SELECT request_key, host_task_id, state FROM roughcut_music_link WHERE run_id=?");
+    bindText(existing.get(), 1, runId);
+    if (sqlite3_step(existing.get()) == SQLITE_ROW) {
+        const auto key = columnText(existing.get(), 0);
+        if (key != requestKey) return err("request_key_conflict", "this run already has a different music request key");
+        if (hostTaskId && sqlite3_column_type(existing.get(), 1) == SQLITE_NULL) {
+            auto upd = prepare(store_.raw(), "UPDATE roughcut_music_link SET host_task_id=?, updated_at=? WHERE run_id=?");
+            bindText(upd.get(), 1, *hostTaskId);
+            bindText(upd.get(), 2, nowIso());
+            bindText(upd.get(), 3, runId);
+            check(sqlite3_step(upd.get()), store_.raw(), "fill music host task");
+        }
+        return musicLink(runId);
+    }
+    auto ins = prepare(store_.raw(),
+                       "INSERT INTO roughcut_music_link(run_id,request_key,host_task_id,state,updated_at) VALUES(?,?,?,?,?)");
+    bindText(ins.get(), 1, runId);
+    bindText(ins.get(), 2, requestKey);
+    if (hostTaskId) bindText(ins.get(), 3, *hostTaskId);
+    else sqlite3_bind_null(ins.get(), 3);
+    bindText(ins.get(), 4, "intent");
+    bindText(ins.get(), 5, nowIso());
+    check(sqlite3_step(ins.get()), store_.raw(), "insert music link");
+    return musicLink(runId);
+}
+
+nlohmann::json RoughCutRun::musicLink(const std::string& runId) const {
+    auto stmt = prepare(store_.raw(), "SELECT request_key, host_task_id, state FROM roughcut_music_link WHERE run_id=?");
+    bindText(stmt.get(), 1, runId);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) return {{"ok", true}, {"link", nullptr}};
+    nlohmann::json link = {{"runId", runId}, {"requestKey", columnText(stmt.get(), 0)}, {"state", columnText(stmt.get(), 2)}};
+    if (sqlite3_column_type(stmt.get(), 1) != SQLITE_NULL) link["hostTaskId"] = columnText(stmt.get(), 1);
+    else link["hostTaskId"] = nullptr;
+    return {{"ok", true}, {"link", link}};
 }
 
 }  // namespace montaduo::application

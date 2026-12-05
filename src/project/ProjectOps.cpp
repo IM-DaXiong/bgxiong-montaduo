@@ -169,6 +169,18 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
     if (!snapshot.is_object() || !snapshot.contains("versions") || !snapshot["versions"].is_array()) {
         throw std::runtime_error("canvas snapshot must contain a versions array");
     }
+    bool tokenPartial = false;
+    if (snapshot.contains("nextPageToken") && snapshot["nextPageToken"].is_string()) {
+        tokenPartial = !snapshot["nextPageToken"].get<std::string>().empty();
+    }
+    bool laterPage = false;
+    if (snapshot.contains("page") && snapshot["page"].is_number_integer()) {
+        laterPage = snapshot["page"].get<int>() > 0;
+    }
+    const bool partial = snapshot.value("partial", false) || tokenPartial || laterPage;
+    if (refreshCurrent && partial) {
+        throw std::runtime_error("partial_snapshot_cannot_refresh");
+    }
     std::vector<AssetVersionRecord> records;
     records.reserve(snapshot["versions"].size());
     for (const auto& item : snapshot["versions"]) {
@@ -202,7 +214,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
     }
     for (auto& record : records) {
         if (const auto previous = getAsset(record.assetVersionId)) {
-            if (snapshot.contains("projectId")) record.alias = previous->alias;
+            record.alias = previous->alias;
             record.durationTicks = previous->durationTicks;
             record.timeBase = previous->timeBase;
             if (previous->relativePath || !record.mediaObjectId) {

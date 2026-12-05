@@ -1,0 +1,15 @@
+{
+  "verifiedAt": "2026-12-05 17:56:09 +08:00",
+  "previousPointer": "b8adf84b5b4d4476b4f6c0c3ae435dd5",
+  "previousSourceCommit": "d7da55f98d1dfc0d5602aa6577dc47bc52693701",
+  "currentPointer": "c1fa14d77e1447bf84c13e1ca069aa29",
+  "currentExe": "L:\\00Dev\\bgxiong-00-release\\dev-bgxiong-montaduo\\.builds\\c1fa14d77e1447bf84c13e1ca069aa29\\montaduo-app.exe",
+  "sourceCommit": "ce437c17d0c4ddc8b3f565fdca859431c70a4fb2",
+  "sourceDirty": false,
+  "executableSha256": "25601a23f6bb21b088bb719f30302690de59e3243a0af71cd7fa8e71780c6b61",
+  "measuredSha256": "25601a23f6bb21b088bb719f30302690de59e3243a0af71cd7fa8e71780c6b61",
+  "shaMatch": true,
+  "hostResolveRule": "dev-bgxiong-ai-story/debug/*.exe -> sibling ../dev-bgxiong-montaduo/current.txt -> .builds/<id>/montaduo-app.exe --canvas-bridge",
+  "launcherProbe": "repo=L:\\00Dev\\bgxiong-montaduo\npkg=L:\\00Dev\\bgxiong-00-release\\dev-bgxiong-montaduo\\.builds\\c1fa14d77e1447bf84c13e1ca069aa29\napp_exists=1\nvc_ok=1\nvc_reg=1\nredist=L:\\00Dev\\bgxiong-00-release\\dev-bgxiong-montaduo\\.builds\\c1fa14d77e1447bf84c13e1ca069aa29\\vc_redist.x64.exe\naction=start\ncheck=System32 vcruntime140.dll + vcruntime140_1.dll + msvcp140.dll\nredist_args=/install /norestart",
+  "bridgeFile": "E:\\Tools\\Temp\\montaduo-t242u-bridge-8ceebae1d69f4a97879cfa8a0ba28524\\bridge.json"
+}

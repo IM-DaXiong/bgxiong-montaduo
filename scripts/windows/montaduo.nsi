@@ -42,6 +42,11 @@ Section "MontaDuo"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   IfFileExists "$INSTDIR\register-mcp.ps1" 0 skip_mcp_register
     nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\register-mcp.ps1" -PackageRoot "$INSTDIR"'
+    Pop $0
+    IntCmp $0 0 mcp_register_ok
+      DetailPrint "MCP registration failed with exit $0. The package is installed, but bgxiong-montaduo was not activated."
+      Abort "MCP registration failed"
+    mcp_register_ok:
   skip_mcp_register:
 SectionEnd
 

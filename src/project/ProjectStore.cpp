@@ -422,6 +422,8 @@ PreviewResult ProjectStore::preview(const EditBatch& batch) const {
     if (batch.expectedRevision != seq.revision) {
         result.error = OperationError{-1, "revision_conflict", "expected " + std::to_string(batch.expectedRevision) +
                                                                    " actual " + std::to_string(seq.revision)};
+        result.error->expected = batch.expectedRevision;
+        result.error->actual = seq.revision;
         return result;
     }
     const auto applied = applyBatch(seq, batch.operations);
@@ -451,6 +453,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
                                        {"sequenceId", batch.sequenceId},
                                        {"expectedRevision", batch.expectedRevision},
                                        {"operations", ops}};
+            if (batch.runId) incoming["runId"] = *batch.runId;
             if (payload != incoming.dump()) {
                 result.conflictCode = "request_payload_conflict";
                 result.error = OperationError{-1, "request_payload_conflict",
@@ -484,6 +487,8 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         result.conflictCode = "revision_conflict";
         result.error = OperationError{-1, "revision_conflict", "expected " + std::to_string(batch.expectedRevision) +
                                                                    " actual " + std::to_string(before.revision)};
+        result.error->expected = batch.expectedRevision;
+        result.error->actual = before.revision;
         return result;
     }
     const auto applied = applyBatch(before, batch.operations);
@@ -540,6 +545,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
                               {"sequenceId", batch.sequenceId},
                               {"expectedRevision", batch.expectedRevision},
                               {"operations", ops}};
+    if (batch.runId) payload["runId"] = *batch.runId;
     auto rec = prepare(db_.get(),
                        "INSERT OR REPLACE INTO edit_batch(request_id,sequence_id,expected_revision,new_revision,status,"
                        "payload,receipt,created_at) VALUES(?,?,?,?,?,?,?,?)");

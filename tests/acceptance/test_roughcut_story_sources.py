@@ -84,8 +84,21 @@ def main():
         assert r1["ok"] and r1["imported"] == 2, r1
         assert r1["missingMedia"] >= 1, r1
         r2 = payload(created, 4)
-        assert r2["imported"] == 2  # merge same ids
-        print(json.dumps({"ok": True, "first": r1, "second": r2}, ensure_ascii=False))
+        assert r2["imported"] == 2
+        partial = json.loads(json.dumps(snap))
+        partial["partial"] = True
+        partial["page"] = 1
+        refused = rpc([
+            {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                         "clientInfo": {"name": "story-src", "version": "1"}}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_import_canvas",
+                                                         "arguments": {"snapshot": partial, "refreshCurrent": True}}},
+        ])
+        denied = payload(refused, 3)
+        assert denied["ok"] is False and denied["code"] == "partial_snapshot_cannot_refresh", denied
+        print(json.dumps({"ok": True, "first": r1, "second": r2, "partial": denied["code"]}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
