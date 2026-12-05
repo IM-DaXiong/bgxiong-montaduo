@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "application/Session.h"
 #include "AgentRunMonitor.h"
 #include "project/ProjectStore.h"
@@ -187,6 +187,8 @@ public:
     qint64 agentRunRevision() const;
     Q_INVOKABLE void setAgentFollowLive(bool on);
     Q_INVOKABLE bool stopAgentRun();
+    Q_INVOKABLE QString checkProgramUpdateJson(const QString& latestJson, const QString& currentVersion = QStringLiteral("0.0.0"));
+    Q_INVOKABLE QString planRulePackSwitchJson(const QString& activeJson, const QString& incomingJson, bool compileOk);
     bool grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm);
 
 signals:

@@ -1,4 +1,7 @@
-﻿#include "Backend.h"
+#include "Backend.h"
+#include <nlohmann/json.hpp>
+#include "application/ProgramUpdate.h"
+#include "application/RulePackUpdate.h"
 #include "domain/IntMath.h"
 #include "domain/Model.h"
 #include "domain/Commands.h"
@@ -24,7 +27,6 @@
 #include <QPainter>
 #include <QCryptographicHash>
 #include <QJsonObject>
-#include <QJsonDocument>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QSettings>
@@ -2900,3 +2902,24 @@ bool Backend::agentFollowLive() const { return agentMonitor_.followLive(); }
 qint64 Backend::agentRunRevision() const { return agentMonitor_.revision(); }
 void Backend::setAgentFollowLive(bool on) { agentMonitor_.setFollowLive(on); }
 bool Backend::stopAgentRun() { return agentMonitor_.stopRun(); }
+
+QString Backend::checkProgramUpdateJson(const QString& latestJson, const QString& currentVersion) {
+    try {
+        const auto latest = nlohmann::json::parse(latestJson.toStdString());
+        const auto out = montaduo::application::ProgramUpdate::parseLatest(latest, currentVersion.toStdString());
+        return QString::fromStdString(out.dump());
+    } catch (const std::exception& ex) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"error", {{"code", "exception"}, {"message", ex.what()}}}}).dump());
+    }
+}
+
+QString Backend::planRulePackSwitchJson(const QString& activeJson, const QString& incomingJson, bool compileOk) {
+    try {
+        nlohmann::json active = nlohmann::json::parse(activeJson.isEmpty() ? "null" : activeJson.toStdString());
+        const auto incoming = nlohmann::json::parse(incomingJson.toStdString());
+        const auto out = montaduo::application::RulePackUpdate::planSwitch(active, incoming, compileOk);
+        return QString::fromStdString(out.dump());
+    } catch (const std::exception& ex) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"error", {{"code", "exception"}, {"message", ex.what()}}}}).dump());
+    }
+}
