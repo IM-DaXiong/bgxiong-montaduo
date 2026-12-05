@@ -1,0 +1,51 @@
+{
+  "solo": {
+    "mode": "solo",
+    "menuNames": [
+      "新建工程",
+      "打开工程",
+      "",
+      "    gui-two-n5veu8u_ / proj",
+      "    gui-sub-z5un03aq / proj",
+      "    proj-alpha",
+      "    proj-beta",
+      ""
+    ],
+    "dialogFound": true,
+    "dialogTitle": "打开工程",
+    "ownedByMain": true,
+    "dialogOwner": 5244786,
+    "mainHwnd": 5244786,
+    "mainEnabledWhileDialog": false,
+    "dialogGoneAfterEsc": true,
+    "mainEnabledAfterEsc": true,
+    "exitedAfterCloseAttempt": true,
+    "forceKilled": false,
+    "pass": true
+  },
+  "bridge": {
+    "mode": "bridge",
+    "menuNames": [
+      "新建工程",
+      "打开工程",
+      "",
+      "    gui-two-n5veu8u_ / proj",
+      "    gui-sub-z5un03aq / proj",
+      "    proj-alpha",
+      "    proj-beta",
+      ""
+    ],
+    "dialogFound": false,
+    "dialogTitle": null,
+    "ownedByMain": false,
+    "dialogOwner": null,
+    "mainHwnd": 3212488,
+    "mainEnabledWhileDialog": true,
+    "dialogGoneAfterEsc": true,
+    "mainEnabledAfterEsc": true,
+    "exitedAfterCloseAttempt": false,
+    "forceKilled": true,
+    "pass": false
+  },
+  "allPass": false
+}

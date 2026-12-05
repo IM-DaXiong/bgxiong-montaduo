@@ -1561,8 +1561,45 @@ bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, c
 
 
 #ifdef _WIN32
+// Prefer a visible top-level HWND so IFileDialog/GetOpenFileName stay owned by the
+// MontaDuo window. Show(nullptr) can place the modal picker behind frameless /
+// high-DPI windows and leave the UI thread frozen until that invisible dialog ends.
+static QWindow* nativeDialogOwnerWindow()
+{
+    // Prefer the MontaDuo main window. focusWindow() is often the popup Menu that
+    // is closing as the action runs; owning IFileDialog to that HWND leaves a
+    // modal picker stranded after the menu destroys itself (invisible freeze).
+    QWindow* best = nullptr;
+    QWindow* titled = nullptr;
+    for (auto* w : QGuiApplication::topLevelWindows()) {
+        if (!w || !w->isVisible() || w->visibility() == QWindow::Minimized) continue;
+        // Skip transient popups / menus: they are small or lack the app title.
+        if (w->flags().testFlag(Qt::Popup) || w->flags().testFlag(Qt::ToolTip))
+            continue;
+        if (w->title().contains(QString::fromUtf8("剪辑台"))) {
+            titled = w;
+            break;
+        }
+        if (!best || (w->width() * w->height() > best->width() * best->height()))
+            best = w;
+    }
+    if (titled) return titled;
+    if (best) return best;
+    if (auto* focused = QGuiApplication::focusWindow()) {
+        if (focused->isVisible() && focused->visibility() != QWindow::Minimized
+            && !focused->flags().testFlag(Qt::Popup))
+            return focused;
+    }
+    return nullptr;
+}
 
-#ifdef _WIN32
+static HWND nativeDialogOwnerHwnd()
+{
+    if (auto* w = nativeDialogOwnerWindow())
+        return reinterpret_cast<HWND>(w->winId());
+    return nullptr;
+}
+
 static QString nativePickFolder(const wchar_t* title)
 {
     IFileDialog* dlg = nullptr;
@@ -1572,7 +1609,8 @@ static QString nativePickFolder(const wchar_t* title)
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
     if (title) dlg->SetTitle(title);
-    const HRESULT shown = dlg->Show(nullptr);
+    const HWND owner = nativeDialogOwnerHwnd();
+    const HRESULT shown = dlg->Show(owner);
     QString out;
     if (SUCCEEDED(shown)) {
         IShellItem* item = nullptr;
@@ -1586,24 +1624,28 @@ static QString nativePickFolder(const wchar_t* title)
         }
     }
     dlg->Release();
+    if (owner)
+        SetForegroundWindow(owner);
     return out;
 }
-#else
-static QString nativePickFolder(const wchar_t*) { return {}; }
-#endif
 
 static QStringList nativeOpenMediaFiles()
 {
     std::wstring buf(32768, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = nativeDialogOwnerHwnd();
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.lpstrFilter = L"Media files\0*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi;*.wav;*.mp3;*.aac;*.flac;*.m4a;*.jpg;*.jpeg;*.png;*.json\0All files\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrTitle = L"\u5bfc\u5165\u7d20\u6750";
-    if (!GetOpenFileNameW(&ofn)) return {};
+    if (!GetOpenFileNameW(&ofn)) {
+        if (ofn.hwndOwner)
+            SetForegroundWindow(ofn.hwndOwner);
+        return {};
+    }
     QStringList out;
     const wchar_t* p = buf.c_str();
     const QString first = QString::fromWCharArray(p);
@@ -1618,9 +1660,12 @@ static QStringList nativeOpenMediaFiles()
             p += name.size() + 1;
         }
     }
+    if (ofn.hwndOwner)
+        SetForegroundWindow(ofn.hwndOwner);
     return out;
 }
 #else
+static QString nativePickFolder(const wchar_t*) { return {}; }
 static QStringList nativeOpenMediaFiles() { return {}; }
 #endif
 
@@ -1953,10 +1998,12 @@ void Backend::continuePendingSwitch() {
         QString err;
         if (canvasBusy()) {
             refresh(QStringLiteral("正在同步或保存，请稍候再切换工程"));
+            clearPendingSwitch();
             return;
         }
         if (agentRunActive()) {
             refresh(QStringLiteral("粗剪仍在进行，请先在原工程终止后再切换"));
+            clearPendingSwitch();
             return;
         }
         if (!preflightDirectory(pendingSwitch_.purpose, pendingSwitch_.targetPath, &err)) {
@@ -2552,7 +2599,7 @@ static QString nativeOpenJsonFile(QWindow* owner)
     std::wstring buf(32768, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
-    if (owner) ofn.hwndOwner = reinterpret_cast<HWND>(owner->winId());
+    ofn.hwndOwner = owner ? reinterpret_cast<HWND>(owner->winId()) : nativeDialogOwnerHwnd();
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.lpstrFilter = L"Canvas JSON\0*.json\0All files\0*.*\0";
@@ -2960,6 +3007,11 @@ void Backend::saveCanvas() {
 
 bool Backend::requestCanvasClose() {
     if (canvasBusy()) return false;
+    if (pendingSwitch_.purpose == SwitchPurpose::OpenDir || pendingSwitch_.purpose == SwitchPurpose::CreateDir) {
+        // Directory picker / leave-confirm abandoned: never keep the close button dead.
+        clearPendingSwitch();
+        refresh(QStringLiteral("已取消工程切换"));
+    }
     if (pendingSwitch_.purpose != SwitchPurpose::None) return false;
     if (!canvasDirty()) return true;
     pendingSwitch_.purpose = SwitchPurpose::Close;
@@ -2981,7 +3033,9 @@ void Backend::resolveCanvasChange(const QString& action) {
             // Dirty scratch without host canvas id: save as independent directory then continue.
             const auto path = nativePickFolder(L"保存工程副本");
             if (path.isEmpty()) {
-                // cancel leave
+                // cancel leave / cancel picker — drop pending so close stays usable
+                clearPendingSwitch();
+                refresh(QStringLiteral("已取消保存"));
                 return;
             }
             const auto norm = normalizeProjectDir(path);
