@@ -68,41 +68,98 @@ Item {
             }
 
             Item {
+                id: deckInfo
                 objectName: "monitorDeckInfo"
                 Layout.fillWidth: true
-                Layout.preferredHeight: 22
+                Layout.preferredHeight: 28
                 Layout.topMargin: 8
-                Layout.bottomMargin: 4
+                readonly property int gap: width < 360 ? 2 : 6
                 Text {
                     anchors.left: parent.left
+                    anchors.right: transport.left
+                    anchors.rightMargin: deckInfo.gap
                     anchors.verticalCenter: parent.verticalCenter
                     text: root.title
                     color: backend.displaySkin.text
                     font.pixelSize: 14
                     font.weight: Font.Medium
+                    elide: Text.ElideRight
                 }
-                MdButton {
-                    visible: root.program
-                    anchors.right: deckClock.left
-                    anchors.rightMargin: 8
+                Row {
+                    id: transport
+                    objectName: "monitorTransport"
                     anchors.verticalCenter: parent.verticalCenter
-                    objectName: "mdButton"
-                    actionId: "preview.audition"
-                    flat: true
-                    text: "试听"
-                    pixelSize: 12
-                    implicitHeight: 22
-                    onClicked: backend.invokeAction("preview.audition")
+                    x: Math.max(0, Math.min(rightGroup.x - width - deckInfo.gap, (deckInfo.width - width) / 2))
+                    spacing: deckInfo.width < 360 ? 2 : 5
+                    height: 28
+                    Item {
+                        visible: !root.program
+                        width: 28
+                        height: 28
+                        MdTransportButton {
+                            anchors.fill: parent
+                            visible: !root.program
+                            kind: "in"
+                            actionId: "source.markIn"
+                            onClicked: { root.activated(); backend.invokeAction("source.markIn") }
+                        }
+                    }
+                    MdTransportButton {
+                        kind: "prev"
+                        actionId: "play.stepBack"
+                        onClicked: { root.activated(); backend.invokeAction("play.stepBack") }
+                    }
+                    MdTransportButton {
+                        kind: "play"
+                        paused: !(backend.playing && backend.activeMonitor === (root.program ? "program" : "source"))
+                        actionId: "play.toggle"
+                        onClicked: { root.activated(); backend.invokeAction("play.toggle") }
+                    }
+                    MdTransportButton {
+                        kind: "next"
+                        actionId: "play.stepForward"
+                        onClicked: { root.activated(); backend.invokeAction("play.stepForward") }
+                    }
+                    Item {
+                        visible: !root.program
+                        width: 28
+                        height: 28
+                        MdTransportButton {
+                            anchors.fill: parent
+                            visible: !root.program
+                            kind: "out"
+                            actionId: "source.markOut"
+                            onClicked: { root.activated(); backend.invokeAction("source.markOut") }
+                        }
+                    }
                 }
-                Text {
-                    id: deckClock
+
+                Row {
+                    id: rightGroup
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    text: root.tc(root.playhead)
-                    color: backend.displaySkin.accentInk
-                    font.family: "Consolas"
-                    font.pixelSize: 14
-                    font.bold: true
+                    height: 28
+                    spacing: deckInfo.gap
+                    MdButton {
+                        visible: root.program
+                        anchors.verticalCenter: parent.verticalCenter
+                        objectName: "mdButton"
+                        actionId: "preview.audition"
+                        flat: true
+                        text: "试听"
+                        pixelSize: 12
+                        implicitHeight: 22
+                        onClicked: backend.invokeAction("preview.audition")
+                    }
+                    Text {
+                        id: deckClock
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: root.tc(root.playhead)
+                        color: backend.displaySkin.accentInk
+                        font.family: "Consolas"
+                        font.pixelSize: 14
+                        font.bold: true
+                    }
                 }
             }
 
@@ -204,59 +261,6 @@ Item {
                 }
             }
 
-            // Identical 5-slot transport on both sides so prev / play / next line up.
-            // Official metrics (开发规范): row 33px, gap 5px, hit-box 28x28 (play 32x28),
-            // icons 17x17 centered; I/O boxed in the same 28px height. No glyph implicit sizing.
-            Item {
-                id: transportRow
-                objectName: "monitorTransport"
-                Layout.fillWidth: true
-                Layout.preferredHeight: 33
-                Row {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 5
-                    height: 28
-                    Item {
-                        width: 28
-                        height: 28
-                        MdTransportButton {
-                            anchors.fill: parent
-                            visible: !root.program
-                            kind: "in"
-                            actionId: "source.markIn"
-                            onClicked: { root.activated(); backend.invokeAction("source.markIn") }
-                        }
-                    }
-                    MdTransportButton {
-                        kind: "prev"
-                        actionId: "play.stepBack"
-                        onClicked: { root.activated(); backend.invokeAction("play.stepBack") }
-                    }
-                    MdTransportButton {
-                        kind: "play"
-                        paused: !(backend.playing && backend.activeMonitor === (root.program ? "program" : "source"))
-                        actionId: "play.toggle"
-                        onClicked: { root.activated(); backend.invokeAction("play.toggle") }
-                    }
-                    MdTransportButton {
-                        kind: "next"
-                        actionId: "play.stepForward"
-                        onClicked: { root.activated(); backend.invokeAction("play.stepForward") }
-                    }
-                    Item {
-                        width: 28
-                        height: 28
-                        MdTransportButton {
-                            anchors.fill: parent
-                            visible: !root.program
-                            kind: "out"
-                            actionId: "source.markOut"
-                            onClicked: { root.activated(); backend.invokeAction("source.markOut") }
-                        }
-                    }
-                }
-            }
         }
     }
 }

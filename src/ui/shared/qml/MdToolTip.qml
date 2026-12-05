@@ -70,7 +70,7 @@ Item {
             }
             readonly property bool below: anchorTop.y < height + gap + inset
             readonly property real arrowCenter: Math.max(10, Math.min(width - 10, anchorTop.x - x))
-            readonly property color fill: backend.displaySkin.bgRaised
+            readonly property color fill: backend.displaySkin.tooltipSurface
             property real travel: showing ? 0 : (below ? -4 : 4)
             x: root.host ? Math.round(Math.max(inset, Math.min(root.host.width - width - inset, anchorTop.x - width / 2))) : 0
             y: Math.round(below ? anchorTop.y + root.anchorItem.height + gap : anchorTop.y - gap - height)
@@ -101,7 +101,7 @@ Item {
                 radius: height / 2
                 antialiasing: true
                 color: bubble.fill
-                border.color: backend.displaySkin.border
+                border.color: backend.displaySkin.tooltipBorder
 
                 Text {
                     id: label
@@ -114,7 +114,7 @@ Item {
                     horizontalAlignment: Text.AlignHCenter
                     font.family: "Segoe UI"
                     font.pixelSize: 12
-                    color: backend.displaySkin.text
+                    color: backend.displaySkin.tooltipText
                 }
             }
 
@@ -127,7 +127,7 @@ Item {
                 antialiasing: true
                 property bool pointsUp: bubble.below
                 property color fill: bubble.fill
-                property color edge: backend.displaySkin.border
+                property color edge: backend.displaySkin.tooltipBorder
                 onPointsUpChanged: requestPaint()
                 onFillChanged: requestPaint()
                 onEdgeChanged: requestPaint()

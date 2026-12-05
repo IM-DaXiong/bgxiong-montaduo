@@ -15,6 +15,21 @@ Rectangle {
     property real pixelsPerFrame: Number(backend.layoutValue("timelineScale", 0.8))
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
     property real scrollX: 0
+    property bool snapEnabled: Boolean(backend.layoutValue("timelineSnap", true))
+    property int snapGuideFrame: -1
+    property var pendingClipEdit: null
+    property bool dropFeedbackPresented: false
+    readonly property var allTracks: videoTracks.concat(audioTracks)
+    readonly property var snapEdges: {
+        const edges = [{frame: 0}]
+        for (const track of allTracks) {
+            for (const clip of track.clips || []) {
+                edges.push({frame: clip.timeline.begin, clip: clip})
+                edges.push({frame: clip.timeline.end, clip: clip})
+            }
+        }
+        return edges.sort((a, b) => a.frame - b.frame)
+    }
     property var trackHeights: ({})
     readonly property var videoTracks: (seq.videoTracks || []).slice().reverse()
     readonly property var audioTracks: seq.audioTracks || []
@@ -71,43 +86,136 @@ Rectangle {
         dragGhost.label = label
         dragGhost.shown = true
     }
-    function previewAsset(x, y, label) {
+    function sameGroup(first, other) {
+        return first && other && (first.clipId === other.clipId
+            || (!!first.linkGroupId && first.linkGroupId === other.linkGroupId))
+    }
+    function overlaps(track, begin, end, clip) {
+        return track.locked || (track.clips || []).some(other =>
+            !sameGroup(clip, other) && begin < other.timeline.end && end > other.timeline.begin)
+    }
+    function canSnapClip(track, clip, begin, end, edge) {
+        if (begin < 0 || begin >= end || overlaps(track, begin, end, clip)) return false
+        const delta = begin - clip.timeline.begin
+        if (edge === "in" && clip.sourceStart && clip.sourceStart.timeBase) {
+            const tb = clip.sourceStart.timeBase
+            if (clip.sourceStart.pts * tb.num * frameRate / tb.den + delta < -0.5) return false
+        }
+        if (!clip.linkGroupId) return true
+        return !allTracks.some(otherTrack => (otherTrack.clips || []).some(member => {
+            if (member.clipId === clip.clipId || !sameGroup(clip, member)) return false
+            const linkedBegin = member.timeline.begin + delta
+            const duration = edge === "move" ? member.timeline.end - member.timeline.begin : end - begin
+            return linkedBegin < 0 || overlaps(otherTrack, linkedBegin, linkedBegin + duration, clip)
+                || (otherTrack === track && begin < linkedBegin + duration && end > linkedBegin)
+        }))
+    }
+    function snapOffset(positions, clip, valid) {
+        snapGuideFrame = -1
+        if (!snapEnabled) return 0
+        const radius = 8 / pixelsPerFrame
+        let best = null
+        for (const position of positions) {
+            function consider(frame) {
+                const delta = frame - position
+                const distance = Math.abs(delta)
+                if (distance > radius || (best && (distance > best.distance
+                        || (distance === best.distance && frame >= best.frame)))) return
+                if (valid(delta)) best = {distance: distance, frame: frame, delta: delta}
+            }
+            consider(backend.playhead)
+            let first = 0
+            let end = snapEdges.length
+            while (first < end) {
+                const middle = Math.floor((first + end) / 2)
+                if (snapEdges[middle].frame < position - radius) first = middle + 1
+                else end = middle
+            }
+            for (let i = first; i < snapEdges.length && snapEdges[i].frame <= position + radius; ++i) {
+                const target = snapEdges[i]
+                if (!sameGroup(clip, target.clip)) consider(target.frame)
+            }
+        }
+        if (!best) return 0
+        snapGuideFrame = best.frame
+        return best.delta
+    }
+    function previewAsset(x, y, label, duration) {
         const row = rowAt(y)
-        const frame = frameAt(x)
-        const allowed = x >= nameWidth && !!row && !row.modelData.locked
-        showGhost(row, frame, 100, label, allowed)
+        if (pendingClipEdit) return null
+        let frame = frameAt(x)
+        let allowed = x >= nameWidth && !!row && !row.modelData.locked
+        snapGuideFrame = -1
+        const length = Math.max(1, duration || 1)
+        if (allowed) {
+            frame += snapOffset(duration > 0 ? [frame, frame + duration] : [frame], null,
+                delta => frame + delta >= 0 && !overlaps(row.modelData, frame + delta, frame + delta + length, null))
+            allowed = !overlaps(row.modelData, frame, frame + length, null)
+        }
+        showGhost(row, frame, duration > 0 ? Math.max(4, duration * pixelsPerFrame) : 100, label, allowed)
         return allowed ? {frame: frame, trackId: row.modelData.trackId} : null
     }
-    function previewAssetDrag(scenePosition, alias) {
+    function previewAssetDrag(scenePosition, alias, duration) {
         const point = body.mapFromItem(null, scenePosition.x, scenePosition.y)
         if (point.x < 0 || point.y < 0 || point.x >= body.width || point.y >= body.height) {
             cancelAssetDrag()
             return null
         }
-        return previewAsset(point.x, point.y, alias)
+        return previewAsset(point.x, point.y, alias, duration)
     }
-    function finishAssetDrag(scenePosition, assetId, alias) {
-        const target = previewAssetDrag(scenePosition, alias)
+    function finishAssetDrag(scenePosition, assetId, alias, duration) {
+        const target = previewAssetDrag(scenePosition, alias, duration)
         cancelAssetDrag()
         if (target) Qt.callLater(function() {
             if (backend.dropOnTimeline(assetId, target.frame, target.trackId)) backend.activateMonitor("program")
         })
     }
-    function cancelAssetDrag() { dragGhost.shown = false }
+    function cancelAssetDrag() {
+        if (pendingClipEdit) return
+        snapGuideFrame = -1
+        dragGhost.shown = false
+    }
+
+    FrameAnimation {
+        running: !!root.pendingClipEdit
+        onTriggered: {
+            if (!root.dropFeedbackPresented) {
+                root.dropFeedbackPresented = true
+                return
+            }
+            const edit = root.pendingClipEdit
+            if (edit.projectId === backend.projectId && edit.revision === backend.revision) {
+                backend.selectClip(edit.clipId)
+                if (edit.edge === "move") backend.moveSelected(edit.begin, edit.trackId)
+                else backend.trimSelected(edit.begin, edit.end)
+            }
+            root.pendingClipEdit = null
+            root.cancelAssetDrag()
+        }
+    }
 
     function previewClip(control, mouse, edge) {
         const point = control.mapToItem(body, mouse.x, mouse.y)
         const delta = frameAt(point.x) - control.pressFrame
         const clip = control.gestureClip
         const duration = clip.timeline.end - clip.timeline.begin
-        const begin = edge === "out" ? clip.timeline.begin
+        let begin = edge === "out" ? clip.timeline.begin
             : Math.max(0, Math.min(edge === "in" ? clip.timeline.end - 1 : Infinity, clip.timeline.begin + delta))
-        const end = edge === "in" ? clip.timeline.end
+        let end = edge === "in" ? clip.timeline.end
             : edge === "out" ? Math.max(begin + 1, clip.timeline.end + delta) : begin + duration
         const origin = control.originRow
         const row = edge === "move" ? rowAt(point.y) : origin
         const track = row ? row.modelData : null
         const allowed = point.x >= nameWidth && !!track && !track.locked && track.kind === origin.modelData.kind
+        snapGuideFrame = -1
+        if (allowed) {
+            const positions = edge === "move" ? [begin, end] : [edge === "in" ? begin : end]
+            const adjustment = snapOffset(positions, clip, delta =>
+                canSnapClip(track, clip, begin + (edge === "out" ? 0 : delta),
+                    end + (edge === "in" ? 0 : delta), edge))
+            if (edge !== "out") begin += adjustment
+            if (edge !== "in") end += adjustment
+        }
         showGhost(row, begin, Math.max(4, (end - begin) * pixelsPerFrame), control.dragLabel, allowed)
         return {begin: begin, end: end, track: track, allowed: allowed}
     }
@@ -126,6 +234,10 @@ Rectangle {
         preventStealing: true
         acceptedButtons: Qt.LeftButton
         onPressed: function(mouse) {
+            if (root.pendingClipEdit) {
+                mouse.accepted = false
+                return
+            }
             pressPoint = mapToItem(body, mouse.x, mouse.y)
             pressFrame = root.frameAt(pressPoint.x)
             hasMoved = false
@@ -142,24 +254,16 @@ Rectangle {
         onReleased: function(mouse) {
             if (!hasMoved) return
             const target = root.previewClip(gesture, mouse, edge)
-            dragGhost.shown = false
-            if (!target.allowed) return
-            const clipId = gestureClip.clipId
-            if (edge === "move") {
-                if (target.begin !== gestureClip.timeline.begin || target.track.trackId !== gestureClip.trackId) {
-                    Qt.callLater(function() {
-                        backend.selectClip(clipId)
-                        backend.moveSelected(target.begin, target.track.trackId)
-                    })
-                }
-            } else if (target.begin !== gestureClip.timeline.begin || target.end !== gestureClip.timeline.end) {
-                Qt.callLater(function() {
-                    backend.selectClip(clipId)
-                    backend.trimSelected(target.begin, target.end)
-                })
+            if (!target.allowed || (target.begin === gestureClip.timeline.begin
+                    && target.end === gestureClip.timeline.end && target.track.trackId === gestureClip.trackId)) {
+                root.cancelAssetDrag()
+                return
             }
+            root.dropFeedbackPresented = false
+            root.pendingClipEdit = {clipId: gestureClip.clipId, begin: target.begin, end: target.end,
+                trackId: target.track.trackId, edge: edge, projectId: backend.projectId, revision: backend.revision}
         }
-        onCanceled: dragGhost.shown = false
+        onCanceled: root.cancelAssetDrag()
     }
 
 
@@ -207,9 +311,30 @@ Rectangle {
                         clip: true
                         MouseArea {
                             anchors.fill: parent
+                            hoverEnabled: true
+                            property bool grabbing: false
+                            readonly property bool nearPlayhead: Math.abs(
+                                mapToItem(body, mouseX, mouseY).x - root.xOf(backend.playhead)) <= 5
+                            cursorShape: grabbing ? Qt.ClosedHandCursor : (nearPlayhead ? Qt.OpenHandCursor : Qt.ArrowCursor)
+                            function seek(mouse, dragging) {
+                                backend.scrubMonitor(true, root.frameAt(mapToItem(body, mouse.x, mouse.y).x), dragging)
+                            }
+                            onPressed: function(mouse) {
+                                grabbing = nearPlayhead
+                                if (grabbing) { backend.activateMonitor("program"); seek(mouse, true) }
+                            }
+                            onPositionChanged: function(mouse) { if (pressed && grabbing) seek(mouse, true) }
+                            onReleased: function(mouse) {
+                                if (grabbing) seek(mouse, false)
+                                grabbing = false
+                            }
+                            onCanceled: {
+                                if (grabbing) backend.scrubMonitor(true, backend.playhead)
+                                grabbing = false
+                            }
                             onClicked: function(mouse) {
                                 backend.activateMonitor("program")
-                                backend.scrubMonitor(true, root.frameAt(mapToItem(body, mouse.x, mouse.y).x))
+                                seek(mouse, false)
                             }
                         }
                         Item {
@@ -220,6 +345,7 @@ Rectangle {
                                 model: trackRow.modelData.clips || []
                                 delegate: Rectangle {
                                     id: clipRect
+                                    objectName: "timelineClip." + clipData.clipId
                                     required property var modelData
                                     readonly property var clipData: modelData
                                     x: clipRect.clipData.timeline.begin * root.pixelsPerFrame
@@ -351,7 +477,7 @@ Rectangle {
             id: timelineHead
             objectName: "timelineHead"
             width: parent.width
-            height: headWrap.singleRow ? Math.max(44, Math.max(titleTools.height, Math.max(clipProperties.implicitHeight, zoomCluster.height)) + 14) : (Math.max(titleTools.height, zoomCluster.height) + clipProperties.implicitHeight + 22)
+            height: headWrap.singleRow ? Math.max(44, editCluster.height + 12) : headWrap.sideHeight + editCluster.height + 16
             Rectangle { anchors.fill: parent; color: backend.displaySkin.bgRaised }
             Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: backend.displaySkin.border }
 
@@ -364,26 +490,38 @@ Rectangle {
                 anchors.leftMargin: 12
                 anchors.rightMargin: 12
 
-                property int gap: 12
-                property bool singleRow: width >= (titleTools.width + clipProperties.implicitWidth + zoomCluster.width + gap * 2 + 8)
+                property int gap: 8
+                readonly property real sideHeight: Math.max(28, zoomCluster.height)
+                readonly property bool singleRow: width >= editCluster.naturalWidth
+                    + 2 * (Math.max(timelineTitle.width, zoomCluster.width) + gap)
 
-                Row {
-                    id: titleTools
-                    spacing: 12
-                    anchors.verticalCenter: headWrap.singleRow ? parent.verticalCenter : undefined
-                    y: headWrap.singleRow ? 0 : Math.max(0, (Math.max(height, zoomCluster.height) - height) / 2)
-                    Text {
-                        text: "剪辑时间线"
-                        color: backend.displaySkin.text
-                        font.pixelSize: 16
-                        font.bold: true
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
+                Text {
+                    id: timelineTitle
+                    text: "剪辑时间线"
+                    color: backend.displaySkin.text
+                    font.pixelSize: 16
+                    font.bold: true
+                    y: (headWrap.singleRow ? headWrap.height - height : headWrap.sideHeight - height) / 2
+                        + (headWrap.singleRow ? 0 : 4)
+                }
+
+                Item {
+                    id: editCluster
+                    objectName: "timelineEditCluster"
+                    readonly property real naturalWidth: editToolbar.width + propertiesCluster.width + headWrap.gap
+                    readonly property bool wrapped: naturalWidth > headWrap.width
+                    width: Math.min(headWrap.width, naturalWidth)
+                    height: wrapped ? editToolbar.height + propertiesCluster.height + 4
+                                    : Math.max(editToolbar.height, propertiesCluster.height)
+                    x: (headWrap.width - width) / 2
+                    y: headWrap.singleRow ? (headWrap.height - height) / 2 : headWrap.sideHeight + 8
+
                     Row {
                         id: editToolbar
                         objectName: "editToolbar"
                         spacing: 4
-                        anchors.verticalCenter: parent.verticalCenter
+                        y: editCluster.wrapped ? 0 : (editCluster.height - height) / 2
+                        x: editCluster.wrapped ? (editCluster.width - width) / 2 : 0
                         MdButton { objectName: "mdButton"; actionId: "edit.undo"; flat: true; text: "撤销"; pixelSize: 12; tooltipText: "撤销 Ctrl+Z"; onClicked: backend.invokeAction("edit.undo") }
                         MdButton { objectName: "mdButton"; actionId: "edit.redo"; flat: true; text: "重做"; pixelSize: 12; tooltipText: "重做 Ctrl+Shift+Z"; onClicked: backend.invokeAction("edit.redo") }
                         Rectangle { width: 1; height: 18; color: backend.displaySkin.border; anchors.verticalCenter: parent.verticalCenter }
@@ -391,16 +529,37 @@ Rectangle {
                         MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 Shift+Backspace"; onClicked: backend.invokeAction("edit.rippleDelete") }
                         MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 Ctrl+U"; onClicked: backend.invokeAction("edit.unlink") }
                     }
-                }
 
-                MdInspector {
-                    id: clipProperties
-                    objectName: "inspector"
-                    showDivider: headWrap.singleRow
-                    x: headWrap.singleRow ? (titleTools.width + headWrap.gap) : 0
-                    y: headWrap.singleRow ? Math.max(0, (parent.height - implicitHeight) / 2) : (Math.max(titleTools.height, zoomCluster.height) + 4)
-                    width: headWrap.singleRow ? Math.max(implicitWidth, Math.min(implicitWidth + 8, zoomCluster.x - x - 8)) : parent.width
-                    height: implicitHeight
+                    Row {
+                        id: propertiesCluster
+                        x: editCluster.wrapped ? Math.max(0, (editCluster.width - width) / 2)
+                                               : editToolbar.width + headWrap.gap
+                        y: editCluster.wrapped ? editToolbar.height + 4 : (editCluster.height - height) / 2
+                        spacing: 4
+
+                        MdInspector {
+                            id: clipProperties
+                            width: Math.min(implicitWidth, headWrap.width - snapButton.width - 4)
+                            height: implicitHeight
+                            showDivider: !editCluster.wrapped
+                        }
+                        MdIconButton {
+                            id: snapButton
+                            objectName: "timelineSnapButton"
+                            width: 28
+                            height: 28
+                            kind: "magnet"
+                            checkable: true
+                            checked: root.snapEnabled
+                            primary: checked
+                            anchors.verticalCenter: parent.verticalCenter
+                            tooltipText: checked ? "磁吸已开启" : "磁吸已关闭"
+                            onToggled: {
+                                root.snapEnabled = checked
+                                backend.setLayoutValue("timelineSnap", checked)
+                            }
+                        }
+                    }
                 }
 
                 Row {
@@ -409,7 +568,7 @@ Rectangle {
                     spacing: 4
                     anchors.right: parent.right
                     anchors.verticalCenter: headWrap.singleRow ? parent.verticalCenter : undefined
-                    y: headWrap.singleRow ? 0 : Math.max(0, (Math.max(titleTools.height, height) - height) / 2)
+                    y: headWrap.singleRow ? 0 : (headWrap.sideHeight - height) / 2 + 4
                     MdButton { objectName: "mdButton"; actionId: "track.addVideo"; text: "＋ 轨道"; pixelSize: 12; implicitHeight: 24; tooltipText: "添加视频轨"; onClicked: backend.addVideoTrack() }
                     MdButton { objectName: "mdButton"; actionId: "track.addAudio"; flat: true; text: "＋ 音轨"; pixelSize: 12; implicitHeight: 24; onClicked: backend.addAudioTrack() }
                     MdButton { flat: true; text: "−"; pixelSize: 12; implicitWidth: 24; implicitHeight: 24; tooltipText: "缩小时间线"; onClicked: { root.zoomAt(root.pixelsPerFrame - 0.15, root.nameWidth) } }
@@ -446,9 +605,20 @@ Rectangle {
                 ratio: Number(backend.layoutValue("timelineTrackSplit", defaultRatio))
                 defaultRatio: 0.52
                 handleColor: backend.displaySkin.border
+                emphasized: true
                 onResizeFinished: backend.setLayoutValue("timelineTrackSplit", ratio)
                 topItem: TrackPane { id: videoPane; tracks: root.videoTracks; video: true }
                 bottomItem: TrackPane { id: audioPane; tracks: root.audioTracks; video: false }
+            }
+
+            Rectangle {
+                z: 3
+                visible: root.snapGuideFrame >= 0 && x >= root.nameWidth && dragGhost.shown
+                x: root.xOf(root.snapGuideFrame)
+                y: ruler.height
+                height: parent.height - y
+                width: 1
+                color: backend.displaySkin.accentInk
             }
 
             MdDragGhost {
@@ -516,8 +686,8 @@ Rectangle {
                     id: pointer
                     objectName: "timelinePlayheadPointer"
                     property color ink: backend.displaySkin.playhead
-                    width: 12
-                    height: ruler.height
+                    width: 8
+                    height: 5
                     x: Math.round(root.xOf(backend.playhead)) - width / 2
                     visible: x + width / 2 >= root.nameWidth && x + width / 2 < ruler.width
                     onInkChanged: requestPaint()
@@ -547,27 +717,25 @@ Rectangle {
                 }
             }
 
-            MouseArea {
+            DragHandler {
                 id: pan
                 objectName: "timelinePan"
-                anchors.fill: parent
-                z: 5
+                target: null
                 acceptedButtons: Qt.MiddleButton
-                onPressedChanged: { if (pressed) cursorShape = Qt.ClosedHandCursor; else cursorShape = undefined }
-                property point start
+                cursorShape: Qt.ClosedHandCursor
                 property real startX
                 property real startY
                 property Item pane
-                onPressed: function(mouse) {
-                    start = Qt.point(mouse.x, mouse.y)
+                onActiveChanged: {
+                    if (!active) return
                     startX = root.scrollX
-                    pane = mouse.y < audioPane.mapToItem(body, 0, 0).y ? videoPane : audioPane
+                    pane = centroid.pressPosition.y < audioPane.mapToItem(body, 0, 0).y ? videoPane : audioPane
                     startY = pane.contentY
                 }
-                onPositionChanged: function(mouse) {
-                    if (!pressed) return
-                    root.panTo(startX + start.x - mouse.x)
-                    pane.panTo(startY + start.y - mouse.y)
+                onActiveTranslationChanged: {
+                    if (!active || !pane) return
+                    root.panTo(startX - activeTranslation.x)
+                    pane.panTo(startY - activeTranslation.y)
                 }
             }
 

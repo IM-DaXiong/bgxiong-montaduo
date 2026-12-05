@@ -225,7 +225,7 @@ signals:
 private:
     void activateProject(std::shared_ptr<montaduo::application::Session> next);
     void refresh(const QString& status);
-    void rebuildEngine();
+    void rebuildEngine(bool deferProgram = false);
     void pullFrames();
     QImage blankProgramFrame();
     void publishMonitorFrame(bool program, QImage frame);
@@ -233,7 +233,8 @@ private:
     QString cachedThumbUrl(const montaduo::project::AssetVersionRecord& rec) const;
     bool writeAssetThumb(const montaduo::project::AssetVersionRecord& rec);
     void applyShuttleTimer();
-    bool commitOps(std::vector<montaduo::Command> ops, const QString& label);
+    bool commitOps(std::vector<montaduo::Command> ops, const QString& label,
+                   const montaduo::Sequence* finishingTimelineGesture = nullptr);
     const montaduo::Clip* resolveTargetClip(const montaduo::Sequence& seq, montaduo::Track** trackOut = nullptr,
                                            bool atPlayhead = false) const;
     montaduo::SourceTime sourceAtFrame(const montaduo::SourceTime& start, int64_t frames, const montaduo::Rational& rate) const;
@@ -322,6 +323,10 @@ private:
 #ifdef MONTADUO_HAS_MEDIA
     struct ScrubGraph;
     void renderPendingScrub();
+    void buildPendingProgram();
+    void ensureProgramGraph();
+    bool programBuildPending_{false};
+    bool programBuildRunning_{false};
     std::shared_ptr<ScrubGraph> scrubGraph_;
     quint64 scrubContext_{0};
     quint64 programScrubSerial_{0};

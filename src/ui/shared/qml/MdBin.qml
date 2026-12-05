@@ -13,8 +13,8 @@ Rectangle {
     property string scope: "current"
     property string viewMode: "list"
     property var hits: []
-    signal assetDragMoved(point scenePosition, string alias)
-    signal assetDragFinished(point scenePosition, string assetId, string alias)
+    signal assetDragMoved(point scenePosition, string alias, int duration)
+    signal assetDragFinished(point scenePosition, string assetId, string alias, int duration)
     signal assetDragCanceled()
 
     function refreshHits() {
@@ -42,7 +42,7 @@ Rectangle {
             ghost.x = point.x
             ghost.y = point.y
             ghost.shown = true
-            root.assetDragMoved(area.mapToItem(null, mouse.x, mouse.y), ghost.label)
+            root.assetDragMoved(area.mapToItem(null, mouse.x, mouse.y), ghost.label, tile.modelData.durationFrames || 0)
         }
         onReleased: function(mouse) {
             if (!ghost.shown) {
@@ -50,7 +50,7 @@ Rectangle {
                 return
             }
             ghost.shown = false
-            root.assetDragFinished(area.mapToItem(null, mouse.x, mouse.y), ghost.assetId, ghost.label)
+            root.assetDragFinished(area.mapToItem(null, mouse.x, mouse.y), ghost.assetId, ghost.label, tile.modelData.durationFrames || 0)
         }
         onCanceled: {
             ghost.shown = false

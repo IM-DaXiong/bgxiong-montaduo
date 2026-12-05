@@ -1,6 +1,7 @@
 import QtQuick
 Item {
     id: root
+    property alias splitHandle: handle
     property alias leftItem: firstSlot.data
     property alias rightItem: secondSlot.data
     property alias topItem: firstSlot.data
@@ -12,8 +13,16 @@ Item {
     property int minFirst: 80
     property int minSecond: 80
     property bool vertical: false
+    property bool emphasized: false
     property color handleColor: backend.displaySkin.bgDeep
     signal resizeFinished()
+    readonly property real extent: vertical ? height : width
+    readonly property real firstExtent: {
+        const usable = Math.max(0, extent - 6)
+        if (usable < minFirst + minSecond)
+            return usable * minFirst / Math.max(1, minFirst + minSecond)
+        return Math.max(minFirst, Math.min(usable - minSecond, extent * ratio - 3))
+    }
 
     function reset() { ratio = defaultRatio }
     function nudge(steps) {
@@ -30,8 +39,8 @@ Item {
         id: firstSlot
         x: 0
         y: 0
-        width: root.vertical ? root.width : Math.max(root.minFirst, root.width * root.ratio - 3)
-        height: root.vertical ? Math.max(root.minFirst, root.height * root.ratio - 3) : root.height
+        width: root.vertical ? root.width : root.firstExtent
+        height: root.vertical ? root.firstExtent : root.height
     }
     Rectangle {
         id: handle
@@ -46,8 +55,17 @@ Item {
         Keys.onRightPressed: function() { if (!root.vertical) { root.nudge(1); root.resizeFinished() } }
         Keys.onUpPressed: function() { if (root.vertical) { root.nudge(-1); root.resizeFinished() } }
         Keys.onDownPressed: function() { if (root.vertical) { root.nudge(1); root.resizeFinished() } }
+        Rectangle {
+            anchors.centerIn: parent
+            width: root.vertical ? parent.width : 1
+            height: root.vertical ? 1 : parent.height
+            visible: root.emphasized
+            color: grip.containsMouse || grip.pressed ? backend.displaySkin.accentInk : backend.displaySkin.splitLine
+        }
         MouseArea {
+            id: grip
             anchors.fill: parent
+            hoverEnabled: true
             anchors.margins: -2
             cursorShape: root.vertical ? Qt.SizeVerCursor : Qt.SizeHorCursor
             onPressed: handle.forceActiveFocus()
@@ -64,7 +82,7 @@ Item {
         id: secondSlot
         x: root.vertical ? 0 : firstSlot.width + handle.width
         y: root.vertical ? firstSlot.height + handle.height : 0
-        width: root.vertical ? root.width : Math.max(root.minSecond, root.width - firstSlot.width - handle.width)
-        height: root.vertical ? Math.max(root.minSecond, root.height - firstSlot.height - handle.height) : root.height
+        width: root.vertical ? root.width : Math.max(0, root.width - firstSlot.width - handle.width)
+        height: root.vertical ? Math.max(0, root.height - firstSlot.height - handle.height) : root.height
     }
 }

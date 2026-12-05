@@ -209,26 +209,30 @@ struct Backend::ScrubGraph {
 };
 #endif
 
-void Backend::rebuildEngine() {
+void Backend::rebuildEngine(bool deferProgram) {
 #ifdef MONTADUO_HAS_MEDIA
     try {
-    framesReady_ = false;
+    deferProgram = deferProgram && session_ && media_ && media_->ok();
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
     scrubGraph_.reset();
     programGraphReady_ = false;
-    programUrl_.clear();
-    sourceUrl_.clear();
-    programFrame_ = {};
-    programBlank_ = false;
-    sourceFrame_ = {};
-    media_.reset();
-    sourceMedia_.clear();
+    programBuildPending_ = false;
+    if (!deferProgram) {
+        framesReady_ = false;
+        programUrl_.clear();
+        sourceUrl_.clear();
+        programFrame_ = {};
+        programBlank_ = false;
+        sourceFrame_ = {};
+        media_.reset();
+        sourceMedia_.clear();
+    }
     if (!session_) {
         emit framesChanged();
         return;
     }
-    media_ = std::make_unique<montaduo::media::Engine>();
+    if (!media_) media_ = std::make_unique<montaduo::media::Engine>();
     if (!media_->ok()) {
         refresh(QString::fromStdString(media_->error()));
         emit framesChanged();
@@ -244,6 +248,7 @@ void Backend::rebuildEngine() {
     std::unordered_map<std::string, std::filesystem::path> map;
     auto add = [&](const montaduo::Track& track) {
         for (const auto& clip : track.clips) {
+            if (map.contains(clip.assetVersionId)) continue;
             if (auto rec = store.getAsset(clip.assetVersionId)) {
                 if (rec->originalPath && !rec->originalPath->empty()) {
                     map[clip.assetVersionId] = montaduo::pathFromUtf8(*rec->originalPath);
@@ -260,14 +265,11 @@ void Backend::rebuildEngine() {
             if (rec->originalPath && !rec->originalPath->empty()) sourceMedia_ = montaduo::pathFromUtf8(*rec->originalPath);
         }
     }
-    media_->setMediaMap(map);
     int64_t maxFrames = 0;
     for (const auto& t : seq.videoTracks)
         for (const auto& c : t.clips) maxFrames = std::max(maxFrames, c.timeline.end);
     for (const auto& t : seq.audioTracks)
         for (const auto& c : t.clips) maxFrames = std::max(maxFrames, c.timeline.end);
-    if (maxFrames > 0) media_->setMinFrames(maxFrames);
-    programGraphReady_ = media_->buildGraph(seq);
     scrubGraph_ = std::make_shared<ScrubGraph>();
     scrubGraph_->sequence = std::move(seq);
     scrubGraph_->paths = std::move(map);
@@ -288,6 +290,17 @@ void Backend::rebuildEngine() {
             ranges[merged++] = range;
     }
     ranges.resize(merged);
+    programBuildPending_ = true;
+    if (deferProgram) {
+        if (!scrubGraph_->pictureRangeAt(playhead_) && !programBlank_) {
+            publishMonitorFrame(true, blankProgramFrame());
+            programBlank_ = framesReady_ = !programFrame_.isNull();
+            emit framesChanged();
+        }
+        buildPendingProgram();
+        return;
+    }
+    ensureProgramGraph();
     const bool hasTimelineClips = maxFrames > 0 || std::any_of(scrubGraph_->sequence.audioTracks.begin(), scrubGraph_->sequence.audioTracks.end(),
         [](const auto& track) { return !track.clips.empty(); });
     if (!programGraphReady_ && hasTimelineClips)
@@ -299,10 +312,78 @@ void Backend::rebuildEngine() {
         emit framesChanged();
     }
 #else
+    Q_UNUSED(deferProgram);
     framesReady_ = false;
     emit framesChanged();
 #endif
 }
+
+#ifdef MONTADUO_HAS_MEDIA
+void Backend::ensureProgramGraph() {
+    if (!programBuildPending_ || !scrubGraph_ || !media_) return;
+    programBuildPending_ = false;
+    media_->setMediaMap(scrubGraph_->paths);
+    media_->setMinFrames(scrubGraph_->length);
+    programGraphReady_ = media_->buildGraph(scrubGraph_->sequence);
+}
+
+void Backend::buildPendingProgram() {
+    if (programBuildRunning_ || !programBuildPending_ || !scrubGraph_) return;
+    struct Prepared {
+        std::unique_ptr<montaduo::media::Engine> engine;
+        bool ready = false;
+        QImage frame;
+        QImage sourceFrame;
+    };
+    const auto graph = scrubGraph_;
+    const auto frame = playhead_;
+    const auto source = sourceMedia_;
+    const auto sourcePosition = sourcePlayhead_;
+    const auto sourceUrl = sourceUrl_;
+    programBuildRunning_ = true;
+    auto* watcher = new QFutureWatcher<std::shared_ptr<Prepared>>(this);
+    connect(watcher, &QFutureWatcher<std::shared_ptr<Prepared>>::finished, this, [=, this] {
+        const auto prepared = watcher->result();
+        watcher->deleteLater();
+        programBuildRunning_ = false;
+        if (graph == scrubGraph_ && programBuildPending_) {
+            programBuildPending_ = false;
+            if (prepared->engine && prepared->engine->ok()) media_ = std::move(prepared->engine);
+            programGraphReady_ = prepared->ready;
+            if (playhead_ == frame) {
+                const bool blank = !graph->pictureRangeAt(frame);
+                publishMonitorFrame(true, blank ? blankProgramFrame() : prepared->frame);
+                programBlank_ = blank;
+                framesReady_ = !programFrame_.isNull();
+            }
+            if (source == sourceMedia_ && sourcePosition == sourcePlayhead_ && sourceUrl == sourceUrl_
+                && !prepared->sourceFrame.isNull())
+                publishMonitorFrame(false, prepared->sourceFrame);
+            emit framesChanged();
+        }
+        buildPendingProgram();
+    });
+    watcher->setFuture(QtConcurrent::run([graph, frame, source, sourcePosition] {
+        auto prepared = std::make_shared<Prepared>();
+        try {
+            prepared->engine = std::make_unique<montaduo::media::Engine>();
+            prepared->engine->setMediaMap(graph->paths);
+            prepared->engine->setMinFrames(graph->length);
+            prepared->ready = prepared->engine->buildGraph(graph->sequence);
+            int width = 0, height = 0;
+            std::vector<uint8_t> rgb;
+            if (prepared->ready && graph->pictureRangeAt(frame)
+                && prepared->engine->getFrameRgb(frame, width, height, rgb))
+                prepared->frame = rgbToImage(width, height, rgb);
+            if (!source.empty() && prepared->engine->getMediaFrameRgb(source, sourcePosition, width, height, rgb))
+                prepared->sourceFrame = rgbToImage(width, height, rgb);
+        } catch (const std::exception&) {
+            prepared->ready = false;
+        }
+        return prepared;
+    }));
+}
+#endif
 
 void Backend::publishMonitorFrame(bool program, QImage frame) {
     auto& image = program ? programFrame_ : sourceFrame_;
@@ -338,6 +419,7 @@ void Backend::pullFrames() {
         emit framesChanged();
         return;
     }
+    ensureProgramGraph();
     int w = 0, h = 0;
     std::vector<uint8_t> rgb;
     const bool blank = scrubGraph_ && !scrubGraph_->pictureRangeAt(playhead_);
@@ -769,7 +851,8 @@ const montaduo::Clip* Backend::resolveTargetClip(const montaduo::Sequence& seq, 
     return found;
 }
 
-bool Backend::commitOps(std::vector<montaduo::Command> ops, const QString& label) {
+bool Backend::commitOps(std::vector<montaduo::Command> ops, const QString& label,
+                        const montaduo::Sequence* finishingTimelineGesture) {
     if (!session_) {
         refresh(QStringLiteral("未打开"));
         return false;
@@ -777,17 +860,19 @@ bool Backend::commitOps(std::vector<montaduo::Command> ops, const QString& label
     auto& store = session_->store();
     const auto ids = store.sequenceIds();
     if (ids.empty()) return false;
-    auto seq = store.loadSequence(ids.front());
+    const auto seq = finishingTimelineGesture ? montaduo::Sequence{} : store.loadSequence(ids.front());
+    const auto& before = finishingTimelineGesture ? *finishingTimelineGesture : seq;
     montaduo::EditBatch batch;
     batch.requestId = "ui-" + label.toStdString() + "-" + std::to_string(store.currentRevision() + 1);
     batch.projectId = session_->projectId();
-    batch.sequenceId = seq.sequenceId;
-    batch.expectedRevision = seq.revision;
+    batch.sequenceId = before.sequenceId;
+    batch.expectedRevision = before.revision;
     batch.operations = std::move(ops);
     const auto result = store.commit(batch);
+    if (result.ok && finishingTimelineGesture) rebuildEngine(true);
     refresh(result.ok ? (label + " revision " + QString::number(result.newRevision))
                       : QString::fromStdString(result.error ? result.error->message : "edit failed"));
-    if (result.ok) rebuildEngine();
+    if (result.ok && !finishingTimelineGesture) rebuildEngine();
     return result.ok;
 }
 
@@ -879,7 +964,7 @@ bool Backend::trimSelected(int newBegin, int newEnd) {
             ops.emplace_back(montaduo::TrimClip{c.clipId, rng, s0, s1});
         }
     }
-    return commitOps(std::move(ops), "Trim");
+    return commitOps(std::move(ops), "Trim", &seq);
 }
 
 bool Backend::trimInToPlayhead() { 
@@ -971,7 +1056,7 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
         const auto destBegin = c.timeline.begin + delta;
         ops.emplace_back(montaduo::MoveClip{c.clipId, destTrack, destBegin < 0 ? 0 : destBegin});
     }
-    return commitOps(std::move(ops), "Move");
+    return commitOps(std::move(ops), "Move", &seq);
 }
 
 bool Backend::placeFromMarks(bool overwrite) {
@@ -1501,6 +1586,11 @@ void Backend::updateDisplaySkin() {
     set("accentText", readableColor(get("accentText"), fill, 4.5));
     set("accentHoverText", readableColor(get("accentText"), hover, 4.5));
     set("windowFrame", mixColor(get("border"), get("text"), 0.32));
+    const auto tooltip = mixColor(panel, get("text"), 0.20);
+    set("tooltipSurface", tooltip);
+    set("tooltipText", readableColor(get("text"), tooltip, 4.5));
+    set("tooltipBorder", mixColor(tooltip, get("text"), 0.22));
+    set("splitLine", mixColor(get("border"), get("text"), 0.40));
     set("selectedRow", mixColor(panel, accent, 0.14));
     set("selectedRowText", readableColor(get("text"), get("selectedRow"), 4.5));
     set("seekTrack", mixColor(get("bgScreens"), get("text"), 0.38));
@@ -1516,6 +1606,7 @@ QString Backend::lastAuditionJson() const { return lastAuditionJson_; }
 
 bool Backend::auditionSpeakers(int milliseconds) {
 #ifdef MONTADUO_HAS_MEDIA
+    ensureProgramGraph();
     montaduo::media::AuditionReport report;
     if (media_ && media_->ok()) {
         report = media_->auditionToSpeakers(playhead_, milliseconds);
@@ -3636,6 +3727,7 @@ bool Backend::previewClipTransform(double scale, double rotationDeg, double x, d
 {
 #ifdef MONTADUO_HAS_MEDIA
     if (!session_ || !media_ || session_->store().sequenceIds().empty()) return false;
+    ensureProgramGraph();
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     auto* clip = montaduo::findClip(seq, selectedClipId_.toStdString());
     if (!clip) return false;
@@ -3653,6 +3745,7 @@ bool Backend::previewClipGain(double gainDb)
 {
 #ifdef MONTADUO_HAS_MEDIA
     if (!session_ || !media_ || session_->store().sequenceIds().empty()) return false;
+    ensureProgramGraph();
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     auto* clip = montaduo::findClip(seq, selectedClipId_.toStdString());
     if (!clip) return false;

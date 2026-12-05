@@ -37,6 +37,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QMouseEvent>
+#include <QCursor>
 #include <QQuickStyle>
 #include <QScreen>
 #include <iostream>
@@ -44,6 +45,13 @@
 #include <QPointF>
 #include <map>
 #include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 static QString montaduoRepoRoot() {
     const QByteArray env = qgetenv("MONTADUO_REPO");
@@ -602,7 +610,7 @@ static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
     if (sourceMon.isEmpty() || programMon.isEmpty() || monitorSeeks.size() < 2 || monitorTransports.size() < 2) {
         std::cout << "MISSING paired monitor seek/transport chrome\n";
         ok = false;
-    } else if (std::abs(seekY0 - seekY1) > 1 || seekH0 != seekH1 || std::abs(trY0 - trY1) > 1 || trH0 != trH1) {
+    } else if (std::abs(seekY0 - seekY1) > 1 || seekH0 != seekH1 || std::abs(trY0 - trY1) > 1 || trH0 != 28 || trH1 != 28 || trY0 + trH0 > seekY0) {
         std::cout << "monitor seek/transport chrome is not pixel-aligned\n";
         ok = false;
     }
@@ -1629,6 +1637,44 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
         mouse(QEvent::MouseButtonRelease, from + delta, button, Qt::NoButton);
         QCoreApplication::processEvents();
     };
+#ifdef _WIN32
+    if (qEnvironmentVariableIntValue("MONTADUO_NATIVE_CURSOR_QA")) {
+        struct RestoreCursor {
+            QPoint position = QCursor::pos();
+            ~RestoreCursor() { QCursor::setPos(position); }
+        } restoreCursor;
+        const auto cursor = [] {
+            CURSORINFO state{sizeof(CURSORINFO)};
+            return GetCursorInfo(&state) ? state.hCursor : HCURSOR{};
+        };
+        window.requestActivate();
+        if (!waitFor([&] { return window.isActive(); }, 2000)) return 87;
+        auto* previewSplit = item(root, "previewTimelineSplit");
+        auto* previewGrip = previewSplit ? previewSplit->property("splitHandle").value<QQuickItem*>() : nullptr;
+        auto* groupGrip = item(split, "splitHandle");
+        if (!previewGrip || !groupGrip) return 87;
+        for (auto* grip : {previewGrip, groupGrip}) {
+            const auto point = grip->mapToScene({260, 3});
+            QCursor::setPos(window.mapToGlobal(point.toPoint()));
+            if (!waitFor([&] { return cursor() == LoadCursor(nullptr, IDC_SIZENS); }, 600)) {
+                qWarning() << "Vertical resize cursor absent at" << point;
+                return 88;
+            }
+        }
+        const auto resizeCursor = cursor();
+        const auto rulerPoint = ruler->mapToScene({timeline->property("nameWidth").toReal() + 192, 5});
+        QCursor::setPos(window.mapToGlobal(rulerPoint.toPoint()));
+        if (!waitFor([&] { return cursor() && cursor() != resizeCursor && cursor() != LoadCursor(nullptr, IDC_ARROW); }, 600)) return 89;
+        const auto openHand = cursor();
+        mouse(QEvent::MouseButtonPress, rulerPoint, Qt::LeftButton, Qt::LeftButton);
+        const bool grabbed = waitFor([&] { return cursor() && cursor() != openHand; }, 600);
+        mouse(QEvent::MouseButtonRelease, rulerPoint, Qt::LeftButton, Qt::NoButton);
+        if (!grabbed) return 90;
+        if (!waitFor([&] { return cursor() == openHand; }, 600)) return 91;
+        std::cout << "native vertical resize and playhead grab cursors passed" << std::endl;
+    }
+#endif
+
     const auto revision = backend.revision();
     const auto originalHeight = a1->height();
     const auto a2Height = a2->height();
@@ -1663,9 +1709,9 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
         QElapsedTimer elapsed;
         elapsed.start();
         mouse(QEvent::MouseMove, pointAt(frame), Qt::NoButton, Qt::LeftButton);
-        if (backend.playhead() != frame || std::abs(pointer->mapToScene({6, 0}).x() - pointAt(frame).x()) > 1) {
+        if (backend.playhead() != frame || std::abs(pointer->mapToScene({pointer->width() / 2, 0}).x() - pointAt(frame).x()) > 1) {
             std::cerr << "scrub requested=" << frame << " actual=" << backend.playhead()
-                      << " marker_x=" << pointer->mapToScene({6, 0}).x() << " expected_x=" << pointAt(frame).x() << '\n';
+                      << " marker_x=" << pointer->mapToScene({pointer->width() / 2, 0}).x() << " expected_x=" << pointAt(frame).x() << '\n';
             return 57;
         }
         if (!waitFor([&] { return swaps > previous; }, 1000)) return 58;
@@ -1686,6 +1732,38 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
               << " max_ms=" << swapTimes.back() << " draft_frames=" << draftCount << " final_preview_ms=" << settle.nsecsElapsed() / 1e6 << std::endl;
     QDir().mkpath(evidence);
     if (!window.grabWindow().save(QDir(evidence).filePath("timeline.png"))) return 60;
+    auto* pool = item(root, "mediaBin");
+    auto* source = item(root, "sourceMonitor");
+    auto* program = item(root, "programMonitor");
+    auto* snap = item(root, "timelineSnapButton");
+    auto* cluster = item(root, "timelineEditCluster");
+    if (!pool || !source || !program || !snap || !cluster || timeline->mapToScene({0, 0}).x() != 0) return 62;
+    const auto x = [](QQuickItem* control) { return control->mapToScene({0, 0}).x(); };
+    const auto originalPoolHeight = pool->height();
+    window.setProperty("tallMediaPool", true);
+    QCoreApplication::processEvents();
+    if (x(timeline) < 120 || std::abs(x(timeline) - x(source)) > 1 || pool->height() <= originalPoolHeight
+        || std::abs(y(pool) + pool->height() - y(timeline) - timeline->height()) > 1
+        || std::abs(x(cluster) + cluster->width() / 2 - x(timeline) - timeline->width() / 2) > 1
+        || backend.playhead() != 24) return 63;
+    if (!window.grabWindow().save(QDir(evidence).filePath("tall-media-pool.png"))) return 64;
+    window.setProperty("tallMediaPool", false);
+    QCoreApplication::processEvents();
+    if (x(timeline) != 0 || pool->height() != originalPoolHeight || backend.playhead() != 24) return 65;
+    auto* firstClip = item(root, "timelineClip.first");
+    if (!firstClip || !snap->property("checked").toBool()) return 66;
+    const auto clipGrip = firstClip->mapToScene({64, 14});
+    drag(clipGrip, {71 * 8, 0}, Qt::LeftButton);
+    const auto firstBegin = [&] { return clipRanges(backend.sequenceJson())["first"].first; };
+    if (!waitFor([&] { return firstBegin() == 72; }, 5000)) return 67;
+    const auto snapCenter = snap->mapToScene({snap->width() / 2, snap->height() / 2});
+    drag(snapCenter, {0, 0}, Qt::LeftButton);
+    if (snap->property("checked").toBool()) return 68;
+    auto* movedClip = item(root, "timelineClip.first");
+    if (!movedClip) return 69;
+    drag(movedClip->mapToScene({64, 14}), {-8, 0}, Qt::LeftButton);
+    if (!waitFor([&] { return firstBegin() == 71; }, 5000)) return 86;
+    std::cout << "tall media pool alignment, preserved playhead, snap-on and snap-off commits passed" << std::endl;
     return 0;
 }
 
@@ -1802,6 +1880,7 @@ int main(int argc, char* argv[]) {
     bool selfTestLaunch = false;
     bool selfTestMonitors = false;
     bool selfTestTimeline = false;
+    bool selfTestMove = false;
     bool selfTestTooltip = false;
     bool selfTestEdits = false;
     bool selfTestActions = false;
@@ -1826,6 +1905,7 @@ int main(int argc, char* argv[]) {
             if (i + 1 < arguments.size() && !arguments[i + 1].startsWith("-"))
                 evidence = arguments[++i];
         }
+        else if (a == QLatin1String("--self-test-move")) selfTestMove = true;
         else if (a == QLatin1String("--self-test-timeline")) {
             selfTestTimeline = true;
             if (i + 1 < arguments.size() && !arguments[i + 1].startsWith("-"))
@@ -1910,7 +1990,7 @@ int main(int argc, char* argv[]) {
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
 
     const bool anySelfTest = selfTest || selfTestLaunch || selfTestEdits || selfTestActions || selfTestSkin
-        || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch || selfTestCanvasSync || selfTestTimeline || selfTestTooltip;
+        || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch || selfTestCanvasSync || selfTestTimeline || selfTestTooltip || selfTestMove;
     if (!openPath.isEmpty()) {
         if (backend.openProject(openPath)
             && !anySelfTest
@@ -1938,6 +2018,24 @@ int main(int argc, char* argv[]) {
         const int imported = runImportPathSelfTest(backend);
         if (imported != 0) return imported;
         return runThumbCacheSelfTest(backend);
+    }
+    if (selfTestMove) {
+        const auto oldRevision = backend.revision();
+        backend.selectClip("first");
+        backend.setPlayhead(180);
+        const auto previousFrame = backend.programFrame();
+        QElapsedTimer elapsed;
+        elapsed.start();
+        if (!backend.moveSelected(180, "V1") || backend.revision() != oldRevision + 1
+            || clipRanges(backend.sequenceJson())["first"].first != 180) return 84;
+        const auto editMs = elapsed.nsecsElapsed() / 1e6;
+        while (backend.programFrame() == previousFrame && elapsed.elapsed() < 5000) {
+            QCoreApplication::processEvents();
+            QThread::msleep(1);
+        }
+        std::cout << "move_commit_ms=" << editMs << " program_update_ms=" << elapsed.nsecsElapsed() / 1e6 << std::endl;
+        if (backend.programFrame() == previousFrame || backend.programFrame().isNull()) return 85;
+        return 0;
     }
     if (selfTestTooltip) {
         const auto windows = engine.rootObjects();

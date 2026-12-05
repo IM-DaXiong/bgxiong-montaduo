@@ -56,8 +56,9 @@ Item {
     }
 
     visible: true
-    implicitHeight: 32
-    implicitWidth: row.implicitWidth + 16
+    implicitHeight: Math.max(32, row.implicitHeight + 4)
+    implicitWidth: row.children.reduce((sum, child) =>
+        child.visible ? sum + child.width + row.spacing : sum, 16) - row.spacing
 
     Rectangle {
         visible: root.showDivider
@@ -67,11 +68,13 @@ Item {
         width: 1
         color: backend.displaySkin.border
     }
-    Row {
+    Flow {
         id: row
         anchors.verticalCenter: parent.verticalCenter
         anchors.left: parent.left
         anchors.leftMargin: 12
+        anchors.right: parent.right
+        anchors.rightMargin: 4
         spacing: 10
         opacity: root.hasClip() ? 1 : 0.35
         enabled: root.hasClip()

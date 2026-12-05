@@ -86,6 +86,11 @@ ApplicationWindow {
 
     property real splitRatio: Number(backend.layoutValue("splitRatio", 0.5))
     property real binRatio: Number(backend.layoutValue("binRatio", 0.21))
+    property bool tallMediaPool: Boolean(backend.layoutValue("tallMediaPool", false))
+    property real tallBinRatio: Number(backend.layoutValue("tallBinRatio", 0.21))
+    property real tallTimelineRatio: Number(backend.layoutValue("tallTimelineRatio", 0.5556))
+    property real activeTimelineRatio: tallMediaPool ? tallTimelineRatio : previewTimelineRatio
+    readonly property int headerHeight: 46
     property real previewTimelineRatio: Number(backend.layoutValue("previewTimelineRatio", 0.5556))
 
     ColumnLayout {
@@ -97,7 +102,7 @@ ApplicationWindow {
             id: workspaceHeader
             objectName: "workspaceHeader"
             Layout.fillWidth: true
-            Layout.preferredHeight: 60
+            Layout.preferredHeight: root.headerHeight
             color: backend.displaySkin.bgRaised
             Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: backend.displaySkin.border }
 
@@ -112,9 +117,9 @@ ApplicationWindow {
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 22
-                anchors.rightMargin: windowControls.width + 10
-                spacing: 12
+                anchors.leftMargin: 16
+                anchors.rightMargin: windowControls.width + 16
+                spacing: 8
                 z: 1
                 clip: true
 
@@ -184,6 +189,19 @@ ApplicationWindow {
                             height: backend.recentProjects.length === 0 ? implicitHeight : 0
                             visible: backend.recentProjects.length === 0
                         }
+                        MenuSeparator {}
+                        MenuItem {
+                            text: "时间线通栏"
+                            checkable: true
+                            checked: !root.tallMediaPool
+                            onTriggered: { root.tallMediaPool = false; backend.setLayoutValue("tallMediaPool", false) }
+                        }
+                        MenuItem {
+                            text: "媒体池贯穿到底"
+                            checkable: true
+                            checked: root.tallMediaPool
+                            onTriggered: { root.tallMediaPool = true; backend.setLayoutValue("tallMediaPool", true) }
+                        }
                     }
                 }
                 MdAgentActivity {
@@ -226,7 +244,7 @@ ApplicationWindow {
                 id: windowControls
                 objectName: "windowControls"
                 anchors.right: parent.right
-                anchors.rightMargin: 2
+                anchors.rightMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 0
                 z: 2000
@@ -278,134 +296,175 @@ ApplicationWindow {
         }
 
         Item {
+            id: workArea
             Layout.fillWidth: true
             Layout.fillHeight: true
 
             MdSplit {
+                anchors.fill: parent
+                visible: root.tallMediaPool
+                defaultRatio: 0.21
+                minRatio: 0.12
+                maxRatio: 0.45
+                minFirst: 150
+                minSecond: 500
+                ratio: root.tallBinRatio
+                onResizeFinished: {
+                    root.tallBinRatio = ratio
+                    backend.setLayoutValue("tallBinRatio", ratio)
+                }
+                leftItem: Item { id: tallBinSlot; anchors.fill: parent }
+                rightItem: Item { id: tallEditorSlot; anchors.fill: parent }
+            }
+
+            MdSplit {
                 id: previewTimelineSplit
                 objectName: "previewTimelineSplit"
+                parent: root.tallMediaPool ? tallEditorSlot : workArea
                 anchors.fill: parent
                 vertical: true
+                emphasized: true
                 defaultRatio: 0.5556
                 minRatio: 0.28
                 maxRatio: 0.82
                 minFirst: 240
                 minSecond: 165
-                ratio: root.previewTimelineRatio
-                onRatioChanged: {
-                    root.previewTimelineRatio = ratio
-                    backend.setLayoutValue("previewTimelineRatio", ratio)
+                ratio: root.activeTimelineRatio
+                Connections {
+                    target: root
+                    function onTallMediaPoolChanged() { previewTimelineSplit.ratio = root.activeTimelineRatio }
                 }
-                topItem: MdSplit {
-                    id: binSplit
-                    objectName: "binSplit"
+                onResizeFinished: {
+                    if (root.tallMediaPool) {
+                        root.tallTimelineRatio = ratio
+                        backend.setLayoutValue("tallTimelineRatio", ratio)
+                    } else {
+                        root.previewTimelineRatio = ratio
+                        backend.setLayoutValue("previewTimelineRatio", ratio)
+                    }
+                }
+                topItem: Item {
+                    id: monitorTop
                     anchors.fill: parent
-                    defaultRatio: 0.21
-                    minRatio: 0.12
-                    maxRatio: 0.45
-                    minFirst: 150
-                    minSecond: 360
-                    ratio: root.binRatio
-                    onRatioChanged: {
-                        root.binRatio = ratio
-                        backend.setLayoutValue("binRatio", ratio)
-                    }
-                    leftItem: MdBin {
+                    MdSplit {
+                        id: binSplit
+                        objectName: "binSplit"
                         anchors.fill: parent
-                        onAssetDragMoved: (position, alias) => timelineSurface.previewAssetDrag(position, alias)
-                        onAssetDragFinished: (position, assetId, alias) => timelineSurface.finishAssetDrag(position, assetId, alias)
-                        onAssetDragCanceled: timelineSurface.cancelAssetDrag()
-                    }
-                    rightItem: Rectangle {
-                        anchors.fill: parent
-                        color: backend.displaySkin.bgScreens
-                        MdSplit {
-                            id: monitorSplit
-                            objectName: "monitorSplit"
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.bottom: actionBar.top
-                            defaultRatio: 0.5
-                            minRatio: 0.22
-                            maxRatio: 0.78
-                            minFirst: 95
-                            minSecond: 95
-                            ratio: root.splitRatio
-                            onRatioChanged: {
-                                root.splitRatio = ratio
-                                backend.setLayoutValue("splitRatio", ratio)
-                            }
-                            leftItem: MdMonitor {
-                                objectName: "sourceMonitor"
-                                anchors.fill: parent
-                                title: "原素材监视器"
-                                playhead: backend.sourcePlayhead
-                                program: false
-                                onActivated: backend.activateMonitor("source")
-                            }
-                            rightItem: MdMonitor {
-                                objectName: "programMonitor"
-                                timelineEnd: timelineSurface.lastFrame - 1
-                                frameRate: timelineSurface.frameRate
-                                anchors.fill: parent
-                                title: "时间线监视器"
-                                playhead: backend.playhead
-                                program: true
-                                onActivated: backend.activateMonitor("program")
-                            }
+                        visible: !root.tallMediaPool
+                        defaultRatio: 0.21
+                        minRatio: 0.12
+                        maxRatio: 0.45
+                        minFirst: 150
+                        minSecond: 500
+                        ratio: root.binRatio
+                        onResizeFinished: {
+                            root.binRatio = ratio
+                            backend.setLayoutValue("binRatio", ratio)
                         }
-                        Rectangle {
-                            id: actionBar
-                            objectName: "actionBar"
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.bottom: parent.bottom
-                            height: 40
-                            color: backend.displaySkin.bgScreens
-                            Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; height: 1; color: backend.displaySkin.border }
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 14
-                                anchors.rightMargin: 14
-                                spacing: 6
-                                Rectangle { width: 6; height: 6; radius: 3; color: backend.displaySkin.dot; Layout.alignment: Qt.AlignVCenter }
-                                Text {
-                                    text: backend.selectedAssetId ? (backend.assetAlias(backend.selectedAssetId) || backend.selectedAssetId) : "未选素材"
-                                    color: backend.displaySkin.text
-                                    font.pixelSize: 12
-                                }
-                                MdButton {
-                                    flat: true
-                                    text: "ⓘ"
-                                    tooltipText: "查看所选版本的素材信息"
-                                    onClicked: assetInfoDialog.open()
-                                }
-                                Text {
-                                    text: "选区 " + root.tc(backend.markIn).slice(3) + " – " + root.tc(backend.markOut).slice(3)
-                                    color: backend.displaySkin.textMuted
-                                    font.pixelSize: 12
-                                }
-                                Item { Layout.fillWidth: true }
-                                MdButton {
-                                    objectName: "mdButton"
-                                    actionId: "edit.insert"
-                                    text: "＋ 加入主轨"
-                                    pixelSize: 12
-                                    onClicked: backend.invokeAction("edit.insert")
-                                }
-                                MdButton {
-                                    objectName: "mdButton"
-                                    actionId: "edit.replace"
-                                    text: "替换所选镜头"
-                                    pixelSize: 12
-                                    onClicked: backend.invokeAction("edit.replace")
-                                }
-                            }
-                        }
+                        leftItem: Item { id: standardBinSlot; anchors.fill: parent }
+                        rightItem: Item { id: monitorStandard; anchors.fill: parent }
                     }
                 }
                 bottomItem: MdTimeline { id: timelineSurface; anchors.fill: parent }
+            }
+
+            MdBin {
+                parent: root.tallMediaPool ? tallBinSlot : standardBinSlot
+                anchors.fill: parent
+                onAssetDragMoved: (position, alias, duration) => timelineSurface.previewAssetDrag(position, alias, duration)
+                onAssetDragFinished: (position, assetId, alias, duration) => timelineSurface.finishAssetDrag(position, assetId, alias, duration)
+                onAssetDragCanceled: timelineSurface.cancelAssetDrag()
+            }
+            Rectangle {
+                parent: root.tallMediaPool ? monitorTop : monitorStandard
+                anchors.fill: parent
+                color: backend.displaySkin.bgScreens
+                MdSplit {
+                    id: monitorSplit
+                    objectName: "monitorSplit"
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.bottom: actionBar.top
+                    defaultRatio: 0.5
+                    minRatio: 0.22
+                    maxRatio: 0.78
+                    minFirst: 250
+                    minSecond: 235
+                    ratio: root.splitRatio
+                    onRatioChanged: {
+                        root.splitRatio = ratio
+                        backend.setLayoutValue("splitRatio", ratio)
+                    }
+                    leftItem: MdMonitor {
+                        objectName: "sourceMonitor"
+                        anchors.fill: parent
+                        title: "原素材监视器"
+                        playhead: backend.sourcePlayhead
+                        program: false
+                        onActivated: backend.activateMonitor("source")
+                    }
+                    rightItem: MdMonitor {
+                        objectName: "programMonitor"
+                        timelineEnd: timelineSurface.lastFrame - 1
+                        frameRate: timelineSurface.frameRate
+                        anchors.fill: parent
+                        title: "时间线监视器"
+                        playhead: backend.playhead
+                        program: true
+                        onActivated: backend.activateMonitor("program")
+                    }
+                }
+                Rectangle {
+                    id: actionBar
+                    objectName: "actionBar"
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 40
+                    color: backend.displaySkin.bgScreens
+                    Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; height: 1; color: backend.displaySkin.border }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 14
+                        spacing: 6
+                        Rectangle { width: 6; height: 6; radius: 3; color: backend.displaySkin.dot; Layout.alignment: Qt.AlignVCenter }
+                        Text {
+                            text: backend.selectedAssetId ? (backend.assetAlias(backend.selectedAssetId) || backend.selectedAssetId) : "未选素材"
+                            Layout.maximumWidth: Math.max(38, actionBar.width / 4)
+                            elide: Text.ElideRight
+                            color: backend.displaySkin.text
+                            font.pixelSize: 12
+                        }
+                        MdButton {
+                            flat: true
+                            text: "ⓘ"
+                            tooltipText: "查看所选版本的素材信息"
+                            onClicked: assetInfoDialog.open()
+                        }
+                        Text {
+                            text: "选区 " + root.tc(backend.markIn).slice(3) + " – " + root.tc(backend.markOut).slice(3)
+                            color: backend.displaySkin.textMuted
+                            font.pixelSize: 12
+                        }
+                        Item { Layout.fillWidth: true }
+                        MdButton {
+                            objectName: "mdButton"
+                            actionId: "edit.insert"
+                            text: "＋ 加入主轨"
+                            pixelSize: 12
+                            onClicked: backend.invokeAction("edit.insert")
+                        }
+                        MdButton {
+                            objectName: "mdButton"
+                            actionId: "edit.replace"
+                            text: "替换所选镜头"
+                            pixelSize: 12
+                            onClicked: backend.invokeAction("edit.replace")
+                        }
+                    }
+                }
             }
         }
 
