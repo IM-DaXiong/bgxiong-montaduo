@@ -160,7 +160,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
   if(QT_KNOWN_POLICY_QTP0001)
     qt_policy(SET QTP0001 NEW)
   endif()
-  qt_add_executable(montaduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp src/ui/workspace/AgentRunMonitor.cpp)
+  qt_add_executable(montaduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp src/ui/workspace/CanvasSyncCache.cpp src/ui/workspace/AgentRunMonitor.cpp)
   set_target_properties(montaduo-app PROPERTIES WIN32_EXECUTABLE TRUE AUTOMOC ON)
   if(WIN32)
     target_sources(montaduo-app PRIVATE src/ui/shared/montaduo.rc)

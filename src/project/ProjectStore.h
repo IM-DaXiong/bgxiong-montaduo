@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace montaduo::project {
@@ -35,6 +36,15 @@ struct AssetVersionRecord {
     std::optional<std::string> episodeId;
     std::optional<std::string> canvasId;
     std::string canvasKind;
+};
+
+
+struct LiveMediaBinding {
+    std::string relativePath;
+    std::string sha256;
+    int64_t byteSize{0};
+    std::string originalPath;
+    bool available{true};
 };
 
 struct SearchHit {
@@ -119,8 +129,10 @@ public:
     void saveAs(const std::filesystem::path& destination);
     int collectMedia();
     int relinkByHash(const std::filesystem::path& searchRoot);
-    int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false);
-    nlohmann::json importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent = false);
+    int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false,
+                     const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr);
+    nlohmann::json importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent = false,
+                                      const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr);
     int seedIndex(int count, const std::string& prefix = "av-");
     void checkpoint();
 
@@ -133,6 +145,7 @@ private:
     Sequence readSequence(sqlite3* db, const Id& sequenceId) const;
     void saveUndoLocked(sqlite3* db, int64_t revisionBefore, const Sequence& before, const Id& requestId,
                         const nlohmann::json& extras = {});
+    void upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& record);
     void indexAssetLocked(sqlite3* db, const AssetVersionRecord& record);
     mutable std::unique_ptr<std::recursive_mutex> mutex_{std::make_unique<std::recursive_mutex>()};
     std::filesystem::path root_;

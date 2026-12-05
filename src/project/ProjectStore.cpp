@@ -809,8 +809,13 @@ nlohmann::json ProjectStore::loadReceipt(const Id& requestId) const {
 void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
     std::lock_guard lock(*mutex_);
     Transaction tx(db_.get());
+    upsertAssetUnlocked(db_.get(), record);
+    tx.commit();
+}
+
+void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& record) {
     if (record.sourceNodeId) {
-        auto node = prepare(db_.get(),
+        auto node = prepare(db,
                             "INSERT INTO source_node(source_node_id,source_kind,host_project_id,canvas_id,episode_id,origin_id,alias,shot_index) "
                             "VALUES(?,?,NULL,?,?,NULL,?,?) ON CONFLICT(source_node_id) DO UPDATE SET alias=excluded.alias, "
                             "episode_id=excluded.episode_id, canvas_id=excluded.canvas_id, shot_index=excluded.shot_index");
@@ -821,7 +826,7 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
         bindText(node.get(), 5, record.alias);
         if (record.shotIndex) bindInt64(node.get(), 6, *record.shotIndex);
         else sqlite3_bind_null(node.get(), 6);
-        check(sqlite3_step(node.get()), db_.get(), "source_node");
+        check(sqlite3_step(node.get()), db, "source_node");
     }
     AssetVersionRecord rec = record;
     if (rec.mediaObjectId && rec.originalPath && rec.originalPath->size()) {
@@ -833,18 +838,21 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
     }
     if (rec.mediaObjectId) {
         const auto sha = rec.sha256.value_or("unknown");
-        auto media = prepare(db_.get(),
+        const int collected = (rec.relativePath && !rec.relativePath->empty()) ? 1 : 0;
+        auto media = prepare(db,
                              "INSERT INTO media_object(media_object_id,sha256,byte_size,relative_path,original_path,collected,available) "
-                             "VALUES(?,?,?,?,?,0,1) ON CONFLICT(media_object_id) DO UPDATE SET sha256=excluded.sha256, "
-                             "byte_size=excluded.byte_size, relative_path=excluded.relative_path, original_path=excluded.original_path");
+                             "VALUES(?,?,?,?,?,?,1) ON CONFLICT(media_object_id) DO UPDATE SET sha256=excluded.sha256, "
+                             "byte_size=excluded.byte_size, relative_path=excluded.relative_path, original_path=excluded.original_path, "
+                             "collected=excluded.collected, available=1");
         bindText(media.get(), 1, *rec.mediaObjectId);
         bindText(media.get(), 2, sha);
         bindInt64(media.get(), 3, rec.byteSize.value_or(0));
         bindTextOrNull(media.get(), 4, rec.relativePath);
         bindTextOrNull(media.get(), 5, rec.originalPath);
-        check(sqlite3_step(media.get()), db_.get(), "media_object");
+        bindInt64(media.get(), 6, collected);
+        check(sqlite3_step(media.get()), db, "media_object");
     }
-    auto stmt = prepare(db_.get(),
+    auto stmt = prepare(db,
                         "INSERT INTO asset_version(asset_version_id,source_node_id,alias,is_current,duration_ticks,time_base_num,"
                         "time_base_den,width,height,media_object_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(asset_version_id) DO UPDATE SET alias=excluded.alias, is_current=excluded.is_current, "
@@ -862,9 +870,9 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
     else sqlite3_bind_null(stmt.get(), 9);
     bindTextOrNull(stmt.get(), 10, record.mediaObjectId);
     bindText(stmt.get(), 11, nowIso());
-    check(sqlite3_step(stmt.get()), db_.get(), "asset_version");
+    check(sqlite3_step(stmt.get()), db, "asset_version");
     if (record.keywords || record.mood || record.characters || record.intent || record.prompt) {
-        auto intent = prepare(db_.get(),
+        auto intent = prepare(db,
                               "INSERT OR REPLACE INTO intent(intent_id,asset_version_id,revision,author_kind,author,created_at,keywords,mood,"
                               "characters,synopsis,editor_notes) VALUES(?,?,1,'import',NULL,?,?,?,?,?,?)");
         bindText(intent.get(), 1, "intent-" + record.assetVersionId);
@@ -875,19 +883,18 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
         bindTextOrNull(intent.get(), 6, record.characters);
         bindTextOrNull(intent.get(), 7, record.intent);
         bindTextOrNull(intent.get(), 8, record.prompt);
-        check(sqlite3_step(intent.get()), db_.get(), "intent");
+        check(sqlite3_step(intent.get()), db, "intent");
     }
     if (record.prompt) {
-        auto gen = prepare(db_.get(),
+        auto gen = prepare(db,
                            "INSERT OR REPLACE INTO generation(generation_id,asset_version_id,prompt,created_at) VALUES(?,?,?,?)");
         bindText(gen.get(), 1, "gen-" + record.assetVersionId);
         bindText(gen.get(), 2, record.assetVersionId);
         bindText(gen.get(), 3, *record.prompt);
         bindText(gen.get(), 4, nowIso());
-        check(sqlite3_step(gen.get()), db_.get(), "generation");
+        check(sqlite3_step(gen.get()), db, "generation");
     }
-    indexAssetLocked(db_.get(), record);
-    tx.commit();
+    indexAssetLocked(db, record);
 }
 
 std::optional<AssetVersionRecord> ProjectStore::getAsset(const Id& assetVersionId) const {

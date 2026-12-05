@@ -158,6 +158,8 @@ public:
     bool canvasBusy() const { return !canvasRequest_.isEmpty() || canvasJob_; }
     bool canSaveCanvas() const;
     Q_INVOKABLE void syncCanvas();
+    Q_INVOKABLE QString syncDiagJson() const;
+    void resetSyncDiagCounters();
     Q_INVOKABLE void saveCanvas();
     Q_INVOKABLE bool requestCanvasClose();
     Q_INVOKABLE void resolveCanvasChange(const QString& action);
@@ -281,6 +283,16 @@ private:
     int canvasMediaEdits_{0};
     int savedCanvasMediaEdits_{0};
     bool canvasJob_{false};
+    QString appliedContentFingerprint_;
+    int syncImportCalls_{0};
+    int syncMediaCopyFiles_{0};
+    qint64 syncMediaCopyBytes_{0};
+    int syncRebuildCalls_{0};
+    int syncHotHits_{0};
+    int syncColdHits_{0};
+    int syncFullSyncs_{0};
+    quint64 syncJobSerial_{0};
+    quint64 syncJobExpected_{0};
     PendingSwitch pendingSwitch_;
     quint64 switchSerial_{0};
     QVariantList recentProjects_;
