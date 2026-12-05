@@ -1176,6 +1176,15 @@ void Backend::loadActionCatalog() {
 
 QString Backend::actionsJson() const { return actionsJson_; }
 
+bool Backend::uiAnimationsEnabled() const {
+#ifdef _WIN32
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0))
+        return enabled != FALSE;
+#endif
+    return true;
+}
+
 QString Backend::actionLabel(const QString& actionId) const {
     const auto doc = QJsonDocument::fromJson(actionsJson_.toUtf8());
     for (const auto& v : doc.object().value("actions").toArray()) {

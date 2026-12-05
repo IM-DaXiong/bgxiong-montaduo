@@ -15,9 +15,12 @@ AbstractButton {
     Accessible.name: tooltipText
     opacity: enabled ? 1 : 0.4
 
-    ToolTip.visible: (hovered || visualFocus) && tooltipText.length > 0
-    ToolTip.delay: 400
-    ToolTip.text: tooltipText
+    MdToolTip {
+        anchorItem: root
+        interested: root.hovered || root.visualFocus
+        pressed: root.down
+        text: root.tooltipText
+    }
 
     background: Rectangle {
         radius: 5

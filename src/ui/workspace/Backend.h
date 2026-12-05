@@ -179,6 +179,7 @@ public:
     Q_INVOKABLE QVariant layoutValue(const QString& key, const QVariant& fallback) const;
     Q_INVOKABLE void setLayoutValue(const QString& key, const QVariant& value);
     Q_INVOKABLE QString actionsJson() const;
+    Q_INVOKABLE bool uiAnimationsEnabled() const;
     Q_INVOKABLE QString actionLabel(const QString& actionId) const;
     Q_INVOKABLE bool invokeAction(const QString& actionId);
     Q_INVOKABLE QString skinJson() const;

@@ -1,4 +1,4 @@
-﻿import QtQuick
+import QtQuick
 import QtQuick.Window
 import QtQml
 import QtQuick.Controls
@@ -30,6 +30,18 @@ ApplicationWindow {
     function toggleMaximized() {
         if (root.visibility === Window.Maximized) root.showNormal()
         else root.showMaximized()
+    }
+
+    property alias tooltipLayer: tooltipLayer
+    property bool tooltipMotion: {
+        void active
+        return backend.uiAnimationsEnabled()
+    }
+    Item {
+        id: tooltipLayer
+        anchors.fill: parent
+        z: 10000
+        property Item owner
     }
 
     readonly property bool shortcutOk: {
@@ -203,6 +215,7 @@ ApplicationWindow {
                     onClicked: exportMenu.popup()
                     MdMenu {
                         id: exportMenu
+                        objectName: "headerExportMenu"
                         MenuItem { text: "导出成片"; onTriggered: backend.exportMediaPrompt() }
                         MenuItem { text: "导出工程"; onTriggered: backend.exportProjectPrompt() }
                     }
@@ -224,6 +237,8 @@ ApplicationWindow {
                         { id: "winClose", icon: "winClose", tip: "关闭", danger: true, kind: "close" }
                     ]
                     delegate: Rectangle {
+                        id: windowButton
+                        required property var modelData
                         objectName: modelData.id
                         width: height
                         height: 32
@@ -240,6 +255,7 @@ ApplicationWindow {
                         HoverHandler { id: btnHover }
                         HoverHandler { id: closeHover; enabled: modelData.danger }
                         MouseArea {
+                            id: windowPress
                             anchors.fill: parent
                             acceptedButtons: Qt.LeftButton
                             hoverEnabled: false
@@ -250,9 +266,12 @@ ApplicationWindow {
                                 else backend.closeMainWindow()
                             }
                         }
-                        ToolTip.visible: btnHover.hovered || closeHover.hovered
-                        ToolTip.delay: 400
-                        ToolTip.text: modelData.tip
+                        MdToolTip {
+                            anchorItem: windowButton
+                            interested: btnHover.hovered || closeHover.hovered
+                            pressed: windowPress.pressed
+                            text: windowButton.modelData.tip
+                        }
                     }
                 }
             }

@@ -15,9 +15,12 @@ Item {
     width: kind === "play" ? 32 : 28
     height: 28
 
-    ToolTip.visible: hover.containsMouse && (actionId !== "" || tooltipText.length > 0)
-    ToolTip.delay: 400
-    ToolTip.text: actionId !== "" ? backend.actionLabel(actionId) : tooltipText
+    MdToolTip {
+        anchorItem: root
+        interested: hover.containsMouse
+        pressed: hover.pressed
+        text: root.actionId !== "" ? backend.actionLabel(root.actionId) : root.tooltipText
+    }
 
     Rectangle {
         anchors.fill: parent

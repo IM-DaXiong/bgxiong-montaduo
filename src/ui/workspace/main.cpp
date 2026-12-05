@@ -1689,6 +1689,90 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
     return 0;
 }
 
+static int runTooltipSelfTest(QQuickWindow& window, const QString& evidence) {
+    const auto items = [&](const QString& name) {
+        QVector<QQuickItem*> matches;
+        collectNamed(window.contentItem(), name, matches);
+        return matches;
+    };
+    const auto first = [&](const QString& name) { return items(name).value(0); };
+    const auto waitFor = [](const auto& condition, int timeout) {
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (!condition() && elapsed.elapsed() < timeout) {
+            QCoreApplication::processEvents();
+            QThread::msleep(1);
+        }
+        return condition();
+    };
+    const auto visibleBubble = [&]() -> QQuickItem* {
+        for (auto* bubble : items("mdTooltipBubble")) {
+            if (bubble->isVisible()) return bubble;
+        }
+        return nullptr;
+    };
+    const auto matches = [&](const QString& text) {
+        auto* label = first("mdTooltipLabel");
+        return visibleBubble() && label && label->property("text").toString() == text;
+    };
+    const auto send = [&](QEvent::Type type, QPointF point, Qt::MouseButton button, Qt::MouseButtons held) {
+        QMouseEvent event(type, point, point, window.mapToGlobal(point), button, held, Qt::NoModifier);
+        QCoreApplication::sendEvent(&window, &event);
+    };
+    const auto center = [](QQuickItem* item) { return item->mapToScene({item->width() / 2, item->height() / 2}); };
+    const auto move = [&](QPointF point) { send(QEvent::MouseMove, point, Qt::NoButton, Qt::NoButton); };
+    window.requestActivate();
+    if (!waitFor([&] { return window.isActive() && window.isExposed(); }, 3000)) return 70;
+    auto* exportButton = first("headerExport");
+    auto* closeButton = first("winClose");
+    auto* transport = first("transportBtn");
+    auto* assetView = first("binViewList");
+    if (!exportButton || !closeButton || !transport || !assetView) return 71;
+
+    window.setProperty("tooltipMotion", true);
+    move(center(exportButton));
+    if (waitFor([&] { return visibleBubble() != nullptr; }, 180)) return 72;
+    move(center(closeButton));
+    if (waitFor([&] { return matches(QStringLiteral("导出工程")); }, 280)) return 73;
+    if (!waitFor([&] { return matches(QStringLiteral("关闭")); }, 800)) {
+        auto* trigger = closeButton->findChild<QObject*>("mdTooltipTrigger");
+        if (trigger) {
+            for (const auto* key : {"text", "interested", "eligible", "opened", "suppressed", "host"})
+                qWarning() << key << trigger->property(key);
+        }
+        qWarning() << "close center" << center(closeButton) << "bubbles" << items("mdTooltipBubble").size();
+        return 74;
+    }
+    auto* closeTip = visibleBubble();
+    if (!waitFor([&] { return closeTip->opacity() > 0 && closeTip->opacity() < 1; }, 80)) return 75;
+    if (!waitFor([&] { return closeTip->opacity() == 1; }, 500)) return 76;
+    auto* arrow = first("mdTooltipArrow");
+    if (!arrow || !closeTip->property("below").toBool()
+        || std::abs(center(arrow).x() - center(closeButton).x()) > 2
+        || closeTip->mapToScene({closeTip->width(), 0}).x() > window.width()) return 77;
+    QDir().mkpath(evidence);
+    if (!window.grabWindow().save(QDir(evidence).filePath("tooltip-edge.png"))) return 78;
+
+    move(center(transport));
+    if (!waitFor([&] { return !visibleBubble(); }, 280)) return 79;
+    window.setProperty("tooltipMotion", false);
+    if (!waitFor([&] { return visibleBubble() && !visibleBubble()->property("below").toBool(); }, 900)
+        || visibleBubble()->opacity() != 1) return 80;
+    move(center(assetView));
+    if (!waitFor([&] { return matches(QStringLiteral("列表视图")); }, 900)) return 81;
+    move({400, 200});
+    exportButton->forceActiveFocus(Qt::TabFocusReason);
+    if (!waitFor([&] { return matches(QStringLiteral("导出工程")); }, 900)) return 82;
+
+    const auto point = center(exportButton);
+    send(QEvent::MouseButtonPress, point, Qt::LeftButton, Qt::LeftButton);
+    send(QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
+    auto* menu = window.findChild<QObject*>("headerExportMenu");
+    if (!menu || !waitFor([&] { return menu->property("visible").toBool() && !visibleBubble(); }, 500)) return 83;
+    std::cout << "MontaDuo tooltip self-test: delay, motion, edge anchor, transport, asset view, keyboard focus and click passed\n";
+    return 0;
+}
+
 class MonitorImageProvider final : public QQuickImageProvider {
 public:
     explicit MonitorImageProvider(const Backend& backend)
@@ -1718,6 +1802,7 @@ int main(int argc, char* argv[]) {
     bool selfTestLaunch = false;
     bool selfTestMonitors = false;
     bool selfTestTimeline = false;
+    bool selfTestTooltip = false;
     bool selfTestEdits = false;
     bool selfTestActions = false;
     bool selfTestSkin = false;
@@ -1736,6 +1821,11 @@ int main(int argc, char* argv[]) {
         const auto& a = arguments[i];
         if (a == QLatin1String("--self-test")) selfTest = true;
         else if (a == QLatin1String("--self-test-launch")) selfTestLaunch = true;
+        else if (a == QLatin1String("--self-test-tooltip")) {
+            selfTestTooltip = true;
+            if (i + 1 < arguments.size() && !arguments[i + 1].startsWith("-"))
+                evidence = arguments[++i];
+        }
         else if (a == QLatin1String("--self-test-timeline")) {
             selfTestTimeline = true;
             if (i + 1 < arguments.size() && !arguments[i + 1].startsWith("-"))
@@ -1820,7 +1910,7 @@ int main(int argc, char* argv[]) {
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
 
     const bool anySelfTest = selfTest || selfTestLaunch || selfTestEdits || selfTestActions || selfTestSkin
-        || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch || selfTestCanvasSync || selfTestTimeline;
+        || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch || selfTestCanvasSync || selfTestTimeline || selfTestTooltip;
     if (!openPath.isEmpty()) {
         if (backend.openProject(openPath)
             && !anySelfTest
@@ -1848,6 +1938,11 @@ int main(int argc, char* argv[]) {
         const int imported = runImportPathSelfTest(backend);
         if (imported != 0) return imported;
         return runThumbCacheSelfTest(backend);
+    }
+    if (selfTestTooltip) {
+        const auto windows = engine.rootObjects();
+        auto* window = windows.isEmpty() ? nullptr : qobject_cast<QQuickWindow*>(windows.first());
+        return window ? runTooltipSelfTest(*window, evidence) : 2;
     }
     if (selfTestTimeline) {
         const auto windows = engine.rootObjects();

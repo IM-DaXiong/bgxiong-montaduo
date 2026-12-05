@@ -16,9 +16,12 @@ Button {
     hoverEnabled: true
     opacity: enabled ? 1 : 0.4
     HoverHandler { cursorShape: root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-    ToolTip.visible: hovered && ((actionId !== "" ) || tooltipText.length > 0)
-    ToolTip.delay: 400
-    ToolTip.text: actionId !== "" ? backend.actionLabel(actionId) : tooltipText
+    MdToolTip {
+        anchorItem: root
+        interested: root.hovered
+        pressed: root.down
+        text: root.actionId !== "" ? backend.actionLabel(root.actionId) : root.tooltipText
+    }
     background: Rectangle {
         radius: root.flat ? 0 : 5
         color: root.primary ? (root.down || root.hovered ? backend.displaySkin.accentHover : backend.displaySkin.accentFill)

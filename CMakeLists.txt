@@ -184,6 +184,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
       src/ui/shared/qml/MdMenu.qml
       src/ui/shared/qml/MdTransportButton.qml
       src/ui/shared/qml/MdIconButton.qml
+      src/ui/shared/qml/MdToolTip.qml
       src/ui/shared/qml/MdChromeIcon.qml
   )
   target_link_libraries(montaduo-app PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Core Qt6::Concurrent montaduo_project)
