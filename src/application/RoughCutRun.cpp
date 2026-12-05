@@ -1,0 +1,406 @@
+#include "application/RoughCutRun.h"
+#include "project/Sqlite.h"
+#include <chrono>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+
+namespace montaduo::application {
+namespace {
+
+using project::bindInt64;
+using project::bindText;
+using project::check;
+using project::columnText;
+using project::prepare;
+using project::Transaction;
+
+std::string nowIso() {
+    using clock = std::chrono::system_clock;
+    const auto t = clock::to_time_t(clock::now());
+    std::tm tm{};
+#if defined(_WIN32)
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+std::string newId(const char* prefix) {
+    static thread_local std::mt19937_64 rng{std::random_device{}()};
+    std::uniform_int_distribution<uint64_t> dist;
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(dist(rng)));
+    return std::string(prefix) + hex;
+}
+
+nlohmann::json err(const std::string& code, const std::string& message) {
+    return {{"ok", false}, {"error", {{"code", code}, {"message", message}}}};
+}
+
+}  // namespace
+
+void ensureRoughCutSchema(sqlite3* db) {
+    static constexpr const char* sql = R"SQL(
+CREATE TABLE IF NOT EXISTS roughcut_run (
+  run_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  sequence_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  last_step_id TEXT,
+  event_cursor INTEGER NOT NULL DEFAULT 0,
+  skill_id TEXT NOT NULL,
+  skill_version TEXT NOT NULL,
+  skill_digest TEXT NOT NULL,
+  host_task_id TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS roughcut_run_one_writable
+  ON roughcut_run(sequence_id)
+  WHERE status IN ('running','waiting','stopping');
+CREATE TABLE IF NOT EXISTS roughcut_step (
+  step_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  request_id TEXT,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(run_id) REFERENCES roughcut_run(run_id)
+);
+CREATE TABLE IF NOT EXISTS roughcut_event (
+  run_id TEXT NOT NULL,
+  event_seq INTEGER NOT NULL,
+  step_id TEXT,
+  phase TEXT NOT NULL,
+  target TEXT,
+  revision INTEGER,
+  receipt_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(run_id, event_seq),
+  FOREIGN KEY(run_id) REFERENCES roughcut_run(run_id)
+);
+)SQL";
+    check(sqlite3_exec(db, sql, nullptr, nullptr, nullptr), db, "roughcut schema");
+}
+
+RoughCutRun::RoughCutRun(project::ProjectStore& store) : store_(store) {
+    ensureRoughCutSchema(store_.raw());
+}
+
+bool RoughCutRun::isTerminal(const std::string& status) {
+    return status == "stopped" || status == "completed" || status == "failed";
+}
+
+nlohmann::json RoughCutRun::toJson(const RoughCutRunSnapshot& snap) {
+    nlohmann::json j = {{"runId", snap.runId},
+                        {"projectId", snap.projectId},
+                        {"sequenceId", snap.sequenceId},
+                        {"status", snap.status},
+                        {"revision", snap.revision},
+                        {"eventCursor", snap.eventCursor},
+                        {"skill",
+                         {{"skillId", snap.skill.skillId},
+                          {"version", snap.skill.version},
+                          {"digest", snap.skill.digest}}}};
+    if (snap.lastStepId) j["lastStepId"] = *snap.lastStepId;
+    else j["lastStepId"] = nullptr;
+    if (snap.hostTaskId) j["hostTaskId"] = *snap.hostTaskId;
+    else j["hostTaskId"] = nullptr;
+    if (snap.error) j["error"] = *snap.error;
+    else j["error"] = nullptr;
+    return j;
+}
+
+nlohmann::json RoughCutRun::toJson(const RoughCutEvent& ev) {
+    nlohmann::json j = {{"runId", ev.runId},
+                        {"projectId", ev.projectId},
+                        {"sequenceId", ev.sequenceId},
+                        {"eventSeq", ev.eventSeq},
+                        {"phase", ev.phase},
+                        {"target", ev.target.is_null() ? nullptr : ev.target}};
+    if (ev.stepId) j["stepId"] = *ev.stepId;
+    else j["stepId"] = nullptr;
+    if (ev.revision) j["revision"] = *ev.revision;
+    else j["revision"] = nullptr;
+    if (ev.receiptId) j["receiptId"] = *ev.receiptId;
+    else j["receiptId"] = nullptr;
+    return j;
+}
+
+RoughCutRunSnapshot RoughCutRun::readRow(sqlite3_stmt* stmt) const {
+    RoughCutRunSnapshot snap;
+    snap.runId = columnText(stmt, 0);
+    snap.projectId = columnText(stmt, 1);
+    snap.sequenceId = columnText(stmt, 2);
+    snap.status = columnText(stmt, 3);
+    snap.revision = sqlite3_column_int64(stmt, 4);
+    if (sqlite3_column_type(stmt, 5) != SQLITE_NULL) snap.lastStepId = columnText(stmt, 5);
+    snap.eventCursor = sqlite3_column_int64(stmt, 6);
+    snap.skill.skillId = columnText(stmt, 7);
+    snap.skill.version = columnText(stmt, 8);
+    snap.skill.digest = columnText(stmt, 9);
+    if (sqlite3_column_type(stmt, 10) != SQLITE_NULL) snap.hostTaskId = columnText(stmt, 10);
+    if (sqlite3_column_type(stmt, 11) != SQLITE_NULL) snap.error = columnText(stmt, 11);
+    return snap;
+}
+
+std::optional<RoughCutRunSnapshot> RoughCutRun::load(const std::string& runId) const {
+    auto stmt = prepare(store_.raw(),
+                        "SELECT run_id,project_id,sequence_id,status,revision,last_step_id,event_cursor,"
+                        "skill_id,skill_version,skill_digest,host_task_id,error FROM roughcut_run WHERE run_id=?");
+    bindText(stmt.get(), 1, runId);
+    const auto rc = sqlite3_step(stmt.get());
+    if (rc == SQLITE_DONE) return std::nullopt;
+    check(rc, store_.raw(), "load run");
+    return readRow(stmt.get());
+}
+
+std::optional<RoughCutRunSnapshot> RoughCutRun::activeForSequence(const std::string& sequenceId) const {
+    auto stmt = prepare(store_.raw(),
+                        "SELECT run_id,project_id,sequence_id,status,revision,last_step_id,event_cursor,"
+                        "skill_id,skill_version,skill_digest,host_task_id,error FROM roughcut_run "
+                        "WHERE sequence_id=? AND status IN ('running','waiting','stopping') LIMIT 1");
+    bindText(stmt.get(), 1, sequenceId);
+    const auto rc = sqlite3_step(stmt.get());
+    if (rc == SQLITE_DONE) return std::nullopt;
+    check(rc, store_.raw(), "active run");
+    return readRow(stmt.get());
+}
+
+bool RoughCutRun::isWritable(const std::string& runId) const {
+    auto snap = load(runId);
+    return snap && (snap->status == "running" || snap->status == "waiting");
+}
+
+void RoughCutRun::requireWritable(const std::string& runId) const {
+    if (!isWritable(runId)) throw std::runtime_error("roughcut_run_not_writable");
+}
+
+int64_t RoughCutRun::appendEvent(sqlite3* db, const RoughCutEvent& ev) {
+    auto seq = prepare(db, "SELECT COALESCE(MAX(event_seq),0)+1 FROM roughcut_event WHERE run_id=?");
+    bindText(seq.get(), 1, ev.runId);
+    check(sqlite3_step(seq.get()), db, "next event");
+    const auto eventSeq = sqlite3_column_int64(seq.get(), 0);
+    auto ins = prepare(db,
+                       "INSERT INTO roughcut_event(run_id,event_seq,step_id,phase,target,revision,receipt_id,created_at) "
+                       "VALUES(?,?,?,?,?,?,?,?)");
+    bindText(ins.get(), 1, ev.runId);
+    bindInt64(ins.get(), 2, eventSeq);
+    if (ev.stepId) bindText(ins.get(), 3, *ev.stepId);
+    else sqlite3_bind_null(ins.get(), 3);
+    bindText(ins.get(), 4, ev.phase);
+    const auto target = ev.target.is_null() ? std::string{} : ev.target.dump();
+    if (ev.target.is_null()) sqlite3_bind_null(ins.get(), 5);
+    else bindText(ins.get(), 5, target);
+    if (ev.revision) bindInt64(ins.get(), 6, *ev.revision);
+    else sqlite3_bind_null(ins.get(), 6);
+    if (ev.receiptId) bindText(ins.get(), 7, *ev.receiptId);
+    else sqlite3_bind_null(ins.get(), 7);
+    bindText(ins.get(), 8, nowIso());
+    check(sqlite3_step(ins.get()), db, "insert event");
+    auto upd = prepare(db, "UPDATE roughcut_run SET event_cursor=?, updated_at=? WHERE run_id=?");
+    bindInt64(upd.get(), 1, eventSeq);
+    bindText(upd.get(), 2, nowIso());
+    bindText(upd.get(), 3, ev.runId);
+    check(sqlite3_step(upd.get()), db, "update cursor");
+    return eventSeq;
+}
+
+nlohmann::json RoughCutRun::start(const std::string& sequenceId, const RoughCutSkillRef& skill,
+                                  const std::optional<std::string>& hostTaskId) {
+    if (skill.skillId.empty() || skill.version.empty() || skill.digest.empty()) {
+        return err("invalid_skill", "skillId/version/digest are required");
+    }
+    if (sequenceId.empty()) return err("invalid_sequence", "sequenceId is required");
+    // Ensure sequence exists.
+    try {
+        store_.loadSequence(sequenceId);
+    } catch (const std::exception& ex) {
+        return err("unknown_sequence", ex.what());
+    }
+    if (auto existing = activeForSequence(sequenceId)) {
+        return err("run_conflict", "sequence already has writable run " + existing->runId);
+    }
+    Transaction tx(store_.raw());
+    ensureRoughCutSchema(store_.raw());
+    RoughCutRunSnapshot snap;
+    snap.runId = newId("run-");
+    snap.projectId = store_.projectId();
+    snap.sequenceId = sequenceId;
+    snap.status = "running";
+    snap.revision = store_.currentRevision();
+    snap.eventCursor = 0;
+    snap.skill = skill;
+    snap.hostTaskId = hostTaskId;
+    auto ins = prepare(store_.raw(),
+                       "INSERT INTO roughcut_run(run_id,project_id,sequence_id,status,revision,last_step_id,event_cursor,"
+                       "skill_id,skill_version,skill_digest,host_task_id,error,created_at,updated_at) "
+                       "VALUES(?,?,?,?,?,NULL,0,?,?,?,?,NULL,?,?)");
+    bindText(ins.get(), 1, snap.runId);
+    bindText(ins.get(), 2, snap.projectId);
+    bindText(ins.get(), 3, snap.sequenceId);
+    bindText(ins.get(), 4, snap.status);
+    bindInt64(ins.get(), 5, snap.revision);
+    bindText(ins.get(), 6, skill.skillId);
+    bindText(ins.get(), 7, skill.version);
+    bindText(ins.get(), 8, skill.digest);
+    if (hostTaskId) bindText(ins.get(), 9, *hostTaskId);
+    else sqlite3_bind_null(ins.get(), 9);
+    const auto now = nowIso();
+    bindText(ins.get(), 10, now);
+    bindText(ins.get(), 11, now);
+    const auto rc = sqlite3_step(ins.get());
+    if (rc == SQLITE_CONSTRAINT) {
+        return err("run_conflict", "sequence already has a writable roughcut run");
+    }
+    check(rc, store_.raw(), "insert run");
+    RoughCutEvent ev;
+    ev.runId = snap.runId;
+    ev.projectId = snap.projectId;
+    ev.sequenceId = snap.sequenceId;
+    ev.phase = "ready";
+    ev.revision = snap.revision;
+    snap.eventCursor = appendEvent(store_.raw(), ev);
+    tx.commit();
+    return {{"ok", true}, {"run", toJson(snap)}};
+}
+
+nlohmann::json RoughCutRun::status(const std::string& runId, int64_t afterEventSeq) const {
+    auto snap = load(runId);
+    if (!snap) return err("unknown_run", "run not found");
+    nlohmann::json events = nlohmann::json::array();
+    auto stmt = prepare(store_.raw(),
+                        "SELECT event_seq,step_id,phase,target,revision,receipt_id FROM roughcut_event "
+                        "WHERE run_id=? AND event_seq>? ORDER BY event_seq");
+    bindText(stmt.get(), 1, runId);
+    bindInt64(stmt.get(), 2, afterEventSeq);
+    while (true) {
+        const auto rc = sqlite3_step(stmt.get());
+        if (rc == SQLITE_DONE) break;
+        check(rc, store_.raw(), "list events");
+        RoughCutEvent ev;
+        ev.runId = snap->runId;
+        ev.projectId = snap->projectId;
+        ev.sequenceId = snap->sequenceId;
+        ev.eventSeq = sqlite3_column_int64(stmt.get(), 0);
+        if (sqlite3_column_type(stmt.get(), 1) != SQLITE_NULL) ev.stepId = columnText(stmt.get(), 1);
+        ev.phase = columnText(stmt.get(), 2);
+        if (sqlite3_column_type(stmt.get(), 3) != SQLITE_NULL) {
+            ev.target = nlohmann::json::parse(columnText(stmt.get(), 3));
+        }
+        if (sqlite3_column_type(stmt.get(), 4) != SQLITE_NULL) ev.revision = sqlite3_column_int64(stmt.get(), 4);
+        if (sqlite3_column_type(stmt.get(), 5) != SQLITE_NULL) ev.receiptId = columnText(stmt.get(), 5);
+        events.push_back(toJson(ev));
+    }
+    return {{"ok", true}, {"run", toJson(*snap)}, {"events", events}};
+}
+
+nlohmann::json RoughCutRun::observe(const std::string& runId, const nlohmann::json& observation) {
+    auto snap = load(runId);
+    if (!snap) return err("unknown_run", "run not found");
+    if (isTerminal(snap->status)) return err("run_terminal", "run is " + snap->status);
+    if (snap->status == "stopping") return err("run_stopping", "run is stopping");
+    Transaction tx(store_.raw());
+    const auto stepId = newId("step-");
+    auto ins = prepare(store_.raw(),
+                       "INSERT INTO roughcut_step(step_id,run_id,kind,request_id,body,created_at) VALUES(?,?,?,?,?,?)");
+    bindText(ins.get(), 1, stepId);
+    bindText(ins.get(), 2, runId);
+    bindText(ins.get(), 3, "observe");
+    sqlite3_bind_null(ins.get(), 4);
+    bindText(ins.get(), 5, observation.dump());
+    bindText(ins.get(), 6, nowIso());
+    check(sqlite3_step(ins.get()), store_.raw(), "insert step");
+    auto upd = prepare(store_.raw(), "UPDATE roughcut_run SET last_step_id=?, updated_at=? WHERE run_id=?");
+    bindText(upd.get(), 1, stepId);
+    bindText(upd.get(), 2, nowIso());
+    bindText(upd.get(), 3, runId);
+    check(sqlite3_step(upd.get()), store_.raw(), "update step");
+    RoughCutEvent ev;
+    ev.runId = runId;
+    ev.projectId = snap->projectId;
+    ev.sequenceId = snap->sequenceId;
+    ev.stepId = stepId;
+    ev.phase = "observe";
+    ev.target = observation;
+    ev.revision = snap->revision;  // observation does not bump revision
+    const auto seq = appendEvent(store_.raw(), ev);
+    tx.commit();
+    snap = load(runId);
+    return {{"ok", true},
+            {"stepId", stepId},
+            {"eventSeq", seq},
+            {"revision", snap->revision},
+            {"run", toJson(*snap)}};
+}
+
+nlohmann::json RoughCutRun::stop(const std::string& runId) {
+    auto snap = load(runId);
+    if (!snap) return err("unknown_run", "run not found");
+    if (isTerminal(snap->status)) {
+        // Idempotent: same terminal snapshot.
+        return {{"ok", true}, {"run", toJson(*snap)}, {"idempotent", true}};
+    }
+    Transaction tx(store_.raw());
+    auto mark = prepare(store_.raw(), "UPDATE roughcut_run SET status='stopping', updated_at=? WHERE run_id=? AND status IN ('running','waiting')");
+    bindText(mark.get(), 1, nowIso());
+    bindText(mark.get(), 2, runId);
+    check(sqlite3_step(mark.get()), store_.raw(), "mark stopping");
+    RoughCutEvent stopping;
+    stopping.runId = runId;
+    stopping.projectId = snap->projectId;
+    stopping.sequenceId = snap->sequenceId;
+    stopping.phase = "stopping";
+    stopping.revision = store_.currentRevision();
+    appendEvent(store_.raw(), stopping);
+    auto done = prepare(store_.raw(), "UPDATE roughcut_run SET status='stopped', revision=?, updated_at=? WHERE run_id=?");
+    bindInt64(done.get(), 1, store_.currentRevision());
+    bindText(done.get(), 2, nowIso());
+    bindText(done.get(), 3, runId);
+    check(sqlite3_step(done.get()), store_.raw(), "mark stopped");
+    RoughCutEvent stopped = stopping;
+    stopped.phase = "stopped";
+    appendEvent(store_.raw(), stopped);
+    tx.commit();
+    snap = load(runId);
+    return {{"ok", true}, {"run", toJson(*snap)}};
+}
+
+nlohmann::json RoughCutRun::finish(const std::string& runId, bool failed, const std::string& error) {
+    auto snap = load(runId);
+    if (!snap) return err("unknown_run", "run not found");
+    if (isTerminal(snap->status)) {
+        return {{"ok", true}, {"run", toJson(*snap)}, {"idempotent", true}};
+    }
+    const auto status = failed ? "failed" : "completed";
+    const auto phase = status;
+    Transaction tx(store_.raw());
+    auto upd = prepare(store_.raw(),
+                       "UPDATE roughcut_run SET status=?, revision=?, error=?, updated_at=? WHERE run_id=? "
+                       "AND status IN ('running','waiting','stopping')");
+    bindText(upd.get(), 1, status);
+    bindInt64(upd.get(), 2, store_.currentRevision());
+    if (failed && !error.empty()) bindText(upd.get(), 3, error);
+    else sqlite3_bind_null(upd.get(), 3);
+    bindText(upd.get(), 4, nowIso());
+    bindText(upd.get(), 5, runId);
+    check(sqlite3_step(upd.get()), store_.raw(), "finish run");
+    RoughCutEvent ev;
+    ev.runId = runId;
+    ev.projectId = snap->projectId;
+    ev.sequenceId = snap->sequenceId;
+    ev.phase = phase;
+    ev.revision = store_.currentRevision();
+    appendEvent(store_.raw(), ev);
+    tx.commit();
+    snap = load(runId);
+    return {{"ok", true}, {"run", toJson(*snap)}};
+}
+
+}  // namespace montaduo::application

@@ -1,4 +1,5 @@
 #include "application/Session.h"
+#include "application/RoughCutRun.h"
 #include "guide.h"
 #include "project/JsonCodec.h"
 #ifdef MONTADUO_HAS_MEDIA
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <optional>
 
 using Json = nlohmann::json;
 using montaduo::application::Session;
@@ -124,6 +126,23 @@ Json handle(const Json& request, ServerState& state) {
             {{"type","object"},{"properties",{{"assetVersionId",{{"type","string"}}},{"kind",{{"type","string"}}}}},
              {"additionalProperties",false}}, true);
 #endif
+        add("montaduo_run_start", "Start a rough-cut run on an open project sequence.",
+            {{"type","object"},{"properties",{{"sequenceId",{{"type","string"}}},
+              {"skillId",{{"type","string"}}},{"skillVersion",{{"type","string"}}},{"skillDigest",{{"type","string"}}},
+              {"hostTaskId",{{"type","string"}}}}},
+             {"required",Json::array({"sequenceId","skillId","skillVersion","skillDigest"})},{"additionalProperties",false}}, false);
+        add("montaduo_run_status", "Read rough-cut run status and events after a cursor.",
+            {{"type","object"},{"properties",{{"runId",{{"type","string"}}},{"afterEventSeq",{{"type","integer"}}}}},
+             {"required",Json::array({"runId"})},{"additionalProperties",false}}, true);
+        add("montaduo_run_observe", "Record a non-writing observation step for a rough-cut run.",
+            {{"type","object"},{"properties",{{"runId",{{"type","string"}}},{"observation",{{"type","object"}}}}},
+             {"required",Json::array({"runId","observation"})},{"additionalProperties",false}}, false);
+        add("montaduo_run_stop", "Stop a rough-cut run; retains committed edits.",
+            {{"type","object"},{"properties",{{"runId",{{"type","string"}}}}},
+             {"required",Json::array({"runId"})},{"additionalProperties",false}}, false);
+        add("montaduo_run_finish", "Finish a rough-cut run as completed or failed.",
+            {{"type","object"},{"properties",{{"runId",{{"type","string"}}},{"failed",{{"type","boolean"}}},{"error",{{"type","string"}}}}},
+             {"required",Json::array({"runId"})},{"additionalProperties",false}}, false);
         result = {{"tools", tools}};
     } else if (method == "tools/call") {
         const auto name = params.value("name", "");
@@ -167,7 +186,40 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(out);
             } else if (name == "montaduo_commit_edit") {
                 auto& store = requireSession(state)->store();
+                if (arguments.contains("runId")) {
+                    montaduo::application::RoughCutRun run(store);
+                    run.requireWritable(arguments.at("runId").get<std::string>());
+                }
                 result = okCall(commitOut(store.commit(montaduo::batchFromJson(arguments.at("batch")))));
+            } else if (name == "montaduo_run_start") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::RoughCutRun run(store);
+                montaduo::application::RoughCutSkillRef skill;
+                skill.skillId = arguments.at("skillId").get<std::string>();
+                skill.version = arguments.at("skillVersion").get<std::string>();
+                skill.digest = arguments.at("skillDigest").get<std::string>();
+                std::optional<std::string> host;
+                if (arguments.contains("hostTaskId")) host = arguments.at("hostTaskId").get<std::string>();
+                result = okCall(run.start(arguments.at("sequenceId").get<std::string>(), skill, host));
+            } else if (name == "montaduo_run_status") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::RoughCutRun run(store);
+                result = okCall(run.status(arguments.at("runId").get<std::string>(),
+                                           arguments.value("afterEventSeq", 0)));
+            } else if (name == "montaduo_run_observe") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::RoughCutRun run(store);
+                result = okCall(run.observe(arguments.at("runId").get<std::string>(), arguments.at("observation")));
+            } else if (name == "montaduo_run_stop") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::RoughCutRun run(store);
+                result = okCall(run.stop(arguments.at("runId").get<std::string>()));
+            } else if (name == "montaduo_run_finish") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::RoughCutRun run(store);
+                result = okCall(run.finish(arguments.at("runId").get<std::string>(),
+                                           arguments.value("failed", false),
+                                           arguments.value("error", "")));
             } else if (name == "montaduo_undo" || name == "montaduo_redo") {
                 auto& store = requireSession(state)->store();
                 const auto token = arguments.at("undoToken").get<std::string>();
@@ -209,7 +261,8 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall({{"ok", true}, {"serverId", serverId}, {"sameStoreAsCli", true},
                                  {"mediaEngine", "mlt-ffmpeg"},
                                  {"editCommands", Json::array({"split","ripple_delete","overwrite","insert","move","trim","slip","slide","disable","lock_track"})},
-                                 {"observations", Json::array({"dump_sequence","search","status","detect_cuts","list_analysis"})},
+                                 {"observations", Json::array({"dump_sequence","search","status","detect_cuts","list_analysis","run_status"})},
+                                 {"roughCut", Json::array({"run_start","run_status","run_observe","run_stop","run_finish"})},
                                  {"cutWriteback", Json::array({"detect_cuts","apply_cuts_preview","apply_cuts_commit"})}});
 #ifdef MONTADUO_HAS_MEDIA
             } else if (name == "montaduo_detect_cuts") {

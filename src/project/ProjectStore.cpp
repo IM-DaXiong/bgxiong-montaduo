@@ -14,6 +14,7 @@
 #endif
 
 #include "ProjectStore.h"
+#include "application/RoughCutRun.h"
 #include "Schema.h"
 #include "SearchNormalize.h"
 #include <chrono>
@@ -143,7 +144,7 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     bindInt64(stmt.get(), 10, 2);
     bindText(stmt.get(), 11, "Rec.709");
     check(sqlite3_step(stmt.get()), store.db_.get(), "insert project");
-    check(sqlite3_exec(store.db_.get(), "INSERT INTO schema_version(version) VALUES(1);", nullptr, nullptr, nullptr),
+    check(sqlite3_exec(store.db_.get(), ("INSERT INTO schema_version(version) VALUES(" + std::to_string(kSchemaVersion) + ");").c_str(), nullptr, nullptr, nullptr),
           store.db_.get(), "schema_version");
     {
         auto r = prepare(store.db_.get(),
@@ -168,6 +169,7 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     check(sqlite3_exec(store.db_.get(), defaultTracksSql(sequenceId).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
           "tracks");
     ensureHistory(store.db_.get());
+    montaduo::application::ensureRoughCutSchema(store.db_.get());
     tx.commit();
     return store;
 }
@@ -184,8 +186,24 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
     if (rc != SQLITE_ROW) throw std::runtime_error("project table is empty");
     store.projectId_ = columnText(stmt.get(), 0);
     const auto version = sqlite3_column_int(stmt.get(), 1);
-    if (version != kSchemaVersion) {
+    if (version > kSchemaVersion) {
         throw std::runtime_error("unsupported schema_version " + std::to_string(version));
+    }
+    if (version < kSchemaVersion) {
+        Transaction migrateTx(store.db_.get());
+        // Re-apply additive IF NOT EXISTS statements for the current schema.
+        check(sqlite3_exec(store.db_.get(), std::string(kSchemaSql).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
+              "schema migrate");
+        montaduo::application::ensureRoughCutSchema(store.db_.get());
+        auto bump = prepare(store.db_.get(), "UPDATE project SET schema_version=?");
+        bindInt64(bump.get(), 1, kSchemaVersion);
+        check(sqlite3_step(bump.get()), store.db_.get(), "bump project schema");
+        auto bump2 = prepare(store.db_.get(), "UPDATE schema_version SET version=?");
+        bindInt64(bump2.get(), 1, kSchemaVersion);
+        check(sqlite3_step(bump2.get()), store.db_.get(), "bump schema_version");
+        migrateTx.commit();
+    } else {
+        montaduo::application::ensureRoughCutSchema(store.db_.get());
     }
     loadHistory(store.db_.get(), store.undo_, store.redo_);
     return store;

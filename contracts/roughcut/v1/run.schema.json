@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "montaduo://contracts/roughcut/v1/run.schema.json",
+  "title": "RoughCutRun",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runId", "projectId", "sequenceId", "status", "revision", "skill"],
+  "properties": {
+    "runId": { "type": "string", "minLength": 1 },
+    "projectId": { "type": "string", "minLength": 1 },
+    "sequenceId": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["running", "waiting", "stopping", "stopped", "completed", "failed"] },
+    "revision": { "type": "integer", "minimum": 0 },
+    "lastStepId": { "type": ["string", "null"] },
+    "eventCursor": { "type": "integer", "minimum": 0 },
+    "skill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["skillId", "version", "digest"],
+      "properties": {
+        "skillId": { "type": "string" },
+        "version": { "type": "string" },
+        "digest": { "type": "string" }
+      }
+    },
+    "hostTaskId": { "type": ["string", "null"] },
+    "error": { "type": ["string", "null"] }
+  }
+}

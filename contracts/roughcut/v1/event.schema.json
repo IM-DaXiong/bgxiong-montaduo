@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "montaduo://contracts/roughcut/v1/event.schema.json",
+  "title": "RoughCutEvent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runId", "projectId", "sequenceId", "eventSeq", "phase"],
+  "properties": {
+    "runId": { "type": "string" },
+    "projectId": { "type": "string" },
+    "sequenceId": { "type": "string" },
+    "eventSeq": { "type": "integer", "minimum": 1 },
+    "stepId": { "type": ["string", "null"] },
+    "phase": { "type": "string", "enum": ["ready", "observe", "preview", "committed", "waiting", "failed", "stopping", "stopped", "completed"] },
+    "target": { "type": ["object", "null"] },
+    "revision": { "type": ["integer", "null"] },
+    "receiptId": { "type": ["string", "null"] }
+  }
+}
