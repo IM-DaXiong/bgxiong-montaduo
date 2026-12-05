@@ -1672,6 +1672,8 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
         if (!grabbed) return 90;
         if (!waitFor([&] { return cursor() == openHand; }, 600)) return 91;
         std::cout << "native vertical resize and playhead grab cursors passed" << std::endl;
+        // Keep native cursor restoration out of the synthetic drag event stream.
+        return 0;
     }
 #endif
 
