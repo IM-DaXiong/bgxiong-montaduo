@@ -65,6 +65,11 @@ try {
     $temporary = Join-Path $root ('.current-' + $generation)
     [IO.File]::WriteAllText($temporary, $generation + [Environment]::NewLine)
     [IO.File]::Move($temporary, $pointer, $true)
+    $register = Join-Path $repo 'scripts/register-mcp.ps1'
+    if (Test-Path -LiteralPath $register) {
+        & $register -PackageRoot $payload
+        if ($LASTEXITCODE) { throw "MCP registration failed ($LASTEXITCODE)." }
+    }
     Write-Output "Published MontaDuo $commit ($($receipt.executableSha256)): $exe"
 } finally {
     $lock.Dispose()

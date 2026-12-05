@@ -40,6 +40,9 @@ Section "MontaDuo"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\montaduo-app.exe"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  IfFileExists "$INSTDIR\register-mcp.ps1" 0 skip_mcp_register
+    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\register-mcp.ps1" -PackageRoot "$INSTDIR"'
+  skip_mcp_register:
 SectionEnd
 
 Section "Uninstall"
