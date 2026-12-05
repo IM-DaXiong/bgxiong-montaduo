@@ -139,6 +139,14 @@ foreach ($name in @("montaduo-cli.exe","montaduo-mcp.exe","montaduo-app.exe","mo
 }
 $guide = Join-Path $Repo "src\agent\接入说明.md"
 if (Test-Path $guide) { Copy-Item $guide -Destination $Dest -Force }
+$registerScript = Join-Path $Repo "scripts\register-mcp.ps1"
+if (Test-Path $registerScript) { Copy-Item $registerScript -Destination $Dest -Force }
+$roughContracts = Join-Path $Repo "contracts\roughcut"
+if (Test-Path $roughContracts) {
+  $contractDest = Join-Path $Dest "contracts\roughcut"
+  if (Test-Path $contractDest) { Remove-Item $contractDest -Recurse -Force }
+  Copy-Item $roughContracts -Destination $contractDest -Recurse -Force
+}
 $contract = Join-Path $Repo "extensions\contract"
 if (Test-Path $contract) { Copy-Item $contract -Destination (Join-Path $Dest "extensions\contract") -Recurse -Force }
 

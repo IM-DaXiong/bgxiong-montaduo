@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+﻿cmake_minimum_required(VERSION 3.24)
 project(MontaDuo VERSION 0.1.1 LANGUAGES C CXX)
 
 include(FetchContent)
@@ -40,7 +40,7 @@ if(MSVC)
   target_compile_options(montaduo_domain PRIVATE /utf-8 /W4 /wd4324)
 endif()
 
-add_library(montaduo_project STATIC src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/ProjectOps.cpp)
+add_library(montaduo_project STATIC src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutRules.cpp src/application/RoughCutPlanner.cpp src/application/MusicAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp)
 target_include_directories(montaduo_project PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(montaduo_project PUBLIC montaduo_domain montaduo_sqlite nlohmann_json::nlohmann_json)
 if(MSVC)
@@ -70,6 +70,14 @@ set(guide "${CMAKE_CURRENT_SOURCE_DIR}/src/agent/接入说明.md")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${guide}")
 file(READ "${guide}" guide_text)
 configure_file(src/agent/guide.h.in generated/guide.h @ONLY)
+foreach(contract_name edit-batch observation canvas-snapshot)
+  set(contract_path "${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/${contract_name}.schema.json")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${contract_path}")
+endforeach()
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/edit-batch.schema.json" edit_batch_schema)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/observation.schema.json" observation_schema)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/canvas-snapshot.schema.json" canvas_snapshot_schema)
+configure_file(src/agent/contracts.h.in generated/contracts.h @ONLY)
 target_include_directories(montaduo-mcp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 install(TARGETS montaduo-cli montaduo-mcp RUNTIME DESTINATION .)
@@ -152,7 +160,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
   if(QT_KNOWN_POLICY_QTP0001)
     qt_policy(SET QTP0001 NEW)
   endif()
-  qt_add_executable(montaduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp)
+  qt_add_executable(montaduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp src/ui/workspace/CanvasSyncCache.cpp src/ui/workspace/AgentRunMonitor.cpp)
   set_target_properties(montaduo-app PROPERTIES WIN32_EXECUTABLE TRUE AUTOMOC ON)
   if(WIN32)
     target_sources(montaduo-app PRIVATE src/ui/shared/montaduo.rc)
@@ -164,6 +172,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
     VERSION 1.0
     QML_FILES
       src/ui/workspace/qml/Main.qml
+      src/ui/shared/qml/MdAgentActivity.qml
       src/ui/shared/qml/MdButton.qml
       src/ui/shared/qml/MdSplit.qml
       src/ui/shared/qml/MdMonitor.qml
@@ -187,3 +196,5 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
   endif()
   install(TARGETS montaduo-app RUNTIME DESTINATION .)
 endif()
+
+install(DIRECTORY contracts/roughcut DESTINATION contracts)

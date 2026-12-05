@@ -1,4 +1,4 @@
-#include "ProjectStore.h"
+﻿#include "ProjectStore.h"
 #include "Schema.h"
 #include "Sha256.h"
 #include "common/PathUtf8.h"
@@ -165,9 +165,22 @@ int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
     return static_cast<int>(updates.size());
 }
 
-int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurrent) {
+int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurrent,
+                                 const std::unordered_map<std::string, LiveMediaBinding>* liveMedia) {
     if (!snapshot.is_object() || !snapshot.contains("versions") || !snapshot["versions"].is_array()) {
         throw std::runtime_error("canvas snapshot must contain a versions array");
+    }
+    bool tokenPartial = false;
+    if (snapshot.contains("nextPageToken") && snapshot["nextPageToken"].is_string()) {
+        tokenPartial = !snapshot["nextPageToken"].get<std::string>().empty();
+    }
+    bool laterPage = false;
+    if (snapshot.contains("page") && snapshot["page"].is_number_integer()) {
+        laterPage = snapshot["page"].get<int>() > 0;
+    }
+    const bool partial = snapshot.value("partial", false) || tokenPartial || laterPage;
+    if (refreshCurrent && partial) {
+        throw std::runtime_error("partial_snapshot_cannot_refresh");
     }
     std::vector<AssetVersionRecord> records;
     records.reserve(snapshot["versions"].size());
@@ -190,59 +203,125 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         if (item.contains("characters")) rec.characters = item["characters"].get<std::string>();
         if (item.contains("intent")) rec.intent = item["intent"].get<std::string>();
         if (item.contains("prompt")) rec.prompt = item["prompt"].get<std::string>();
-        if (item.contains("mediaPath") && !item["mediaPath"].get<std::string>().empty()) {
-            rec.originalPath = item["mediaPath"].get<std::string>();
-            rec.mediaObjectId = "media-" + rec.assetVersionId;
+        if (item.contains("mediaPath") && item["mediaPath"].is_string() && !item["mediaPath"].get<std::string>().empty()) {
+            const auto mediaPath = item["mediaPath"].get<std::string>();
+            const auto path = montaduo::pathFromUtf8(mediaPath);
+            if (std::filesystem::exists(path) && std::filesystem::is_regular_file(path)) {
+                rec.originalPath = mediaPath;
+                rec.mediaObjectId = "media-" + rec.assetVersionId;
+            }
         }
         records.push_back(std::move(rec));
     }
-    for (auto& record : records) {
-        if (const auto previous = getAsset(record.assetVersionId)) {
-            if (snapshot.contains("projectId")) record.alias = previous->alias;
-            record.durationTicks = previous->durationTicks;
-            record.timeBase = previous->timeBase;
-            if (previous->relativePath || !record.mediaObjectId) {
-                record.relativePath = previous->relativePath;
-                record.originalPath = previous->originalPath;
-                record.mediaObjectId = previous->mediaObjectId;
-                record.sha256 = previous->sha256;
-                record.byteSize = previous->byteSize;
-            } else if (previous->originalPath == record.originalPath) {
-                record.sha256 = previous->sha256;
-                record.byteSize = previous->byteSize;
-            }
-        }
-        upsertAsset(record);
-    }
-    if (refreshCurrent) {
-        std::unordered_set<Id> active;
-        for (const auto& record : records) {
-            if (record.isCurrent) active.insert(record.assetVersionId);
-        }
+    std::vector<std::optional<AssetVersionRecord>> previousRows;
+    previousRows.reserve(records.size());
+    for (const auto& record : records) previousRows.push_back(getAsset(record.assetVersionId));
+
+    {
         std::lock_guard lock(*mutex_);
         Transaction tx(db_.get());
-        auto current = prepare(db_.get(),
-            "SELECT a.asset_version_id FROM asset_version a JOIN source_node s ON a.source_node_id=s.source_node_id "
-            "WHERE a.is_current=1 AND s.source_kind=? AND s.canvas_id=? AND s.episode_id IS ?");
-        bindText(current.get(), 1, snapshot.at("canvasKind").get<std::string>());
-        bindText(current.get(), 2, snapshot.at("canvasId").get<std::string>());
-        if (snapshot.contains("episodeId") && snapshot["episodeId"].is_string())
-            bindText(current.get(), 3, snapshot["episodeId"].get<std::string>());
-        else sqlite3_bind_null(current.get(), 3);
-        std::vector<Id> removed;
-        while (sqlite3_step(current.get()) == SQLITE_ROW) {
-            auto id = columnText(current.get(), 0);
-            if (!active.contains(id)) removed.push_back(std::move(id));
+        for (size_t i = 0; i < records.size(); ++i) {
+            auto& record = records[i];
+            const auto& previous = previousRows[i];
+            const LiveMediaBinding* live = nullptr;
+            if (liveMedia) {
+                const auto it = liveMedia->find(record.assetVersionId);
+                if (it != liveMedia->end()) live = &it->second;
+            }
+            if (previous) {
+                record.alias = previous->alias;
+                record.durationTicks = previous->durationTicks;
+                record.timeBase = previous->timeBase;
+            }
+            if (live) {
+                if (live->available && !live->relativePath.empty()) {
+                    record.relativePath = live->relativePath;
+                    if (!live->originalPath.empty()) record.originalPath = live->originalPath;
+                    else if (previous && previous->originalPath) record.originalPath = previous->originalPath;
+                    record.sha256 = live->sha256;
+                    record.byteSize = live->byteSize;
+                    record.mediaObjectId = "media-" + record.assetVersionId;
+                } else if (previous && (previous->relativePath || previous->originalPath)) {
+                    record.relativePath = previous->relativePath;
+                    record.originalPath = previous->originalPath;
+                    record.mediaObjectId = previous->mediaObjectId;
+                    record.sha256 = previous->sha256;
+                    record.byteSize = previous->byteSize;
+                }
+            } else if (previous) {
+                if (previous->relativePath || !record.mediaObjectId) {
+                    record.relativePath = previous->relativePath;
+                    record.originalPath = previous->originalPath;
+                    record.mediaObjectId = previous->mediaObjectId;
+                    record.sha256 = previous->sha256;
+                    record.byteSize = previous->byteSize;
+                } else if (previous->originalPath == record.originalPath) {
+                    record.sha256 = previous->sha256;
+                    record.byteSize = previous->byteSize;
+                }
+            }
+            upsertAssetUnlocked(db_.get(), record);
         }
-        auto demote = prepare(db_.get(), "UPDATE asset_version SET is_current=0 WHERE asset_version_id=?");
-        for (const auto& id : removed) {
-            bindText(demote.get(), 1, id);
-            check(sqlite3_step(demote.get()), db_.get(), "update current canvas media");
-            sqlite3_reset(demote.get());
+        if (refreshCurrent) {
+            std::unordered_set<Id> active;
+            for (const auto& record : records) {
+                if (record.isCurrent) active.insert(record.assetVersionId);
+            }
+            auto current = prepare(db_.get(),
+                "SELECT a.asset_version_id FROM asset_version a JOIN source_node s ON a.source_node_id=s.source_node_id "
+                "WHERE a.is_current=1 AND s.source_kind=? AND s.canvas_id=? AND s.episode_id IS ?");
+            bindText(current.get(), 1, snapshot.at("canvasKind").get<std::string>());
+            bindText(current.get(), 2, snapshot.at("canvasId").get<std::string>());
+            if (snapshot.contains("episodeId") && snapshot["episodeId"].is_string())
+                bindText(current.get(), 3, snapshot["episodeId"].get<std::string>());
+            else sqlite3_bind_null(current.get(), 3);
+            std::vector<Id> removed;
+            while (sqlite3_step(current.get()) == SQLITE_ROW) {
+                auto id = columnText(current.get(), 0);
+                if (!active.contains(id)) removed.push_back(std::move(id));
+            }
+            auto demote = prepare(db_.get(), "UPDATE asset_version SET is_current=0 WHERE asset_version_id=?");
+            for (const auto& id : removed) {
+                bindText(demote.get(), 1, id);
+                check(sqlite3_step(demote.get()), db_.get(), "update current canvas media");
+                sqlite3_reset(demote.get());
+            }
         }
         tx.commit();
     }
     return static_cast<int>(records.size());
+}
+
+
+nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent,
+                                          const std::unordered_map<std::string, LiveMediaBinding>* liveMedia) {
+    nlohmann::json unavailable = nlohmann::json::array();
+    int missingMedia = 0;
+    if (snapshot.contains("versions") && snapshot["versions"].is_array()) {
+        for (const auto& item : snapshot["versions"]) {
+            const auto id = item.value("assetVersionId", item.value("id", std::string{}));
+            bool hasPath = item.contains("mediaPath") && item["mediaPath"].is_string() && !item["mediaPath"].get<std::string>().empty();
+            bool exists = false;
+            if (hasPath) {
+                exists = std::filesystem::exists(montaduo::pathFromUtf8(item["mediaPath"].get<std::string>()));
+            }
+            if (!hasPath || !exists) {
+                ++missingMedia;
+                nlohmann::json row = nlohmann::json::object();
+                row["assetVersionId"] = id;
+                row["reason"] = !hasPath ? "missing_media_path" : "media_file_missing";
+                row["alias"] = item.value("alias", id);
+                if (item.contains("sourceNodeId")) row["sourceNodeId"] = item["sourceNodeId"];
+                if (hasPath) row["mediaPath"] = item["mediaPath"];
+                unavailable.push_back(std::move(row));
+            }
+        }
+    }
+    if (snapshot.contains("unavailable") && snapshot["unavailable"].is_array()) {
+        for (const auto& u : snapshot["unavailable"]) unavailable.push_back(u);
+    }
+    const int imported = importCanvas(snapshot, refreshCurrent, liveMedia);
+    return {{"ok", true}, {"imported", imported}, {"unavailable", unavailable}, {"missingMedia", missingMedia}};
 }
 
 int ProjectStore::seedIndex(int count, const std::string& prefix) {

@@ -1,0 +1,11 @@
+{
+    "V02_dirty":  "NOT_RUN_incomplete",
+    "evidence":  "docs/dev/reports/evidence-20261205-project-switch",
+    "V02_save_fail":  "NOT_RUN",
+    "V04_busy":  "PASS",
+    "V05":  "PASS",
+    "V04_roughcut":  "NOT_RUN",
+    "V08":  "PASS",
+    "V01":  "PASS",
+    "V03":  "NOT_RUN"
+}

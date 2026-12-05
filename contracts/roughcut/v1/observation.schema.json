@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "montaduo://contracts/roughcut/v1/observation.schema.json",
+  "title": "RoughCutObservation",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "runId": { "type": "string" },
+    "note": { "type": "string" },
+    "target": {}
+  }
+}

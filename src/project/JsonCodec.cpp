@@ -202,6 +202,7 @@ EditBatch batchFromJson(const nlohmann::json& j) {
     batch.sequenceId = j.at("sequenceId").get<std::string>();
     batch.expectedRevision = j.at("expectedRevision").get<int64_t>();
     batch.requestId = j.at("requestId").get<std::string>();
+    if (j.contains("runId") && !j["runId"].is_null()) batch.runId = j["runId"].get<std::string>();
     for (const auto& op : j.at("operations")) batch.operations.push_back(commandFromJson(op));
     return batch;
 }

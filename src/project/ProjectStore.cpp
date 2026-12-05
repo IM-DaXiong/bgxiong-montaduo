@@ -7,6 +7,7 @@
 #include "Sha256.h"
 #include "common/PathUtf8.h"
 #include <cstdlib>
+#include <cstdio>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -14,15 +15,26 @@
 #endif
 
 #include "ProjectStore.h"
+#include "application/RoughCutRun.h"
 #include "Schema.h"
 #include "SearchNormalize.h"
 #include <chrono>
+#include <thread>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 
 namespace montaduo::project {
 namespace {
+
+void waitRoughCutBarrier(const char* envName) {
+    const char* path = std::getenv(envName);
+    if (!path || !*path) return;
+    for (int i = 0; i < 2000; ++i) {
+        if (std::ifstream(path).good()) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
 
 std::string nowIso() {
     const auto now = std::chrono::system_clock::now();
@@ -110,13 +122,41 @@ void loadHistory(sqlite3* db, std::vector<UndoState>& undo, std::vector<UndoStat
 
 ProjectStore ProjectStore::create(const std::filesystem::path& directory, const std::string& projectId,
                                   const std::string& name, Rational frameRate) {
-    std::filesystem::create_directories(directory);
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    const auto dbPath = directory / "project.montaduo";
+    // Refuse any existing library file (including empty sentinels) or same-named directory before side dirs.
+    if (std::filesystem::exists(dbPath)) {
+        throw std::runtime_error("refusing to overwrite existing project at " + pathToUtf8(dbPath));
+    }
+    const auto lockPath = directory / "project.montaduo.creating";
+    FILE* lockFile = nullptr;
+#if defined(_WIN32)
+    if (_wfopen_s(&lockFile, lockPath.wstring().c_str(), L"wxb") != 0 || lockFile == nullptr) {
+        throw std::runtime_error("project create already in progress at " + pathToUtf8(directory));
+    }
+#else
+    lockFile = std::fopen(pathToUtf8(lockPath).c_str(), "wxb");
+    if (!lockFile) {
+        throw std::runtime_error("project create already in progress at " + pathToUtf8(directory));
+    }
+#endif
+    struct LockGuard {
+        FILE* f;
+        std::filesystem::path path;
+        ~LockGuard() {
+            if (f) std::fclose(f);
+            std::error_code ignore;
+            std::filesystem::remove(path, ignore);
+        }
+    } lockGuard{lockFile, lockPath};
+    std::fputs("creating\n", lockFile);
+    std::fflush(lockFile);
+    if (std::filesystem::exists(dbPath)) {
+        throw std::runtime_error("refusing to overwrite existing project at " + pathToUtf8(dbPath));
+    }
     std::filesystem::create_directories(directory / "media");
     std::filesystem::create_directories(directory / "exports");
-    const auto dbPath = directory / "project.montaduo";
-    if (std::filesystem::exists(dbPath) && std::filesystem::file_size(dbPath) > 0) {
-        throw std::runtime_error("refusing to overwrite existing project at " + dbPath.string());
-    }
     auto rate = frameRate.reduced();
     if (!isSupportedProjectRate(rate)) {
         // Still allowed if the caller records a custom rate, but first-release templates use the supported set.
@@ -143,7 +183,7 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     bindInt64(stmt.get(), 10, 2);
     bindText(stmt.get(), 11, "Rec.709");
     check(sqlite3_step(stmt.get()), store.db_.get(), "insert project");
-    check(sqlite3_exec(store.db_.get(), "INSERT INTO schema_version(version) VALUES(1);", nullptr, nullptr, nullptr),
+    check(sqlite3_exec(store.db_.get(), ("INSERT INTO schema_version(version) VALUES(" + std::to_string(kSchemaVersion) + ");").c_str(), nullptr, nullptr, nullptr),
           store.db_.get(), "schema_version");
     {
         auto r = prepare(store.db_.get(),
@@ -168,6 +208,7 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     check(sqlite3_exec(store.db_.get(), defaultTracksSql(sequenceId).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
           "tracks");
     ensureHistory(store.db_.get());
+    montaduo::application::ensureRoughCutSchema(store.db_.get());
     tx.commit();
     return store;
 }
@@ -184,8 +225,24 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
     if (rc != SQLITE_ROW) throw std::runtime_error("project table is empty");
     store.projectId_ = columnText(stmt.get(), 0);
     const auto version = sqlite3_column_int(stmt.get(), 1);
-    if (version != kSchemaVersion) {
+    if (version > kSchemaVersion) {
         throw std::runtime_error("unsupported schema_version " + std::to_string(version));
+    }
+    if (version < kSchemaVersion) {
+        Transaction migrateTx(store.db_.get());
+        // Re-apply additive IF NOT EXISTS statements for the current schema.
+        check(sqlite3_exec(store.db_.get(), std::string(kSchemaSql).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
+              "schema migrate");
+        montaduo::application::ensureRoughCutSchema(store.db_.get());
+        auto bump = prepare(store.db_.get(), "UPDATE project SET schema_version=?");
+        bindInt64(bump.get(), 1, kSchemaVersion);
+        check(sqlite3_step(bump.get()), store.db_.get(), "bump project schema");
+        auto bump2 = prepare(store.db_.get(), "UPDATE schema_version SET version=?");
+        bindInt64(bump2.get(), 1, kSchemaVersion);
+        check(sqlite3_step(bump2.get()), store.db_.get(), "bump schema_version");
+        migrateTx.commit();
+    } else {
+        montaduo::application::ensureRoughCutSchema(store.db_.get());
     }
     loadHistory(store.db_.get(), store.undo_, store.redo_);
     return store;
@@ -365,6 +422,8 @@ PreviewResult ProjectStore::preview(const EditBatch& batch) const {
     if (batch.expectedRevision != seq.revision) {
         result.error = OperationError{-1, "revision_conflict", "expected " + std::to_string(batch.expectedRevision) +
                                                                    " actual " + std::to_string(seq.revision)};
+        result.error->expected = batch.expectedRevision;
+        result.error->actual = seq.revision;
         return result;
     }
     const auto applied = applyBatch(seq, batch.operations);
@@ -394,6 +453,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
                                        {"sequenceId", batch.sequenceId},
                                        {"expectedRevision", batch.expectedRevision},
                                        {"operations", ops}};
+            if (batch.runId) incoming["runId"] = *batch.runId;
             if (payload != incoming.dump()) {
                 result.conflictCode = "request_payload_conflict";
                 result.error = OperationError{-1, "request_payload_conflict",
@@ -427,6 +487,8 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         result.conflictCode = "revision_conflict";
         result.error = OperationError{-1, "revision_conflict", "expected " + std::to_string(batch.expectedRevision) +
                                                                    " actual " + std::to_string(before.revision)};
+        result.error->expected = batch.expectedRevision;
+        result.error->actual = before.revision;
         return result;
     }
     const auto applied = applyBatch(before, batch.operations);
@@ -435,7 +497,23 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         return result;
     }
 
+    waitRoughCutBarrier("MONTADUO_ROUGHCUT_COMMIT_BARRIER");
     Transaction tx(db_.get());
+    if (batch.runId) {
+        auto runStmt = prepare(db_.get(), "SELECT status FROM roughcut_run WHERE run_id=?");
+        bindText(runStmt.get(), 1, *batch.runId);
+        const auto runRc = sqlite3_step(runStmt.get());
+        if (runRc == SQLITE_DONE) {
+            result.error = OperationError{-1, "unknown_run", "roughcut run not found"};
+            return result;
+        }
+        check(runRc, db_.get(), "load run for commit");
+        const auto st = columnText(runStmt.get(), 0);
+        if (st != "running" && st != "waiting") {
+            result.error = OperationError{-1, "run_not_writable", "roughcut run status is " + st};
+            return result;
+        }
+    }
     auto next = before.revision + 1;
     auto seq = applied.sequence;
     seq.revision = next;
@@ -467,6 +545,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
                               {"sequenceId", batch.sequenceId},
                               {"expectedRevision", batch.expectedRevision},
                               {"operations", ops}};
+    if (batch.runId) payload["runId"] = *batch.runId;
     auto rec = prepare(db_.get(),
                        "INSERT OR REPLACE INTO edit_batch(request_id,sequence_id,expected_revision,new_revision,status,"
                        "payload,receipt,created_at) VALUES(?,?,?,?,?,?,?,?)");
@@ -486,6 +565,37 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
     bindText(receiptRow.get(), 3, receipt.dump());
     bindText(receiptRow.get(), 4, nowIso());
     check(sqlite3_step(receiptRow.get()), db_.get(), "receipt");
+    if (batch.runId) {
+        auto upd = prepare(db_.get(), "UPDATE roughcut_run SET revision=?, last_step_id=?, updated_at=? WHERE run_id=? AND status IN ('running','waiting')");
+        bindInt64(upd.get(), 1, next);
+        bindText(upd.get(), 2, batch.requestId);
+        bindText(upd.get(), 3, nowIso());
+        bindText(upd.get(), 4, *batch.runId);
+        check(sqlite3_step(upd.get()), db_.get(), "update run revision");
+        if (sqlite3_changes(db_.get()) != 1) {
+            result.ok = false;
+            result.error = OperationError{-1, "run_not_writable", "roughcut run lost writable status during commit"};
+            return result;
+        }
+        auto seqEv = prepare(db_.get(), "SELECT COALESCE(MAX(event_seq),0)+1 FROM roughcut_event WHERE run_id=?");
+        bindText(seqEv.get(), 1, *batch.runId);
+        check(sqlite3_step(seqEv.get()), db_.get(), "next commit event");
+        const auto eventSeq = sqlite3_column_int64(seqEv.get(), 0);
+        auto insEv = prepare(db_.get(),
+                             "INSERT INTO roughcut_event(run_id,event_seq,step_id,phase,target,revision,receipt_id,created_at) "
+                             "VALUES(?,?,?, 'committed', NULL, ?, ?, ?)");
+        bindText(insEv.get(), 1, *batch.runId);
+        bindInt64(insEv.get(), 2, eventSeq);
+        bindText(insEv.get(), 3, batch.requestId);
+        bindInt64(insEv.get(), 4, next);
+        bindText(insEv.get(), 5, result.receiptId);
+        bindText(insEv.get(), 6, nowIso());
+        check(sqlite3_step(insEv.get()), db_.get(), "insert committed event");
+        auto cursor = prepare(db_.get(), "UPDATE roughcut_run SET event_cursor=? WHERE run_id=?");
+        bindInt64(cursor.get(), 1, eventSeq);
+        bindText(cursor.get(), 2, *batch.runId);
+        check(sqlite3_step(cursor.get()), db_.get(), "update event cursor");
+    }
     saveUndoLocked(db_.get(), before.revision, before, batch.requestId);
     redo_.clear();
     persistHistory(db_.get(), undo_, redo_);
@@ -699,8 +809,13 @@ nlohmann::json ProjectStore::loadReceipt(const Id& requestId) const {
 void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
     std::lock_guard lock(*mutex_);
     Transaction tx(db_.get());
+    upsertAssetUnlocked(db_.get(), record);
+    tx.commit();
+}
+
+void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& record) {
     if (record.sourceNodeId) {
-        auto node = prepare(db_.get(),
+        auto node = prepare(db,
                             "INSERT INTO source_node(source_node_id,source_kind,host_project_id,canvas_id,episode_id,origin_id,alias,shot_index) "
                             "VALUES(?,?,NULL,?,?,NULL,?,?) ON CONFLICT(source_node_id) DO UPDATE SET alias=excluded.alias, "
                             "episode_id=excluded.episode_id, canvas_id=excluded.canvas_id, shot_index=excluded.shot_index");
@@ -711,7 +826,7 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
         bindText(node.get(), 5, record.alias);
         if (record.shotIndex) bindInt64(node.get(), 6, *record.shotIndex);
         else sqlite3_bind_null(node.get(), 6);
-        check(sqlite3_step(node.get()), db_.get(), "source_node");
+        check(sqlite3_step(node.get()), db, "source_node");
     }
     AssetVersionRecord rec = record;
     if (rec.mediaObjectId && rec.originalPath && rec.originalPath->size()) {
@@ -723,18 +838,21 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
     }
     if (rec.mediaObjectId) {
         const auto sha = rec.sha256.value_or("unknown");
-        auto media = prepare(db_.get(),
+        const int collected = (rec.relativePath && !rec.relativePath->empty()) ? 1 : 0;
+        auto media = prepare(db,
                              "INSERT INTO media_object(media_object_id,sha256,byte_size,relative_path,original_path,collected,available) "
-                             "VALUES(?,?,?,?,?,0,1) ON CONFLICT(media_object_id) DO UPDATE SET sha256=excluded.sha256, "
-                             "byte_size=excluded.byte_size, relative_path=excluded.relative_path, original_path=excluded.original_path");
+                             "VALUES(?,?,?,?,?,?,1) ON CONFLICT(media_object_id) DO UPDATE SET sha256=excluded.sha256, "
+                             "byte_size=excluded.byte_size, relative_path=excluded.relative_path, original_path=excluded.original_path, "
+                             "collected=excluded.collected, available=1");
         bindText(media.get(), 1, *rec.mediaObjectId);
         bindText(media.get(), 2, sha);
         bindInt64(media.get(), 3, rec.byteSize.value_or(0));
         bindTextOrNull(media.get(), 4, rec.relativePath);
         bindTextOrNull(media.get(), 5, rec.originalPath);
-        check(sqlite3_step(media.get()), db_.get(), "media_object");
+        bindInt64(media.get(), 6, collected);
+        check(sqlite3_step(media.get()), db, "media_object");
     }
-    auto stmt = prepare(db_.get(),
+    auto stmt = prepare(db,
                         "INSERT INTO asset_version(asset_version_id,source_node_id,alias,is_current,duration_ticks,time_base_num,"
                         "time_base_den,width,height,media_object_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(asset_version_id) DO UPDATE SET alias=excluded.alias, is_current=excluded.is_current, "
@@ -752,9 +870,9 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
     else sqlite3_bind_null(stmt.get(), 9);
     bindTextOrNull(stmt.get(), 10, record.mediaObjectId);
     bindText(stmt.get(), 11, nowIso());
-    check(sqlite3_step(stmt.get()), db_.get(), "asset_version");
+    check(sqlite3_step(stmt.get()), db, "asset_version");
     if (record.keywords || record.mood || record.characters || record.intent || record.prompt) {
-        auto intent = prepare(db_.get(),
+        auto intent = prepare(db,
                               "INSERT OR REPLACE INTO intent(intent_id,asset_version_id,revision,author_kind,author,created_at,keywords,mood,"
                               "characters,synopsis,editor_notes) VALUES(?,?,1,'import',NULL,?,?,?,?,?,?)");
         bindText(intent.get(), 1, "intent-" + record.assetVersionId);
@@ -765,19 +883,18 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
         bindTextOrNull(intent.get(), 6, record.characters);
         bindTextOrNull(intent.get(), 7, record.intent);
         bindTextOrNull(intent.get(), 8, record.prompt);
-        check(sqlite3_step(intent.get()), db_.get(), "intent");
+        check(sqlite3_step(intent.get()), db, "intent");
     }
     if (record.prompt) {
-        auto gen = prepare(db_.get(),
+        auto gen = prepare(db,
                            "INSERT OR REPLACE INTO generation(generation_id,asset_version_id,prompt,created_at) VALUES(?,?,?,?)");
         bindText(gen.get(), 1, "gen-" + record.assetVersionId);
         bindText(gen.get(), 2, record.assetVersionId);
         bindText(gen.get(), 3, *record.prompt);
         bindText(gen.get(), 4, nowIso());
-        check(sqlite3_step(gen.get()), db_.get(), "generation");
+        check(sqlite3_step(gen.get()), db, "generation");
     }
-    indexAssetLocked(db_.get(), record);
-    tx.commit();
+    indexAssetLocked(db, record);
 }
 
 std::optional<AssetVersionRecord> ProjectStore::getAsset(const Id& assetVersionId) const {

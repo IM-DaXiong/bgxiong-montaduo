@@ -3,6 +3,8 @@
 #include "project/ProjectStore.h"
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <unordered_map>
 
 namespace montaduo::application {
@@ -15,9 +17,21 @@ public:
     const project::ProjectStore& store() const { return store_; }
     const Id& projectId() const { return store_.projectId(); }
     const std::filesystem::path& root() const { return store_.root(); }
+    void clearRunBinding() {
+        boundSequenceId_.reset();
+        boundRunId_.reset();
+    }
+    void bindRun(const std::string& sequenceId, const std::string& runId) {
+        boundSequenceId_ = sequenceId;
+        boundRunId_ = runId;
+    }
+    const std::optional<std::string>& boundSequenceId() const { return boundSequenceId_; }
+    const std::optional<std::string>& boundRunId() const { return boundRunId_; }
 
 private:
     project::ProjectStore store_;
+    std::optional<std::string> boundSequenceId_;
+    std::optional<std::string> boundRunId_;
 };
 
 class SessionRegistry {

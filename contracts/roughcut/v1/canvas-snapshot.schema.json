@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "montaduo://contracts/roughcut/v1/canvas-snapshot.schema.json",
+  "title": "CanvasImportSnapshot",
+  "description": "Import body. Story pages use sources.schema.json. A partial page must not set refreshCurrent.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["versions"],
+  "properties": {
+    "schemaVersion": { "type": "integer" },
+    "projectId": { "type": "string" },
+    "name": { "type": "string" },
+    "canvasKind": { "type": "string" },
+    "canvasId": { "type": "string" },
+    "episodeId": { "type": ["string", "null"] },
+    "snapshotId": { "type": "string" },
+    "partial": { "type": "boolean" },
+    "page": { "type": ["integer", "null"] },
+    "nextPageToken": { "type": ["string", "null"] },
+    "versions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["assetVersionId"],
+        "properties": {
+          "assetVersionId": { "type": "string" },
+          "sourceNodeId": { "type": "string" },
+          "nodeId": { "type": "string" },
+          "alias": { "type": "string" },
+          "isCurrent": { "type": "boolean" },
+          "mediaPath": { "type": "string" },
+          "mediaRef": { "type": "string" },
+          "timeBase": { "type": ["object", "null"] },
+          "unavailableReason": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "unavailable": { "type": "array" }
+  }
+}

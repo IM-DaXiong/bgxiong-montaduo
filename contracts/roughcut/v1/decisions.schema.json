@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "montaduo://contracts/roughcut/v1/decisions.schema.json",
+  "title": "RoughCutDecisions",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decisions"],
+  "properties": {
+    "planTargetSeconds": { "type": ["number", "null"] },
+    "audioIntent": { "type": ["string", "null"] },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["decisionId", "assetVersionId", "sourceInPts", "sourceOutPts", "timeBase", "order"],
+        "properties": {
+          "decisionId": { "type": "string" },
+          "assetVersionId": { "type": "string" },
+          "sourceInPts": { "type": "integer" },
+          "sourceOutPts": { "type": "integer" },
+          "timeBase": {
+            "type": "object",
+            "required": ["num", "den"],
+            "properties": { "num": { "type": "integer" }, "den": { "type": "integer" } }
+          },
+          "order": { "type": "integer", "minimum": 0 },
+          "evidence": { "type": ["object", "null"] },
+          "reason": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

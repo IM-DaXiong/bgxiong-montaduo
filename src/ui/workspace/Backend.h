@@ -1,5 +1,6 @@
 #pragma once
 #include "application/Session.h"
+#include "AgentRunMonitor.h"
 #include "project/ProjectStore.h"
 #include <QImage>
 #include <QJsonObject>
@@ -8,6 +9,7 @@
 #include <QTimer>
 #include <QTemporaryDir>
 #include <QVariant>
+#include <QSettings>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -49,6 +51,14 @@ class Backend : public QObject {
     Q_PROPERTY(bool canvasLinked READ canvasLinked NOTIFY canvasWorkflowChanged)
     Q_PROPERTY(bool canvasBusy READ canvasBusy NOTIFY canvasWorkflowChanged)
     Q_PROPERTY(bool canSaveCanvas READ canSaveCanvas NOTIFY projectChanged)
+    Q_PROPERTY(QVariantList recentProjects READ recentProjects NOTIFY recentProjectsChanged)
+    Q_PROPERTY(bool agentRunActive READ agentRunActive NOTIFY agentRunChanged)
+    Q_PROPERTY(QString agentRunId READ agentRunId NOTIFY agentRunChanged)
+    Q_PROPERTY(QString agentRunStatus READ agentRunStatus NOTIFY agentRunChanged)
+    Q_PROPERTY(QString agentRunPhase READ agentRunPhase NOTIFY agentRunChanged)
+    Q_PROPERTY(QString agentRunStep READ agentRunStep NOTIFY agentRunChanged)
+    Q_PROPERTY(bool agentFollowLive READ agentFollowLive WRITE setAgentFollowLive NOTIFY agentFollowLiveChanged)
+    Q_PROPERTY(qint64 agentRunRevision READ agentRunRevision NOTIFY agentRunChanged)
 public:
     explicit Backend(QObject* parent = nullptr);
     QString projectPath() const;
@@ -79,6 +89,13 @@ public:
     Q_INVOKABLE bool openProject(const QString& path);
     Q_INVOKABLE bool createProjectPrompt(const QString& fallbackPath = {});
     Q_INVOKABLE bool openProjectPrompt(const QString& fallbackPath = {});
+    Q_INVOKABLE bool openRecentProject(const QString& path);
+    Q_INVOKABLE void removeRecentProject(const QString& path);
+    Q_INVOKABLE void refreshRecentProjects();
+    Q_INVOKABLE void rememberRecentIfEligible(const QString& path);
+    QVariantList recentProjects() const { return recentProjects_; }
+    void setSettingsFileForTest(const QString& path);
+    void setRememberRecentEnabled(bool enabled) { rememberRecentEnabled_ = enabled; }
     Q_INVOKABLE QString search(const QString& text) const;
     Q_INVOKABLE bool undo();
     Q_INVOKABLE bool redo();
@@ -141,6 +158,8 @@ public:
     bool canvasBusy() const { return !canvasRequest_.isEmpty() || canvasJob_; }
     bool canSaveCanvas() const;
     Q_INVOKABLE void syncCanvas();
+    Q_INVOKABLE QString syncDiagJson() const;
+    void resetSyncDiagCounters();
     Q_INVOKABLE void saveCanvas();
     Q_INVOKABLE bool requestCanvasClose();
     Q_INVOKABLE void resolveCanvasChange(const QString& action);
@@ -170,6 +189,18 @@ public:
     Q_INVOKABLE bool reloadSkin();
     Q_INVOKABLE QString lastAuditionJson() const;
     Q_INVOKABLE bool auditionSpeakers(int milliseconds = 180);
+    bool agentRunActive() const;
+    QString agentRunId() const;
+    QString agentRunStatus() const;
+    QString agentRunPhase() const;
+    QString agentRunStep() const;
+    bool agentFollowLive() const;
+    qint64 agentRunRevision() const;
+    Q_INVOKABLE void setAgentFollowLive(bool on);
+    Q_INVOKABLE bool stopAgentRun();
+    Q_INVOKABLE QString checkProgramUpdateJson(const QString& latestJson, const QString& currentVersion = QStringLiteral("0.0.0"));
+    Q_INVOKABLE QString updateStatusJson(const QString& argsJson);
+    Q_INVOKABLE QString planRulePackSwitchJson(const QString& activeJson, const QString& incomingJson, bool compileOk);
     bool grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm);
 
 signals:
@@ -184,8 +215,11 @@ signals:
     void skinChanged();
     void importRequested();
     void canvasWorkflowChanged();
-    void confirmCanvasChange(const QString& name, bool closing);
+    void confirmCanvasChange(const QString& name, const QString& purpose);
     void canvasCloseApproved();
+    void recentProjectsChanged();
+    void agentRunChanged();
+    void agentFollowLiveChanged();
 
 private:
     void activateProject(std::shared_ptr<montaduo::application::Session> next);
@@ -207,10 +241,37 @@ private:
     void readCanvasReply();
     void acceptCanvasSnapshot(const QJsonObject& snapshot);
     void switchToPendingCanvas();
+    enum class SwitchPurpose { None, Close, Sync, OpenDir, CreateDir };
+    struct PendingSwitch {
+        SwitchPurpose purpose{SwitchPurpose::None};
+        QString targetPath;
+        QString sourceRoot;
+        quint64 serial{0};
+        bool rememberRecent{false};
+        bool savingContinuation{false};
+    };
+    bool beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker);
+    bool preflightDirectory(SwitchPurpose purpose, const QString& path, QString* error) const;
+    bool switchBlockedByBusy(QString* reason) const;
+    void askLeaveCanvasOrContinue();
+    void continuePendingSwitch();
+    bool commitIndependentDirectory();
+    void clearCanvasBindingKeepBridge();
+    void clearPendingSwitch();
+    void rememberRecentProject(const QString& path);
+    void loadRecentProjects();
+    QString normalizeProjectDir(const QString& path) const;
+    bool sameProjectDir(const QString& a, const QString& b) const;
+    bool isInternalManagedPath(const QString& path) const;
+    bool isCanvasScratchSession() const;
+    QString mapProjectError(const QString& detail) const;
+    QSettings appSettings() const;
     void finishCanvasChange();
     bool canvasDirty() const;
     QTemporaryDir canvasScratch_;
     std::shared_ptr<montaduo::application::Session> session_;
+    AgentRunMonitor agentMonitor_;
+    QTimer agentPoll_;
     QString canvasBridge_;
     QString canvasRequest_;
     QString liveCanvasId_;
@@ -222,7 +283,21 @@ private:
     int canvasMediaEdits_{0};
     int savedCanvasMediaEdits_{0};
     bool canvasJob_{false};
-    bool canvasClosePending_{false};
+    QString appliedContentFingerprint_;
+    int syncImportCalls_{0};
+    int syncMediaCopyFiles_{0};
+    qint64 syncMediaCopyBytes_{0};
+    int syncRebuildCalls_{0};
+    int syncHotHits_{0};
+    int syncColdHits_{0};
+    int syncFullSyncs_{0};
+    quint64 syncJobSerial_{0};
+    quint64 syncJobExpected_{0};
+    PendingSwitch pendingSwitch_;
+    quint64 switchSerial_{0};
+    QVariantList recentProjects_;
+    QString settingsFileOverride_;
+    bool rememberRecentEnabled_{true};
     QString status_{"未打开"};
     bool playing_{false};
     int playhead_{0};

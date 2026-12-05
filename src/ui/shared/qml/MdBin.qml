@@ -1,4 +1,4 @@
-import QtQuick
+﻿import QtQuick
 import QtQuick.Window
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -8,8 +8,8 @@ Rectangle {
     id: root
     objectName: "mediaBin"
     color: backend.displaySkin.bgRaised
-    border.color: backend.displaySkin.border
-    border.width: 0
+    border.color: (backend.agentRunActive && backend.agentFollowLive) ? backend.displaySkin.accentFill : backend.displaySkin.border
+    border.width: (backend.agentRunActive && backend.agentFollowLive) ? 2 : 0
     property string scope: "current"
     property string viewMode: "list"
     property var hits: []

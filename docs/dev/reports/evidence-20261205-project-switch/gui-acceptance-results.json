@@ -1,0 +1,37 @@
+[
+  {
+    "case": "V01-enabled",
+    "result": "FAIL",
+    "detail": "menu"
+  },
+  {
+    "case": "V02-import",
+    "result": "FAIL",
+    "detail": "no import dlg"
+  },
+  {
+    "case": "V02-confirm-shown",
+    "result": "FAIL",
+    "detail": "title=MontaDuo 剪辑台 — 临时工程"
+  },
+  {
+    "case": "V02-save-fail",
+    "result": "NOT_RUN",
+    "detail": "未稳妥伪造保存失败"
+  },
+  {
+    "case": "V04-busy-sync",
+    "result": "PASS",
+    "detail": "同步进行中打开工程未弹出文件夹框（隔离）"
+  },
+  {
+    "case": "V04-roughcut",
+    "result": "NOT_RUN",
+    "detail": "未安全造活动粗剪"
+  },
+  {
+    "case": "V03-host-sync",
+    "result": "NOT_RUN",
+    "detail": "无隔离宿主；不碰官方桥/正式会话"
+  }
+]

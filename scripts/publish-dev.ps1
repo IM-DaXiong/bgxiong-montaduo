@@ -14,6 +14,35 @@ $generations = Join-Path $root '.builds'
 
 $lock = [IO.File]::Open((Join-Path $root '.publish.lock'), 'OpenOrCreate', 'Write', 'None')
 try {
+    $register = Join-Path $repo 'scripts/register-mcp.ps1'
+    $pointer = Join-Path $root 'current.txt'
+    $connectManifest = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\MontaDuo\mcp-connect\mcp.json'
+    if ((Test-Path -LiteralPath $register) -and (Test-Path -LiteralPath $pointer) -and (Test-Path -LiteralPath $connectManifest)) {
+        $pointedGeneration = (Get-Content -LiteralPath $pointer -Encoding UTF8 | Select-Object -First 1).Trim()
+        $pointedExe = Join-Path $root (Join-Path '.builds' (Join-Path $pointedGeneration 'montaduo-mcp.exe'))
+        if (Test-Path -LiteralPath $pointedExe) {
+            $registered = $null
+            try {
+                $registered = [string]((Get-Content -LiteralPath $connectManifest -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers.'bgxiong-montaduo'.command)
+            } catch {
+                $registered = $null
+            }
+            $pointedFull = (Get-Item -LiteralPath $pointedExe).FullName
+            if ($registered -and ($registered -ne $pointedFull)) {
+                Write-Output 'INCONSISTENT pointer and MCP registration. Checking the pointer payload before repair.'
+                $pointerOk = $true
+                try {
+                    & $register -PackageRoot (Split-Path -Parent $pointedExe) -ProbeOnly | Out-Host
+                } catch {
+                    $pointerOk = $false
+                    Write-Output ('Pointer payload is not a full rough-cut package. Registration left unchanged until the new candidate passes probe. ' + $_.Exception.Message)
+                }
+                if ($pointerOk) {
+                    & $register -PackageRoot (Split-Path -Parent $pointedExe) | Out-Host
+                }
+            }
+        }
+    }
     $generation = [Guid]::NewGuid().ToString('N')
     $payload = (New-Item -ItemType Directory -Path (Join-Path $generations $generation)).FullName
     $cache = Get-Content -LiteralPath (Join-Path $Build 'CMakeCache.txt')
@@ -61,10 +90,28 @@ try {
     $launcher = Get-Item -LiteralPath (Join-Path $repo 'bgxiong-montaduo-启动.cmd')
     Copy-Item -LiteralPath $launcher.FullName -Destination $root -Force
 
-    $pointer = Join-Path $root 'current.txt'
+    $previousPointer = $null
+    if (Test-Path -LiteralPath $pointer) {
+        $previousPointer = [IO.File]::ReadAllText($pointer)
+    }
+    if (Test-Path -LiteralPath $register) {
+        & $register -PackageRoot $payload -ProbeOnly | Out-Host
+    }
     $temporary = Join-Path $root ('.current-' + $generation)
     [IO.File]::WriteAllText($temporary, $generation + [Environment]::NewLine)
-    [IO.File]::Move($temporary, $pointer, $true)
+    try {
+        [IO.File]::Move($temporary, $pointer, $true)
+        if (Test-Path -LiteralPath $register) {
+            & $register -PackageRoot $payload | Out-Host
+        }
+    } catch {
+        if ($null -ne $previousPointer) {
+            [IO.File]::WriteAllText($pointer, $previousPointer)
+        } elseif (Test-Path -LiteralPath $pointer) {
+            Remove-Item -LiteralPath $pointer -Force
+        }
+        throw
+    }
     Write-Output "Published MontaDuo $commit ($($receipt.executableSha256)): $exe"
 } finally {
     $lock.Dispose()

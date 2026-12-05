@@ -1,4 +1,8 @@
 #include "Backend.h"
+#include "CanvasSyncCache.h"
+#include <nlohmann/json.hpp>
+#include "application/ProgramUpdate.h"
+#include "application/RulePackUpdate.h"
 #include "domain/IntMath.h"
 #include "domain/Model.h"
 #include "domain/Commands.h"
@@ -24,7 +28,6 @@
 #include <QPainter>
 #include <QCryptographicHash>
 #include <QJsonObject>
-#include <QJsonDocument>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QSettings>
@@ -100,6 +103,21 @@ static std::vector<montaduo::Clip> linkGroupCopies(const montaduo::Sequence& seq
 }
 
 Backend::Backend(QObject* parent) : QObject(parent) {
+    agentPoll_.setInterval(200);
+    connect(&agentPoll_, &QTimer::timeout, this, [this]() { agentMonitor_.poll(); });
+    connect(&agentMonitor_, &AgentRunMonitor::changed, this, [this]() { emit agentRunChanged(); });
+    connect(&agentMonitor_, &AgentRunMonitor::followLiveChanged, this, [this]() { emit agentFollowLiveChanged(); });
+    connect(&agentMonitor_, &AgentRunMonitor::committedRevision, this, [this](qint64) {
+        if (!session_) return;
+        if (agentMonitor_.followLive()) {
+            refresh(QStringLiteral("智能体已落剪"));
+            emit projectChanged();
+            rebuildEngine();
+        } else {
+            refresh(QStringLiteral("智能体已落剪（实时反馈关闭）"));
+        }
+    });
+    agentPoll_.start();
     playTimer_.setInterval(1000 / 24);
     connect(&playTimer_, &QTimer::timeout, this, [this]() {
         const int dir = shuttleRate_ >= 0 ? 1 : -1;
@@ -107,6 +125,7 @@ Backend::Backend(QObject* parent) : QObject(parent) {
     });
     loadActionCatalog();
     loadSkinFromStores();
+    loadRecentProjects();
     const auto hostSkin = qEnvironmentVariable("MONTADUO_HOST_SKIN");
     if (!hostSkin.isEmpty()) {
         refreshHostSkin(hostSkin);
@@ -348,7 +367,22 @@ void Backend::activateProject(std::shared_ptr<montaduo::application::Session> ne
 
     pause();
     session_ = std::move(next);
+    agentMonitor_.setSession(session_);
     canvasName_ = name;
+    {
+        const auto root = QString::fromStdString(montaduo::pathToUtf8(session_->root()));
+        const bool scratch = canvasScratch_.isValid() && (
+            root.startsWith(canvasScratch_.path() + "/") || root.startsWith(canvasScratch_.path() + "\\")
+            || QDir(root) == QDir(canvasScratch_.path()));
+        if (!scratch && !canvasProject) {
+            liveCanvasId_.clear();
+            liveCanvasName_.clear();
+            savedCanvasRevision_ = -1;
+            savedCanvasMediaEdits_ = 0;
+            canvasMediaEdits_ = 0;
+            pendingCanvas_ = {};
+        }
+    }
     playhead_ = sourcePlayhead_ = markIn_ = markOut_ = 0;
     selectedClipId_ = clipId;
     selectedAssetId_ = assetId;
@@ -368,7 +402,7 @@ bool Backend::createProject(const QString& path, const QString& id, const QStrin
             montaduo::pathFromUtf8(path.toStdString()), id.toStdString(), name.toStdString(), montaduo::Rational{24, 1}));
         return true;
     } catch (const std::exception& ex) {
-        refresh(QString::fromUtf8(ex.what()));
+        refresh(mapProjectError(QString::fromUtf8(ex.what())));
         return false;
     }
 }
@@ -377,10 +411,16 @@ bool Backend::openProject(const QString& path) {
     try {
         activateProject(montaduo::application::SessionRegistry::instance().openExisting(
             montaduo::pathFromUtf8(path.toStdString())));
-        ensureBinThumbs();
+        try {
+            ensureBinThumbs();
+        } catch (const std::exception& thumbEx) {
+            refresh(QStringLiteral("工程已打开，缩略图刷新失败：%1").arg(QString::fromUtf8(thumbEx.what())));
+            emit projectChanged();
+            return true;
+        }
         return true;
     } catch (const std::exception& ex) {
-        refresh(QString::fromUtf8(ex.what()));
+        refresh(mapProjectError(QString::fromUtf8(ex.what())));
         return false;
     }
 }
@@ -1522,8 +1562,45 @@ bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, c
 
 
 #ifdef _WIN32
+// Prefer a visible top-level HWND so IFileDialog/GetOpenFileName stay owned by the
+// MontaDuo window. Show(nullptr) can place the modal picker behind frameless /
+// high-DPI windows and leave the UI thread frozen until that invisible dialog ends.
+static QWindow* nativeDialogOwnerWindow()
+{
+    // Prefer the MontaDuo main window. focusWindow() is often the popup Menu that
+    // is closing as the action runs; owning IFileDialog to that HWND leaves a
+    // modal picker stranded after the menu destroys itself (invisible freeze).
+    QWindow* best = nullptr;
+    QWindow* titled = nullptr;
+    for (auto* w : QGuiApplication::topLevelWindows()) {
+        if (!w || !w->isVisible() || w->visibility() == QWindow::Minimized) continue;
+        // Skip transient popups / menus: they are small or lack the app title.
+        if (w->flags().testFlag(Qt::Popup) || w->flags().testFlag(Qt::ToolTip))
+            continue;
+        if (w->title().contains(QString::fromUtf8("剪辑台"))) {
+            titled = w;
+            break;
+        }
+        if (!best || (w->width() * w->height() > best->width() * best->height()))
+            best = w;
+    }
+    if (titled) return titled;
+    if (best) return best;
+    if (auto* focused = QGuiApplication::focusWindow()) {
+        if (focused->isVisible() && focused->visibility() != QWindow::Minimized
+            && !focused->flags().testFlag(Qt::Popup))
+            return focused;
+    }
+    return nullptr;
+}
 
-#ifdef _WIN32
+static HWND nativeDialogOwnerHwnd()
+{
+    if (auto* w = nativeDialogOwnerWindow())
+        return reinterpret_cast<HWND>(w->winId());
+    return nullptr;
+}
+
 static QString nativePickFolder(const wchar_t* title)
 {
     IFileDialog* dlg = nullptr;
@@ -1533,7 +1610,8 @@ static QString nativePickFolder(const wchar_t* title)
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
     if (title) dlg->SetTitle(title);
-    const HRESULT shown = dlg->Show(nullptr);
+    const HWND owner = nativeDialogOwnerHwnd();
+    const HRESULT shown = dlg->Show(owner);
     QString out;
     if (SUCCEEDED(shown)) {
         IShellItem* item = nullptr;
@@ -1547,24 +1625,28 @@ static QString nativePickFolder(const wchar_t* title)
         }
     }
     dlg->Release();
+    if (owner)
+        SetForegroundWindow(owner);
     return out;
 }
-#else
-static QString nativePickFolder(const wchar_t*) { return {}; }
-#endif
 
 static QStringList nativeOpenMediaFiles()
 {
     std::wstring buf(32768, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = nativeDialogOwnerHwnd();
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.lpstrFilter = L"Media files\0*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi;*.wav;*.mp3;*.aac;*.flac;*.m4a;*.jpg;*.jpeg;*.png;*.json\0All files\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
     ofn.lpstrTitle = L"\u5bfc\u5165\u7d20\u6750";
-    if (!GetOpenFileNameW(&ofn)) return {};
+    if (!GetOpenFileNameW(&ofn)) {
+        if (ofn.hwndOwner)
+            SetForegroundWindow(ofn.hwndOwner);
+        return {};
+    }
     QStringList out;
     const wchar_t* p = buf.c_str();
     const QString first = QString::fromWCharArray(p);
@@ -1579,34 +1661,448 @@ static QStringList nativeOpenMediaFiles()
             p += name.size() + 1;
         }
     }
+    if (ofn.hwndOwner)
+        SetForegroundWindow(ofn.hwndOwner);
     return out;
 }
 #else
+static QString nativePickFolder(const wchar_t*) { return {}; }
 static QStringList nativeOpenMediaFiles() { return {}; }
 #endif
 
 
-bool Backend::createProjectPrompt(const QString& fallbackPath)
-{
-    QString path = nativePickFolder(L"\u65b0\u5efa\u5de5\u7a0b\u76ee\u5f55");
-    if (path.isEmpty()) path = fallbackPath;
-    if (path.isEmpty()) {
-        refresh("Choose a folder for the new project");
+// --- project switch / recent helpers (PLAN 20261205T164433) ---
+static QString g_settingsFileOverride;
+
+QSettings Backend::appSettings() const {
+    if (!settingsFileOverride_.isEmpty())
+        return QSettings(settingsFileOverride_, QSettings::IniFormat);
+    if (!g_settingsFileOverride.isEmpty())
+        return QSettings(g_settingsFileOverride, QSettings::IniFormat);
+    return QSettings(QStringLiteral("BGXiong"), QStringLiteral("MontaDuo"));
+}
+
+void Backend::setSettingsFileForTest(const QString& path) {
+    settingsFileOverride_ = path;
+    g_settingsFileOverride = path;
+    loadRecentProjects();
+}
+
+QString Backend::normalizeProjectDir(const QString& path) const {
+    if (path.trimmed().isEmpty()) return {};
+    QFileInfo info(path);
+    QString abs = info.exists() ? info.canonicalFilePath() : QFileInfo(QDir::cleanPath(path)).absoluteFilePath();
+    if (abs.isEmpty()) abs = QDir::cleanPath(path);
+#ifdef Q_OS_WIN
+    abs.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    // Drop long-path prefix for stable compare while keeping usable path elsewhere.
+    if (abs.startsWith(QStringLiteral("\\\\?\\UNC\\"), Qt::CaseInsensitive))
+        abs = QStringLiteral("\\\\") + abs.mid(8);
+    else if (abs.startsWith(QStringLiteral("\\\\?\\"), Qt::CaseInsensitive))
+        abs = abs.mid(4);
+#endif
+    while (abs.size() > 3 && (abs.endsWith(QLatin1Char('\\')) || abs.endsWith(QLatin1Char('/'))))
+        abs.chop(1);
+    return abs;
+}
+
+bool Backend::sameProjectDir(const QString& a, const QString& b) const {
+    const auto na = normalizeProjectDir(a);
+    const auto nb = normalizeProjectDir(b);
+    if (na.isEmpty() || nb.isEmpty()) return false;
+#ifdef Q_OS_WIN
+    return QString::compare(na, nb, Qt::CaseInsensitive) == 0;
+#else
+    return na == nb;
+#endif
+}
+
+bool Backend::isCanvasScratchSession() const {
+    if (!session_ || !canvasScratch_.isValid()) return false;
+    const auto root = normalizeProjectDir(projectPath());
+    const auto scratch = normalizeProjectDir(canvasScratch_.path());
+    if (root.isEmpty() || scratch.isEmpty()) return false;
+#ifdef Q_OS_WIN
+    return root.startsWith(scratch + QLatin1Char('\\'), Qt::CaseInsensitive)
+        || root.startsWith(scratch + QLatin1Char('/'), Qt::CaseInsensitive)
+        || sameProjectDir(root, scratch);
+#else
+    return root.startsWith(scratch + QLatin1Char('/')) || sameProjectDir(root, scratch);
+#endif
+}
+
+bool Backend::isInternalManagedPath(const QString& path) const {
+    const auto norm = normalizeProjectDir(path);
+    if (norm.isEmpty()) return false;
+    QStringList roots;
+    if (canvasScratch_.isValid()) roots << canvasScratch_.path();
+    const auto storage = canvasProjectsPath();
+    if (!storage.isEmpty()) roots << storage;
+    const auto saves = storage.isEmpty() ? QString() : QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath(QStringLiteral("canvas-saves"));
+    if (!saves.isEmpty()) roots << saves;
+    const auto syncCache = montaduo::canvas_sync::cacheRootPath();
+    if (!syncCache.isEmpty()) roots << syncCache;
+    for (const auto& rootRaw : roots) {
+        const auto root = normalizeProjectDir(rootRaw);
+        if (root.isEmpty()) continue;
+        if (sameProjectDir(norm, root)) return true;
+#ifdef Q_OS_WIN
+        const QChar sep = QLatin1Char('\\');
+        if (norm.startsWith(root + sep, Qt::CaseInsensitive)) return true;
+#else
+        if (norm.startsWith(root + QLatin1Char('/'))) return true;
+#endif
+    }
+    return false;
+}
+
+QString Backend::mapProjectError(const QString& detail) const {
+    const auto d = detail.toLower();
+    if (d.contains("missing project.montaduo"))
+        return QStringLiteral("所选目录不是剪辑工程（缺少 project.montaduo）。请选择含工程库的文件夹，或改用「新建工程」。");
+    if (d.contains("refusing to overwrite") || d.contains("already in progress"))
+        return QStringLiteral("该目录已有工程库，不能覆盖。请另选空目录，或改用「打开工程」。");
+    if (d.contains("unsupported schema_version"))
+        return QStringLiteral("工程库版本较新，当前剪辑台无法打开。请升级软件后再试。");
+    if (d.contains("project table is empty") || d.contains("database disk image is malformed") || d.contains("file is not a database") || d.contains("sqlite"))
+        return QStringLiteral("工程库损坏或无法读取。原文件未改动，请检查磁盘或从备份恢复。");
+    if (d.contains("permission") || d.contains("access") || d.contains("denied") || d.contains("read-only") || d.contains("readonly"))
+        return QStringLiteral("没有权限访问该工程目录。请检查磁盘是否只读或需要授权。");
+    if (d.contains("project already open"))
+        return QStringLiteral("该工程已在其他会话中打开。请先关闭另一窗口，或选择其他目录。");
+    if (detail.trimmed().isEmpty())
+        return QStringLiteral("无法打开工程。");
+    return QStringLiteral("无法打开工程：%1").arg(detail);
+}
+
+void Backend::clearPendingSwitch() {
+    pendingSwitch_ = {};
+}
+
+void Backend::clearCanvasBindingKeepBridge() {
+    liveCanvasId_.clear();
+    appliedContentFingerprint_.clear();
+    liveCanvasName_.clear();
+    canvasName_ = QStringLiteral("未选画布");
+    savedCanvasRevision_ = -1;
+    savedCanvasMediaEdits_ = canvasMediaEdits_ = 0;
+    pendingCanvas_ = {};
+}
+
+void Backend::loadRecentProjects() {
+    QVariantList rows;
+    auto settings = appSettings();
+    const auto paths = settings.value(QStringLiteral("recentProjects")).toStringList();
+    const auto current = normalizeProjectDir(projectPath());
+    QMap<QString, int> nameCounts;
+    for (const auto& raw : paths) {
+        const auto base = QFileInfo(raw).fileName();
+        nameCounts[base] = nameCounts.value(base) + 1;
+    }
+    for (const auto& raw : paths) {
+        const auto norm = normalizeProjectDir(raw);
+        if (norm.isEmpty()) continue;
+        QVariantMap row;
+        row.insert(QStringLiteral("path"), norm);
+        const auto base = QFileInfo(norm).fileName();
+        QString label = base.isEmpty() ? norm : base;
+        if (nameCounts.value(base) > 1) {
+            const auto parent = QFileInfo(norm).dir().dirName();
+            if (!parent.isEmpty() && parent != QStringLiteral(".") && parent != QStringLiteral("/"))
+                label = parent + QStringLiteral(" / ") + base;
+            else
+                label = norm;
+        }
+        row.insert(QStringLiteral("label"), label);
+        row.insert(QStringLiteral("current"), !current.isEmpty() && sameProjectDir(norm, current));
+        row.insert(QStringLiteral("missing"), !QFileInfo::exists(QDir(norm).filePath(QStringLiteral("project.montaduo"))));
+        rows.push_back(row);
+    }
+    if (rows != recentProjects_) {
+        recentProjects_ = rows;
+        emit recentProjectsChanged();
+    } else {
+        recentProjects_ = rows;
+        emit recentProjectsChanged();
+    }
+}
+
+void Backend::refreshRecentProjects() { loadRecentProjects(); }
+
+void Backend::rememberRecentIfEligible(const QString& path) {
+    rememberRecentProject(path);
+}
+
+void Backend::rememberRecentProject(const QString& path) {
+    if (!rememberRecentEnabled_) return;
+    const auto norm = normalizeProjectDir(path);
+    if (norm.isEmpty() || isInternalManagedPath(norm)) return;
+    if (!QFileInfo::exists(QDir(norm).filePath(QStringLiteral("project.montaduo")))) return;
+
+    const auto lockDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    QDir().mkpath(lockDir);
+    QLockFile lock(QDir(lockDir.isEmpty() ? QDir::tempPath() : lockDir).filePath(QStringLiteral("recent-projects.lock")));
+    if (!lock.tryLock(2000)) {
+        refresh(QStringLiteral("最近工程列表正忙，工程已打开但未能更新列表"));
+        loadRecentProjects();
+        return;
+    }
+    auto settings = appSettings();
+    auto list = settings.value(QStringLiteral("recentProjects")).toStringList();
+    QStringList next;
+    next << norm;
+    for (const auto& item : list) {
+        const auto n = normalizeProjectDir(item);
+        if (n.isEmpty() || sameProjectDir(n, norm)) continue;
+        next << n;
+        if (next.size() >= 10) break;
+    }
+    settings.setValue(QStringLiteral("recentProjects"), next);
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        refresh(QStringLiteral("最近工程列表写入失败，工程已打开"));
+    loadRecentProjects();
+}
+
+void Backend::removeRecentProject(const QString& path) {
+    const auto norm = normalizeProjectDir(path);
+    const auto lockDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    QDir().mkpath(lockDir);
+    QLockFile lock(QDir(lockDir.isEmpty() ? QDir::tempPath() : lockDir).filePath(QStringLiteral("recent-projects.lock")));
+    if (!lock.tryLock(2000)) {
+        refresh(QStringLiteral("最近工程列表正忙，请稍后重试移除"));
+        return;
+    }
+    auto settings = appSettings();
+    auto list = settings.value(QStringLiteral("recentProjects")).toStringList();
+    QStringList next;
+    for (const auto& item : list) {
+        const auto n = normalizeProjectDir(item);
+        if (n.isEmpty() || sameProjectDir(n, norm)) continue;
+        next << n;
+    }
+    settings.setValue(QStringLiteral("recentProjects"), next);
+    settings.sync();
+    loadRecentProjects();
+    refresh(QStringLiteral("已从最近工程移除"));
+}
+
+bool Backend::switchBlockedByBusy(QString* reason) const {
+    if (canvasBusy() || !pendingCanvas_.isEmpty()) {
+        if (reason) *reason = QStringLiteral("正在同步或保存，请稍候再切换工程");
+        return true;
+    }
+    if (agentRunActive()) {
+        if (reason) *reason = QStringLiteral("粗剪仍在进行，请先在原工程终止后再切换");
+        return true;
+    }
+    return false;
+}
+
+bool Backend::preflightDirectory(SwitchPurpose purpose, const QString& path, QString* error) const {
+    const auto norm = normalizeProjectDir(path);
+    if (norm.isEmpty()) {
+        if (error) *error = QStringLiteral("请选择有效的工程目录");
         return false;
     }
-    const auto name = QFileInfo(path).fileName();
-    return createProject(path, QStringLiteral("ui-proj"), name.isEmpty() ? QStringLiteral("UI Project") : name);
+    if (isInternalManagedPath(norm)) {
+        if (error) *error = QStringLiteral("这是画布工作目录，请用「同步画布」返回宿主画布，不要当作独立工程打开或新建");
+        return false;
+    }
+    if (purpose == SwitchPurpose::CreateDir) {
+        if (session_ && sameProjectDir(norm, projectPath())) {
+            if (error) *error = QStringLiteral("不能在当前工程目录上新建工程，请另选目录");
+            return false;
+        }
+        if (QFileInfo::exists(QDir(norm).filePath(QStringLiteral("project.montaduo")))) {
+            if (error) *error = QStringLiteral("该目录已有工程库，不能覆盖。请另选空目录，或改用「打开工程」。");
+            return false;
+        }
+        return true;
+    }
+    if (purpose == SwitchPurpose::OpenDir) {
+        if (!QFileInfo(norm).isDir()) {
+            if (error) *error = QStringLiteral("所选路径不是文件夹");
+            return false;
+        }
+        if (!QFileInfo::exists(QDir(norm).filePath(QStringLiteral("project.montaduo")))) {
+            if (error) *error = QStringLiteral("所选目录不是剪辑工程（缺少 project.montaduo）。请选择含工程库的文件夹，或改用「新建工程」。");
+            return false;
+        }
+        return true;
+    }
+    if (error) *error = QStringLiteral("未知操作");
+    return false;
+}
+
+bool Backend::commitIndependentDirectory() {
+    if (pendingSwitch_.purpose != SwitchPurpose::OpenDir && pendingSwitch_.purpose != SwitchPurpose::CreateDir)
+        return false;
+    const auto path = pendingSwitch_.targetPath;
+    const bool remember = pendingSwitch_.rememberRecent;
+    const auto purpose = pendingSwitch_.purpose;
+    clearPendingSwitch();
+
+    if (session_ && sameProjectDir(path, projectPath()) && purpose == SwitchPurpose::OpenDir) {
+        refresh(QStringLiteral("已在当前工程"));
+        loadRecentProjects();
+        return true;
+    }
+
+    QString err;
+    if (!preflightDirectory(purpose, path, &err)) {
+        refresh(err);
+        return false;
+    }
+    if (switchBlockedByBusy(&err)) {
+        refresh(err);
+        return false;
+    }
+
+    bool ok = false;
+    if (purpose == SwitchPurpose::CreateDir) {
+        const auto name = QFileInfo(path).fileName();
+        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        ok = createProject(path, id, name.isEmpty() ? QStringLiteral("未命名工程") : name);
+    } else {
+        ok = openProject(path);
+    }
+    if (!ok) {
+        // create/open already refreshed with mapped Chinese error
+        return false;
+    }
+    clearCanvasBindingKeepBridge();
+    // create/open already called activateProject; re-assert independent binding + name from store
+    if (session_) {
+        canvasName_ = QStringLiteral("未选画布");
+        liveCanvasId_.clear();
+        liveCanvasName_.clear();
+        emit projectChanged();
+    }
+    if (remember) rememberRecentProject(path);
+    else loadRecentProjects();
+    refresh(purpose == SwitchPurpose::CreateDir ? QStringLiteral("已新建工程") : QStringLiteral("已打开工程"));
+    return true;
+}
+
+void Backend::continuePendingSwitch() {
+    if (pendingSwitch_.purpose == SwitchPurpose::None) return;
+    if (pendingSwitch_.purpose == SwitchPurpose::Close) {
+        clearPendingSwitch();
+        emit canvasCloseApproved();
+        return;
+    }
+    if (pendingSwitch_.purpose == SwitchPurpose::Sync) {
+        // pendingCanvas_ already set; finish by switching
+        clearPendingSwitch();
+        switchToPendingCanvas();
+        return;
+    }
+    if (pendingSwitch_.purpose == SwitchPurpose::OpenDir || pendingSwitch_.purpose == SwitchPurpose::CreateDir) {
+        QString err;
+        if (canvasBusy()) {
+            refresh(QStringLiteral("正在同步或保存，请稍候再切换工程"));
+            clearPendingSwitch();
+            return;
+        }
+        if (agentRunActive()) {
+            refresh(QStringLiteral("粗剪仍在进行，请先在原工程终止后再切换"));
+            clearPendingSwitch();
+            return;
+        }
+        if (!preflightDirectory(pendingSwitch_.purpose, pendingSwitch_.targetPath, &err)) {
+            refresh(err);
+            clearPendingSwitch();
+            return;
+        }
+        commitIndependentDirectory();
+    }
+}
+
+void Backend::askLeaveCanvasOrContinue() {
+    if (canvasDirty()) {
+        const char* purpose = "switch";
+        if (pendingSwitch_.purpose == SwitchPurpose::Close) purpose = "close";
+        else if (pendingSwitch_.purpose == SwitchPurpose::Sync) purpose = "sync";
+        emit confirmCanvasChange(projectName(), QString::fromUtf8(purpose));
+        return;
+    }
+    continuePendingSwitch();
+}
+
+bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker) {
+    QString reason;
+    if (pendingSwitch_.purpose != SwitchPurpose::None) {
+        refresh(QStringLiteral("请先完成当前的工程切换或保存确认"));
+        return false;
+    }
+    if (switchBlockedByBusy(&reason)) {
+        refresh(reason);
+        return false;
+    }
+    // Occupy intent before nested native dialog.
+    pendingSwitch_.purpose = purpose;
+    pendingSwitch_.targetPath.clear();
+    pendingSwitch_.sourceRoot = projectPath();
+    pendingSwitch_.serial = ++switchSerial_;
+    pendingSwitch_.rememberRecent = true;
+    pendingSwitch_.savingContinuation = false;
+
+    QString path = directPath;
+    if (path.isEmpty() && allowPicker) {
+        const wchar_t* title = purpose == SwitchPurpose::CreateDir ? L"新建工程目录" : L"打开工程";
+        path = nativePickFolder(title);
+        if (path.isEmpty()) {
+            clearPendingSwitch();
+            return false; // cancel: no message
+        }
+    }
+    if (path.isEmpty()) {
+        clearPendingSwitch();
+        refresh(QStringLiteral("请选择工程目录"));
+        return false;
+    }
+    path = normalizeProjectDir(path);
+    QString err;
+    if (!preflightDirectory(purpose, path, &err)) {
+        clearPendingSwitch();
+        refresh(err);
+        return false;
+    }
+    if (purpose == SwitchPurpose::OpenDir && session_ && sameProjectDir(path, projectPath())) {
+        clearPendingSwitch();
+        refresh(QStringLiteral("已在当前工程"));
+        loadRecentProjects();
+        return true;
+    }
+    // Re-check busy after dialog
+    if (switchBlockedByBusy(&err)) {
+        clearPendingSwitch();
+        refresh(err);
+        return false;
+    }
+    pendingSwitch_.targetPath = path;
+    askLeaveCanvasOrContinue();
+    return true;
+}
+
+bool Backend::createProjectPrompt(const QString& fallbackPath)
+{
+    if (!fallbackPath.isEmpty())
+        return beginUserDirectoryAction(SwitchPurpose::CreateDir, fallbackPath, false);
+    return beginUserDirectoryAction(SwitchPurpose::CreateDir, {}, true);
 }
 
 bool Backend::openProjectPrompt(const QString& fallbackPath)
 {
-    QString path = nativePickFolder(L"\u6253\u5f00\u5de5\u7a0b");
-    if (path.isEmpty()) path = fallbackPath;
-    if (path.isEmpty()) {
-        refresh("Choose a project folder");
-        return false;
-    }
-    return openProject(path);
+    if (!fallbackPath.isEmpty())
+        return beginUserDirectoryAction(SwitchPurpose::OpenDir, fallbackPath, false);
+    return beginUserDirectoryAction(SwitchPurpose::OpenDir, {}, true);
+}
+
+bool Backend::openRecentProject(const QString& path)
+{
+    return beginUserDirectoryAction(SwitchPurpose::OpenDir, path, false);
 }
 
 bool Backend::renameAsset(const QString& assetVersionId, const QString& alias)
@@ -1695,6 +2191,7 @@ bool Backend::importFiles(const QStringList& paths) {
         refresh(QStringLiteral("没有导入文件"));
         return false;
     }
+    canvasMediaEdits_ += n;
     selectedAssetId_ = lastId;
     emit selectionChanged();
     rebuildEngine();
@@ -2106,7 +2603,7 @@ static QString nativeOpenJsonFile(QWindow* owner)
     std::wstring buf(32768, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
-    if (owner) ofn.hwndOwner = reinterpret_cast<HWND>(owner->winId());
+    ofn.hwndOwner = owner ? reinterpret_cast<HWND>(owner->winId()) : nativeDialogOwnerHwnd();
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.lpstrFilter = L"Canvas JSON\0*.json\0All files\0*.*\0";
@@ -2271,11 +2768,63 @@ QJsonObject retainHostMedia(const QJsonObject& snapshot, const QString& mediaRoo
     return document;
 }
 
-int importLiveCanvas(const CanvasSession& session, const QJsonObject& snapshot) {
+struct LiveImportResult {
+    int count{0};
+    montaduo::canvas_sync::LiveMediaMap map;
+    montaduo::canvas_sync::RetainStats stats;
+    QString fingerprint;
+    QString error;
+};
+
+LiveImportResult importLiveCanvasCached(const CanvasSession& session, const QJsonObject& snapshot) {
+    LiveImportResult out;
     const auto project = QString::fromStdString(montaduo::pathToUtf8(session->root()));
-    const auto retained = retainHostMedia(snapshot, QDir(project).filePath("host-originals"));
-    const auto bytes = QJsonDocument(retained).toJson(QJsonDocument::Compact);
-    return session->store().importCanvas(nlohmann::json::parse(bytes.constBegin(), bytes.constEnd()), true);
+    const auto signature = montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
+    out.fingerprint = signature.contentFingerprint;
+    auto retained = montaduo::canvas_sync::retainLiveMediaContentAddressed(snapshot, project);
+    if (!retained.error.isEmpty()) {
+        out.error = retained.error;
+        return out;
+    }
+    out.map = retained.map;
+    out.stats = retained.stats;
+    std::unordered_map<std::string, montaduo::project::LiveMediaBinding> live;
+    for (const auto& [id, entry] : retained.map) {
+        montaduo::project::LiveMediaBinding binding;
+        binding.relativePath = entry.relativePath.toStdString();
+        binding.sha256 = entry.sha256.toStdString();
+        binding.byteSize = entry.byteSize;
+        binding.originalPath = entry.originalPath.toStdString();
+        binding.available = entry.available;
+        live.emplace(id, std::move(binding));
+    }
+    const auto bytes = QJsonDocument(retained.snapshot).toJson(QJsonDocument::Compact);
+    out.count = session->store().importCanvas(
+        nlohmann::json::parse(bytes.constBegin(), bytes.constEnd()), true, &live);
+    return out;
+}
+
+bool sessionMediaMatchesFingerprint(const CanvasSession& session, const QJsonObject& snapshot,
+                                    const QString& appliedFingerprint) {
+    if (!session || appliedFingerprint.isEmpty()) return false;
+    const auto signature = montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
+    if (signature.contentFingerprint != appliedFingerprint) return false;
+    for (const auto& value : snapshot.value(QStringLiteral("versions")).toArray()) {
+        const auto row = value.toObject();
+        const auto id = row.value(QStringLiteral("assetVersionId")).toString();
+        if (id.isEmpty()) continue;
+        const auto asset = session->store().getAsset(id.toStdString());
+        if (!asset) return false;
+        if (!row.value(QStringLiteral("isCurrent")).toBool()) continue;
+        const auto mediaPath = row.value(QStringLiteral("mediaPath")).toString();
+        if (mediaPath.isEmpty()) continue;
+        if (!asset->originalPath || !QFileInfo(QString::fromStdString(*asset->originalPath)).isFile())
+            return false;
+        const auto expected = montaduo::canvas_sync::sampleSourceIdentity(mediaPath, true);
+        if (!expected.readable || expected.sha256.isEmpty()) continue;
+        if (!asset->sha256 || QString::fromStdString(*asset->sha256) != expected.sha256) return false;
+    }
+    return true;
 }
 }
 
@@ -2291,17 +2840,42 @@ void Backend::startCanvasBridge(const QString& directory) {
 }
 
 bool Backend::canSaveCanvas() const {
-    return session_ && (isCanvasProjectId(liveCanvasId_) || canvasDirty());
+    return session_ && isCanvasProjectId(liveCanvasId_) && isCanvasScratchSession();
 }
 
 bool Backend::canvasDirty() const {
     if (!session_ || !canvasLinked()) return false;
-    return projectPath().startsWith(canvasScratch_.path() + "/")
-        && (revision() != savedCanvasRevision_ || canvasMediaEdits_ != savedCanvasMediaEdits_);
+    if (!isCanvasScratchSession()) return false;
+    return revision() != savedCanvasRevision_ || canvasMediaEdits_ != savedCanvasMediaEdits_;
+}
+
+QString Backend::syncDiagJson() const {
+    QJsonObject o;
+    o.insert(QStringLiteral("importCalls"), syncImportCalls_);
+    o.insert(QStringLiteral("mediaCopyFiles"), syncMediaCopyFiles_);
+    o.insert(QStringLiteral("mediaCopyBytes"), syncMediaCopyBytes_);
+    o.insert(QStringLiteral("rebuildCalls"), syncRebuildCalls_);
+    o.insert(QStringLiteral("hotHits"), syncHotHits_);
+    o.insert(QStringLiteral("coldHits"), syncColdHits_);
+    o.insert(QStringLiteral("fullSyncs"), syncFullSyncs_);
+    o.insert(QStringLiteral("appliedFingerprint"), appliedContentFingerprint_);
+    o.insert(QStringLiteral("liveCanvasId"), liveCanvasId_);
+    o.insert(QStringLiteral("status"), status_);
+    return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
+}
+
+void Backend::resetSyncDiagCounters() {
+    syncImportCalls_ = 0;
+    syncMediaCopyFiles_ = 0;
+    syncMediaCopyBytes_ = 0;
+    syncRebuildCalls_ = 0;
+    syncHotHits_ = 0;
+    syncColdHits_ = 0;
+    syncFullSyncs_ = 0;
 }
 
 void Backend::syncCanvas() {
-    if (canvasBusy() || !canvasLinked() || !pendingCanvas_.isEmpty() || canvasClosePending_) return;
+    if (canvasBusy() || !canvasLinked() || !pendingCanvas_.isEmpty() || pendingSwitch_.purpose != SwitchPurpose::None) return;
     canvasRequest_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
     QSaveFile request(QDir(canvasBridge_).filePath("request"));
     const auto id = canvasRequest_.toLatin1();
@@ -2345,7 +2919,16 @@ void Backend::acceptCanvasSnapshot(const QJsonObject& snapshot) {
     }
     pendingCanvas_ = snapshot;
     if (id != liveCanvasId_ && (isCanvasProjectId(liveCanvasId_) || canvasDirty())) {
-        emit confirmCanvasChange(projectName(), false);
+        if (pendingSwitch_.purpose != SwitchPurpose::None) {
+            refresh(QStringLiteral("请先完成当前的工程切换或保存确认"));
+            pendingCanvas_ = {};
+            return;
+        }
+        pendingSwitch_.purpose = SwitchPurpose::Sync;
+        pendingSwitch_.serial = ++switchSerial_;
+        pendingSwitch_.sourceRoot = projectPath();
+        pendingSwitch_.rememberRecent = false;
+        emit confirmCanvasChange(projectName(), QStringLiteral("sync"));
         return;
     }
     switchToPendingCanvas();
@@ -2358,6 +2941,8 @@ void Backend::switchToPendingCanvas() {
     const auto name = snapshot.value("name").toString(QStringLiteral("画布"));
     const bool same = session_ && id == liveCanvasId_;
     const auto target = canvasScratch_.filePath(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const auto jobSerial = ++syncJobSerial_;
+    syncJobExpected_ = jobSerial;
     canvasJob_ = true;
     emit canvasWorkflowChanged();
     refresh(QStringLiteral("正在同步画布…"));
@@ -2367,18 +2952,40 @@ void Backend::switchToPendingCanvas() {
         int availableCurrent = 0;
         QString firstPlayable;
         QString error;
+        QString status;
+        QString fingerprint;
+        enum class Branch { Hot, Cold, Full } branch{Branch::Full};
+        int mediaCopyFiles{0};
+        qint64 mediaCopyBytes{0};
+        bool skipRebuild{false};
+        bool activatedNew{false};
     };
     auto* job = new QFutureWatcher<Result>(this);
-    connect(job, &QFutureWatcher<Result>::finished, this, [this, job, same, id, name] {
+    connect(job, &QFutureWatcher<Result>::finished, this, [this, job, same, id, name, jobSerial] {
         const auto result = job->result();
         job->deleteLater();
+        if (jobSerial != syncJobExpected_) {
+            canvasJob_ = false;
+            emit canvasWorkflowChanged();
+            return;
+        }
         canvasJob_ = false;
         emit canvasWorkflowChanged();
         if (!result.error.isEmpty()) {
             refresh(result.error);
             return;
         }
-        if (!same) {
+        if (result.branch == Result::Branch::Hot) {
+            ++syncHotHits_;
+        } else if (result.branch == Result::Branch::Cold) {
+            ++syncColdHits_;
+        } else {
+            ++syncFullSyncs_;
+            syncMediaCopyFiles_ += result.mediaCopyFiles;
+            syncMediaCopyBytes_ += result.mediaCopyBytes;
+            ++syncImportCalls_;
+        }
+        if (!same || result.activatedNew) {
             activateProject(result.session);
             savedCanvasRevision_ = revision();
             savedCanvasMediaEdits_ = canvasMediaEdits_;
@@ -2386,46 +2993,134 @@ void Backend::switchToPendingCanvas() {
         liveCanvasId_ = id;
         liveCanvasName_ = name;
         canvasName_ = name;
+        appliedContentFingerprint_ = result.fingerprint;
         const bool selectPreview = selectedAssetId_.isEmpty() && !result.firstPlayable.isEmpty();
         if (selectPreview) selectedAssetId_ = result.firstPlayable;
-        rebuildEngine();
+        if (!result.skipRebuild) {
+            ++syncRebuildCalls_;
+            rebuildEngine();
+        }
         if (selectPreview) emit selectionChanged();
-        refresh(result.count == 0 ? QStringLiteral("当前画布没有视频")
-            : QStringLiteral("已同步 %1 个版本，%2 条当前视频可用").arg(result.count).arg(result.availableCurrent));
+        refresh(result.status);
     });
-    job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}]() -> Result {
+    const QString applied = appliedContentFingerprint_;
+    job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, same]() -> Result {
         try {
-            auto next = current;
-            if (!next) {
-                const auto directory = canvasSaveDirectory(id);
-                QLockFile lock(QDir(directory).filePath("project.lock"));
+            Result result;
+            const auto signature = montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
+            result.fingerprint = signature.contentFingerprint;
+
+            // Validate live packet before any cache hit.
+            if (snapshot.value(QStringLiteral("partial")).toBool(false))
+                throw std::runtime_error("partial_snapshot_cannot_refresh");
+            if (snapshot.contains(QStringLiteral("nextPageToken"))
+                && snapshot.value(QStringLiteral("nextPageToken")).isString()
+                && !snapshot.value(QStringLiteral("nextPageToken")).toString().isEmpty())
+                throw std::runtime_error("partial_snapshot_cannot_refresh");
+            if (snapshot.contains(QStringLiteral("page")) && snapshot.value(QStringLiteral("page")).toInt(0) > 0)
+                throw std::runtime_error("partial_snapshot_cannot_refresh");
+
+            auto fillAvailability = [&](const CanvasSession& session) {
+                for (const auto& value : snapshot.value(QStringLiteral("versions")).toArray()) {
+                    const auto version = value.toObject();
+                    if (!version.value(QStringLiteral("isCurrent")).toBool()) continue;
+                    const auto assetId = version.value(QStringLiteral("assetVersionId")).toString();
+                    const auto asset = session->store().getAsset(assetId.toStdString());
+                    if (!asset || !asset->originalPath
+                        || !QFileInfo(QString::fromStdString(*asset->originalPath)).isFile())
+                        continue;
+                    ++result.availableCurrent;
+                    if (result.firstPlayable.isEmpty()) result.firstPlayable = assetId;
+                }
+                result.count = snapshot.value(QStringLiteral("versions")).toArray().size();
+            };
+
+            if (same && current && sessionMediaMatchesFingerprint(current, snapshot, applied)) {
+                result.session = current;
+                result.branch = Result::Branch::Hot;
+                result.skipRebuild = true;
+                fillAvailability(current);
+                result.status = QStringLiteral("内容未变，已复用缓存");
+                return result;
+            }
+
+            QString baseKind = QStringLiteral("empty");
+            QString baseGeneration;
+            const auto directory = canvasSaveDirectory(id);
+            QString savedDirectory;
+            {
+                QLockFile lock(QDir(directory).filePath(QStringLiteral("project.lock")));
                 if (QDir(directory).exists() && !lock.tryLock(10000))
                     throw std::runtime_error("工程正在保存，请重试");
                 const auto generation = readCanvasGeneration(directory);
+                savedDirectory = generation.isEmpty() ? QDir(canvasProjectsPath()).filePath(id)
+                                                      : QDir(directory).filePath(generation);
+                if (!generation.isEmpty()) {
+                    baseKind = QStringLiteral("saved");
+                    baseGeneration = generation;
+                } else if (QFileInfo::exists(QDir(savedDirectory).filePath(QStringLiteral("project.montaduo")))) {
+                    // Legacy projects/<id> — no immutable generation; cold cache only accelerates empty seeds.
+                    baseKind = QStringLiteral("empty");
+                }
+            }
+
+            auto cache = montaduo::canvas_sync::readValidatedCache(id, result.fingerprint, baseKind, baseGeneration);
+            if (!same && cache.ok) {
+                if (!montaduo::canvas_sync::restoreGenerationToScratch(cache, target).isEmpty()) {
+                    auto& registry = montaduo::application::SessionRegistry::instance();
+                    auto next = registry.openExisting(montaduo::pathFromUtf8(target.toStdString()));
+                    result.session = next;
+                    result.activatedNew = true;
+                    result.branch = Result::Branch::Cold;
+                    result.skipRebuild = false; // cold needs one engine init after activate
+                    fillAvailability(next);
+                    result.status = QStringLiteral("已恢复画布素材");
+                    return result;
+                }
+            }
+
+            auto next = current;
+            if (!next) {
                 const auto working = montaduo::pathFromUtf8(target.toStdString());
                 auto& registry = montaduo::application::SessionRegistry::instance();
-                const auto savedDirectory = generation.isEmpty() ? QDir(canvasProjectsPath()).filePath(id)
-                    : QDir(directory).filePath(generation);
-                if (generation.isEmpty() && !QFileInfo::exists(QDir(savedDirectory).filePath("project.montaduo"))) {
-                    next = registry.create(working, id.toStdString(), name.toStdString(), {24, 1});
-                } else {
+                if (baseKind == QStringLiteral("saved")
+                    || QFileInfo::exists(QDir(savedDirectory).filePath(QStringLiteral("project.montaduo")))) {
                     auto saved = registry.openExisting(montaduo::pathFromUtf8(savedDirectory.toStdString()));
                     saved->store().saveAs(working);
                     next = registry.openExisting(working);
+                } else {
+                    next = registry.create(working, id.toStdString(), name.toStdString(), {24, 1});
                 }
+                result.activatedNew = true;
             }
-            Result result;
+
+            auto imported = importLiveCanvasCached(next, snapshot);
+            if (!imported.error.isEmpty()) throw std::runtime_error(imported.error.toStdString());
             result.session = next;
-            result.count = importLiveCanvas(next, snapshot);
-            for (const auto& value : snapshot.value("versions").toArray()) {
-                const auto version = value.toObject();
-                if (!version.value("isCurrent").toBool()) continue;
-                const auto assetId = version.value("assetVersionId").toString();
-                const auto asset = next->store().getAsset(assetId.toStdString());
-                if (!asset || !asset->originalPath || !QFileInfo(QString::fromStdString(*asset->originalPath)).isFile())
-                    continue;
-                ++result.availableCurrent;
-                if (result.firstPlayable.isEmpty()) result.firstPlayable = assetId;
+            result.count = imported.count;
+            result.mediaCopyFiles = imported.stats.copiedFiles;
+            result.mediaCopyBytes = imported.stats.copiedBytes;
+            result.fingerprint = imported.fingerprint.isEmpty() ? result.fingerprint : imported.fingerprint;
+            result.branch = Result::Branch::Full;
+            fillAvailability(next);
+            result.status = result.count == 0
+                ? QStringLiteral("当前画布没有视频")
+                : QStringLiteral("已同步 %1 个版本，%2 条当前视频可用").arg(result.count).arg(result.availableCurrent);
+
+            // Publish clean seed from this candidate only when it was freshly created for this switch
+            // (no prior dirty timeline). For same-session updates, seed from an isolated copy of the
+            // authoritative save baseline + live import — skip if that would be too expensive; try
+            // publishing the just-imported project when it was a new scratch with no prior edits.
+            if (result.activatedNew) {
+                try {
+                    next->store().checkpoint();
+                    const auto publish = montaduo::canvas_sync::publishCacheGeneration(
+                        id, result.fingerprint, baseKind, baseGeneration,
+                        QString::fromStdString(montaduo::pathToUtf8(next->root())),
+                        montaduo::canvas_sync::mediaManifestFromMap(imported.map));
+                    Q_UNUSED(publish);
+                } catch (...) {
+                }
             }
             return result;
         } catch (const std::exception& error) {
@@ -2453,18 +3148,26 @@ void Backend::saveCanvas() {
         emit canvasWorkflowChanged();
         if (!error.isEmpty()) {
             pendingCanvas_ = {};
-            canvasClosePending_ = false;
+            if (pendingSwitch_.savingContinuation)
+                clearPendingSwitch();
             refresh(error);
             return;
         }
         savedCanvasRevision_ = revisionAtStart;
         savedCanvasMediaEdits_ = mediaEditsAtStart;
         refresh(QStringLiteral("已保存「%1」").arg(name));
-        if ((canvasClosePending_ || !pendingCanvas_.isEmpty()) && canvasDirty())
-            emit confirmCanvasChange(projectName(), canvasClosePending_);
-        else finishCanvasChange();
+        if (pendingSwitch_.purpose != SwitchPurpose::None || !pendingCanvas_.isEmpty()) {
+            if (canvasDirty()) {
+                QString purpose = QStringLiteral("switch");
+                if (pendingSwitch_.purpose == SwitchPurpose::Close) purpose = QStringLiteral("close");
+                else if (pendingSwitch_.purpose == SwitchPurpose::Sync) purpose = QStringLiteral("sync");
+                emit confirmCanvasChange(projectName(), purpose);
+            } else {
+                finishCanvasChange();
+            }
+        }
     });
-    job->setFuture(QtConcurrent::run([id, target = session_]() -> QString {
+    job->setFuture(QtConcurrent::run([id, target = session_, applied = appliedContentFingerprint_]() -> QString {
         try {
             const auto directory = canvasSaveDirectory(id);
             if (!QDir().mkpath(directory)) throw std::runtime_error("无法创建保存目录");
@@ -2480,6 +3183,23 @@ void Backend::saveCanvas() {
                 auto saved = montaduo::project::ProjectStore::open(path);
                 saved.collectMedia();
                 saved.checkpoint();
+            }
+            // Best-effort sync manifest bound to this save generation (optional accelerator).
+            try {
+                if (!applied.isEmpty()) {
+                    QJsonObject manifest;
+                    manifest.insert(QStringLiteral("formatVersion"), 1);
+                    manifest.insert(QStringLiteral("projectId"), id);
+                    manifest.insert(QStringLiteral("contentFingerprint"), applied);
+                    manifest.insert(QStringLiteral("baseKind"), QStringLiteral("saved"));
+                    manifest.insert(QStringLiteral("baseGeneration"), generation);
+                    QSaveFile mf(QDir(stage.path()).filePath(QStringLiteral("canvas-sync-manifest.json")));
+                    if (mf.open(QIODevice::WriteOnly)) {
+                        const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+                        if (mf.write(bytes) == bytes.size()) mf.commit();
+                    }
+                }
+            } catch (...) {
             }
             if (!QDir().rename(stage.path(), QDir(directory).filePath(generation)))
                 throw std::runtime_error("无法发布保存副本");
@@ -2497,24 +3217,67 @@ void Backend::saveCanvas() {
 
 bool Backend::requestCanvasClose() {
     if (canvasBusy()) return false;
+    if (pendingSwitch_.purpose == SwitchPurpose::OpenDir || pendingSwitch_.purpose == SwitchPurpose::CreateDir) {
+        // Directory picker / leave-confirm abandoned: never keep the close button dead.
+        clearPendingSwitch();
+        refresh(QStringLiteral("已取消工程切换"));
+    }
+    if (pendingSwitch_.purpose != SwitchPurpose::None) return false;
     if (!canvasDirty()) return true;
-    canvasClosePending_ = true;
-    emit confirmCanvasChange(projectName(), true);
+    pendingSwitch_.purpose = SwitchPurpose::Close;
+    pendingSwitch_.serial = ++switchSerial_;
+    pendingSwitch_.sourceRoot = projectPath();
+    pendingSwitch_.rememberRecent = false;
+    emit confirmCanvasChange(projectName(), QStringLiteral("close"));
     return false;
 }
 
 void Backend::finishCanvasChange() {
-    if (std::exchange(canvasClosePending_, false)) emit canvasCloseApproved();
-    else switchToPendingCanvas();
+    continuePendingSwitch();
 }
 
 void Backend::resolveCanvasChange(const QString& action) {
-    if (canvasBusy()) return;
-    if (action == "save") saveCanvas();
-    else if (action == "discard") finishCanvasChange();
-    else {
+    if (canvasBusy() && action != QLatin1String("cancel")) return;
+    if (action == QLatin1String("save")) {
+        if (!canSaveCanvas()) {
+            // Dirty scratch without host canvas id: save as independent directory then continue.
+            const auto path = nativePickFolder(L"保存工程副本");
+            if (path.isEmpty()) {
+                // cancel leave / cancel picker — drop pending so close stays usable
+                clearPendingSwitch();
+                refresh(QStringLiteral("已取消保存"));
+                return;
+            }
+            const auto norm = normalizeProjectDir(path);
+            QString err;
+            if (!preflightDirectory(SwitchPurpose::CreateDir, norm, &err)) {
+                refresh(err);
+                return;
+            }
+            try {
+                session_->store().saveAs(montaduo::pathFromUtf8(norm.toStdString()));
+                {
+                    auto saved = montaduo::project::ProjectStore::open(montaduo::pathFromUtf8(norm.toStdString()));
+                    saved.collectMedia();
+                    saved.checkpoint();
+                }
+                savedCanvasRevision_ = revision();
+                savedCanvasMediaEdits_ = canvasMediaEdits_;
+                refresh(QStringLiteral("已保存工程副本到 %1").arg(norm));
+                // Do not remember anonymous copy as recent per plan.
+                finishCanvasChange();
+            } catch (const std::exception& ex) {
+                refresh(mapProjectError(QString::fromUtf8(ex.what())));
+            }
+            return;
+        }
+        pendingSwitch_.savingContinuation = true;
+        saveCanvas();
+    } else if (action == QLatin1String("discard")) {
+        finishCanvasChange();
+    } else {
         pendingCanvas_ = {};
-        canvasClosePending_ = false;
+        clearPendingSwitch();
     }
 }
 
@@ -2874,3 +3637,43 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height)
     return QUrl::fromLocalFile(outPath).toString();
 }
 
+
+bool Backend::agentRunActive() const { return agentMonitor_.active(); }
+QString Backend::agentRunId() const { return agentMonitor_.runId(); }
+QString Backend::agentRunStatus() const { return agentMonitor_.status(); }
+QString Backend::agentRunPhase() const { return agentMonitor_.phase(); }
+QString Backend::agentRunStep() const { return agentMonitor_.stepSummary(); }
+bool Backend::agentFollowLive() const { return agentMonitor_.followLive(); }
+qint64 Backend::agentRunRevision() const { return agentMonitor_.revision(); }
+void Backend::setAgentFollowLive(bool on) { agentMonitor_.setFollowLive(on); }
+bool Backend::stopAgentRun() { return agentMonitor_.stopRun(); }
+
+QString Backend::checkProgramUpdateJson(const QString& latestJson, const QString& currentVersion) {
+    try {
+        const auto latest = nlohmann::json::parse(latestJson.toStdString());
+        const auto out = montaduo::application::ProgramUpdate::parseLatest(latest, currentVersion.toStdString());
+        return QString::fromStdString(out.dump());
+    } catch (const std::exception& ex) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"error", {{"code", "exception"}, {"message", ex.what()}}}}).dump());
+    }
+}
+
+QString Backend::updateStatusJson(const QString& argsJson) {
+    try {
+        const auto args = nlohmann::json::parse(argsJson.isEmpty() ? "{}" : argsJson.toStdString());
+        return QString::fromStdString(montaduo::application::ProgramUpdate::queryStatus(args).dump());
+    } catch (const std::exception& ex) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"error", {{"code", "exception"}, {"message", ex.what()}}}}).dump());
+    }
+}
+
+QString Backend::planRulePackSwitchJson(const QString& activeJson, const QString& incomingJson, bool compileOk) {
+    try {
+        nlohmann::json active = nlohmann::json::parse(activeJson.isEmpty() ? "null" : activeJson.toStdString());
+        const auto incoming = nlohmann::json::parse(incomingJson.toStdString());
+        const auto out = montaduo::application::RulePackUpdate::planSwitch(active, incoming, compileOk);
+        return QString::fromStdString(out.dump());
+    } catch (const std::exception& ex) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"error", {{"code", "exception"}, {"message", ex.what()}}}}).dump());
+    }
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "montaduo://contracts/roughcut/v1/edit-batch.schema.json",
+  "title": "EditBatch",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["projectId", "sequenceId", "requestId", "expectedRevision", "operations"],
+  "properties": {
+    "projectId": { "type": "string" },
+    "sequenceId": { "type": "string" },
+    "requestId": { "type": "string" },
+    "expectedRevision": { "type": "integer" },
+    "runId": { "type": ["string", "null"] },
+    "operations": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "object", "required": ["op", "trackId", "clipId", "assetVersionId", "timeline", "sourceStart", "sourceEnd"], "properties": { "op": { "const": "insertClip" } } },
+          { "type": "object", "required": ["op", "trackId", "clipId", "assetVersionId", "timeline", "sourceStart", "sourceEnd"], "properties": { "op": { "const": "overwriteClip" } } },
+          { "type": "object", "required": ["op", "clipId", "assetVersionId", "sourceStart", "sourceEnd"], "properties": { "op": { "const": "replaceClip" } } },
+          { "type": "object", "required": ["op", "clipId", "toTrackId", "toBegin"], "properties": { "op": { "const": "moveClip" } } },
+          { "type": "object", "required": ["op", "clipId", "atTimelineFrame", "rightClipId"], "properties": { "op": { "const": "splitClip" } } },
+          { "type": "object", "required": ["op", "clipId", "newTimeline", "newSourceStart", "newSourceEnd"], "properties": { "op": { "const": "trimClip" } } },
+          { "type": "object", "required": ["op", "clipId"], "properties": { "op": { "const": "deleteClip" } } },
+          { "type": "object", "required": ["op", "clipId"], "properties": { "op": { "const": "rippleDeleteClip" } } },
+          { "type": "object", "required": ["op", "clipId", "transform"], "properties": { "op": { "const": "setTransform" } } },
+          { "type": "object", "required": ["op", "clipId", "audio"], "properties": { "op": { "const": "setAudioParams" } } },
+          { "type": "object", "required": ["op", "trackId", "locked"], "properties": { "op": { "const": "setTrackLock" } } },
+          { "type": "object", "required": ["op", "trackId", "muted"], "properties": { "op": { "const": "setTrackMute" } } },
+          { "type": "object", "required": ["op", "trackId", "gainDb"], "properties": { "op": { "const": "setTrackGain" } } },
+          { "type": "object", "required": ["op", "trackId"], "properties": { "op": { "const": "addTrack" } } },
+          { "type": "object", "required": ["op", "clipId"], "properties": { "op": { "const": "unlinkClip" } } }
+        ]
+      }
+    }
+  }
+}

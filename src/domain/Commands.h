@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "Model.h"
 #include <string>
 #include <variant>
@@ -105,6 +106,7 @@ struct EditBatch {
     Id sequenceId;
     int64_t expectedRevision{0};
     Id requestId;
+    std::optional<Id> runId;
     std::vector<Command> operations;
 };
 
@@ -112,6 +114,8 @@ struct OperationError {
     int index{-1};
     std::string code;
     std::string message;
+    std::optional<int64_t> expected;
+    std::optional<int64_t> actual;
 };
 
 struct AppliedChange {
