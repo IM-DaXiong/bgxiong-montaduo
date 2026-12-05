@@ -7,6 +7,7 @@
 #include "Sha256.h"
 #include "common/PathUtf8.h"
 #include <cstdlib>
+#include <cstdio>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -121,13 +122,41 @@ void loadHistory(sqlite3* db, std::vector<UndoState>& undo, std::vector<UndoStat
 
 ProjectStore ProjectStore::create(const std::filesystem::path& directory, const std::string& projectId,
                                   const std::string& name, Rational frameRate) {
-    std::filesystem::create_directories(directory);
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    const auto dbPath = directory / "project.montaduo";
+    // Refuse any existing library file (including empty sentinels) or same-named directory before side dirs.
+    if (std::filesystem::exists(dbPath)) {
+        throw std::runtime_error("refusing to overwrite existing project at " + pathToUtf8(dbPath));
+    }
+    const auto lockPath = directory / "project.montaduo.creating";
+    FILE* lockFile = nullptr;
+#if defined(_WIN32)
+    if (_wfopen_s(&lockFile, lockPath.wstring().c_str(), L"wxb") != 0 || lockFile == nullptr) {
+        throw std::runtime_error("project create already in progress at " + pathToUtf8(directory));
+    }
+#else
+    lockFile = std::fopen(pathToUtf8(lockPath).c_str(), "wxb");
+    if (!lockFile) {
+        throw std::runtime_error("project create already in progress at " + pathToUtf8(directory));
+    }
+#endif
+    struct LockGuard {
+        FILE* f;
+        std::filesystem::path path;
+        ~LockGuard() {
+            if (f) std::fclose(f);
+            std::error_code ignore;
+            std::filesystem::remove(path, ignore);
+        }
+    } lockGuard{lockFile, lockPath};
+    std::fputs("creating\n", lockFile);
+    std::fflush(lockFile);
+    if (std::filesystem::exists(dbPath)) {
+        throw std::runtime_error("refusing to overwrite existing project at " + pathToUtf8(dbPath));
+    }
     std::filesystem::create_directories(directory / "media");
     std::filesystem::create_directories(directory / "exports");
-    const auto dbPath = directory / "project.montaduo";
-    if (std::filesystem::exists(dbPath) && std::filesystem::file_size(dbPath) > 0) {
-        throw std::runtime_error("refusing to overwrite existing project at " + dbPath.string());
-    }
     auto rate = frameRate.reduced();
     if (!isSupportedProjectRate(rate)) {
         // Still allowed if the caller records a custom rate, but first-release templates use the supported set.

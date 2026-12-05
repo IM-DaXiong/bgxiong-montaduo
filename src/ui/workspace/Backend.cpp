@@ -124,6 +124,7 @@ Backend::Backend(QObject* parent) : QObject(parent) {
     });
     loadActionCatalog();
     loadSkinFromStores();
+    loadRecentProjects();
     const auto hostSkin = qEnvironmentVariable("MONTADUO_HOST_SKIN");
     if (!hostSkin.isEmpty()) {
         refreshHostSkin(hostSkin);
@@ -367,6 +368,20 @@ void Backend::activateProject(std::shared_ptr<montaduo::application::Session> ne
     session_ = std::move(next);
     agentMonitor_.setSession(session_);
     canvasName_ = name;
+    {
+        const auto root = QString::fromStdString(montaduo::pathToUtf8(session_->root()));
+        const bool scratch = canvasScratch_.isValid() && (
+            root.startsWith(canvasScratch_.path() + "/") || root.startsWith(canvasScratch_.path() + "\\")
+            || QDir(root) == QDir(canvasScratch_.path()));
+        if (!scratch && !canvasProject) {
+            liveCanvasId_.clear();
+            liveCanvasName_.clear();
+            savedCanvasRevision_ = -1;
+            savedCanvasMediaEdits_ = 0;
+            canvasMediaEdits_ = 0;
+            pendingCanvas_ = {};
+        }
+    }
     playhead_ = sourcePlayhead_ = markIn_ = markOut_ = 0;
     selectedClipId_ = clipId;
     selectedAssetId_ = assetId;
@@ -386,7 +401,7 @@ bool Backend::createProject(const QString& path, const QString& id, const QStrin
             montaduo::pathFromUtf8(path.toStdString()), id.toStdString(), name.toStdString(), montaduo::Rational{24, 1}));
         return true;
     } catch (const std::exception& ex) {
-        refresh(QString::fromUtf8(ex.what()));
+        refresh(mapProjectError(QString::fromUtf8(ex.what())));
         return false;
     }
 }
@@ -395,10 +410,16 @@ bool Backend::openProject(const QString& path) {
     try {
         activateProject(montaduo::application::SessionRegistry::instance().openExisting(
             montaduo::pathFromUtf8(path.toStdString())));
-        ensureBinThumbs();
+        try {
+            ensureBinThumbs();
+        } catch (const std::exception& thumbEx) {
+            refresh(QStringLiteral("工程已打开，缩略图刷新失败：%1").arg(QString::fromUtf8(thumbEx.what())));
+            emit projectChanged();
+            return true;
+        }
         return true;
     } catch (const std::exception& ex) {
-        refresh(QString::fromUtf8(ex.what()));
+        refresh(mapProjectError(QString::fromUtf8(ex.what())));
         return false;
     }
 }
@@ -1604,27 +1625,433 @@ static QStringList nativeOpenMediaFiles() { return {}; }
 #endif
 
 
-bool Backend::createProjectPrompt(const QString& fallbackPath)
-{
-    QString path = nativePickFolder(L"\u65b0\u5efa\u5de5\u7a0b\u76ee\u5f55");
-    if (path.isEmpty()) path = fallbackPath;
-    if (path.isEmpty()) {
-        refresh("Choose a folder for the new project");
+// --- project switch / recent helpers (PLAN 20261205T164433) ---
+static QString g_settingsFileOverride;
+
+QSettings Backend::appSettings() const {
+    if (!settingsFileOverride_.isEmpty())
+        return QSettings(settingsFileOverride_, QSettings::IniFormat);
+    if (!g_settingsFileOverride.isEmpty())
+        return QSettings(g_settingsFileOverride, QSettings::IniFormat);
+    return QSettings(QStringLiteral("BGXiong"), QStringLiteral("MontaDuo"));
+}
+
+void Backend::setSettingsFileForTest(const QString& path) {
+    settingsFileOverride_ = path;
+    g_settingsFileOverride = path;
+    loadRecentProjects();
+}
+
+QString Backend::normalizeProjectDir(const QString& path) const {
+    if (path.trimmed().isEmpty()) return {};
+    QFileInfo info(path);
+    QString abs = info.exists() ? info.canonicalFilePath() : QFileInfo(QDir::cleanPath(path)).absoluteFilePath();
+    if (abs.isEmpty()) abs = QDir::cleanPath(path);
+#ifdef Q_OS_WIN
+    abs.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    // Drop long-path prefix for stable compare while keeping usable path elsewhere.
+    if (abs.startsWith(QStringLiteral("\\\\?\\UNC\\"), Qt::CaseInsensitive))
+        abs = QStringLiteral("\\\\") + abs.mid(8);
+    else if (abs.startsWith(QStringLiteral("\\\\?\\"), Qt::CaseInsensitive))
+        abs = abs.mid(4);
+#endif
+    while (abs.size() > 3 && (abs.endsWith(QLatin1Char('\\')) || abs.endsWith(QLatin1Char('/'))))
+        abs.chop(1);
+    return abs;
+}
+
+bool Backend::sameProjectDir(const QString& a, const QString& b) const {
+    const auto na = normalizeProjectDir(a);
+    const auto nb = normalizeProjectDir(b);
+    if (na.isEmpty() || nb.isEmpty()) return false;
+#ifdef Q_OS_WIN
+    return QString::compare(na, nb, Qt::CaseInsensitive) == 0;
+#else
+    return na == nb;
+#endif
+}
+
+bool Backend::isCanvasScratchSession() const {
+    if (!session_ || !canvasScratch_.isValid()) return false;
+    const auto root = normalizeProjectDir(projectPath());
+    const auto scratch = normalizeProjectDir(canvasScratch_.path());
+    if (root.isEmpty() || scratch.isEmpty()) return false;
+#ifdef Q_OS_WIN
+    return root.startsWith(scratch + QLatin1Char('\\'), Qt::CaseInsensitive)
+        || root.startsWith(scratch + QLatin1Char('/'), Qt::CaseInsensitive)
+        || sameProjectDir(root, scratch);
+#else
+    return root.startsWith(scratch + QLatin1Char('/')) || sameProjectDir(root, scratch);
+#endif
+}
+
+bool Backend::isInternalManagedPath(const QString& path) const {
+    const auto norm = normalizeProjectDir(path);
+    if (norm.isEmpty()) return false;
+    QStringList roots;
+    if (canvasScratch_.isValid()) roots << canvasScratch_.path();
+    const auto storage = canvasProjectsPath();
+    if (!storage.isEmpty()) roots << storage;
+    const auto saves = storage.isEmpty() ? QString() : QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath(QStringLiteral("canvas-saves"));
+    if (!saves.isEmpty()) roots << saves;
+    for (const auto& rootRaw : roots) {
+        const auto root = normalizeProjectDir(rootRaw);
+        if (root.isEmpty()) continue;
+        if (sameProjectDir(norm, root)) return true;
+#ifdef Q_OS_WIN
+        const QChar sep = QLatin1Char('\\');
+        if (norm.startsWith(root + sep, Qt::CaseInsensitive)) return true;
+#else
+        if (norm.startsWith(root + QLatin1Char('/'))) return true;
+#endif
+    }
+    return false;
+}
+
+QString Backend::mapProjectError(const QString& detail) const {
+    const auto d = detail.toLower();
+    if (d.contains("missing project.montaduo"))
+        return QStringLiteral("所选目录不是剪辑工程（缺少 project.montaduo）。请选择含工程库的文件夹，或改用「新建工程」。");
+    if (d.contains("refusing to overwrite") || d.contains("already in progress"))
+        return QStringLiteral("该目录已有工程库，不能覆盖。请另选空目录，或改用「打开工程」。");
+    if (d.contains("unsupported schema_version"))
+        return QStringLiteral("工程库版本较新，当前剪辑台无法打开。请升级软件后再试。");
+    if (d.contains("project table is empty") || d.contains("database disk image is malformed") || d.contains("file is not a database") || d.contains("sqlite"))
+        return QStringLiteral("工程库损坏或无法读取。原文件未改动，请检查磁盘或从备份恢复。");
+    if (d.contains("permission") || d.contains("access") || d.contains("denied") || d.contains("read-only") || d.contains("readonly"))
+        return QStringLiteral("没有权限访问该工程目录。请检查磁盘是否只读或需要授权。");
+    if (d.contains("project already open"))
+        return QStringLiteral("该工程已在其他会话中打开。请先关闭另一窗口，或选择其他目录。");
+    if (detail.trimmed().isEmpty())
+        return QStringLiteral("无法打开工程。");
+    return QStringLiteral("无法打开工程：%1").arg(detail);
+}
+
+void Backend::clearPendingSwitch() {
+    pendingSwitch_ = {};
+}
+
+void Backend::clearCanvasBindingKeepBridge() {
+    liveCanvasId_.clear();
+    liveCanvasName_.clear();
+    canvasName_ = QStringLiteral("未选画布");
+    savedCanvasRevision_ = -1;
+    savedCanvasMediaEdits_ = canvasMediaEdits_ = 0;
+    pendingCanvas_ = {};
+}
+
+void Backend::loadRecentProjects() {
+    QVariantList rows;
+    auto settings = appSettings();
+    const auto paths = settings.value(QStringLiteral("recentProjects")).toStringList();
+    const auto current = normalizeProjectDir(projectPath());
+    QMap<QString, int> nameCounts;
+    for (const auto& raw : paths) {
+        const auto base = QFileInfo(raw).fileName();
+        nameCounts[base] = nameCounts.value(base) + 1;
+    }
+    for (const auto& raw : paths) {
+        const auto norm = normalizeProjectDir(raw);
+        if (norm.isEmpty()) continue;
+        QVariantMap row;
+        row.insert(QStringLiteral("path"), norm);
+        const auto base = QFileInfo(norm).fileName();
+        QString label = base.isEmpty() ? norm : base;
+        if (nameCounts.value(base) > 1) {
+            const auto parent = QFileInfo(norm).dir().dirName();
+            if (!parent.isEmpty() && parent != QStringLiteral(".") && parent != QStringLiteral("/"))
+                label = parent + QStringLiteral(" / ") + base;
+            else
+                label = norm;
+        }
+        row.insert(QStringLiteral("label"), label);
+        row.insert(QStringLiteral("current"), !current.isEmpty() && sameProjectDir(norm, current));
+        row.insert(QStringLiteral("missing"), !QFileInfo::exists(QDir(norm).filePath(QStringLiteral("project.montaduo"))));
+        rows.push_back(row);
+    }
+    if (rows != recentProjects_) {
+        recentProjects_ = rows;
+        emit recentProjectsChanged();
+    } else {
+        recentProjects_ = rows;
+        emit recentProjectsChanged();
+    }
+}
+
+void Backend::refreshRecentProjects() { loadRecentProjects(); }
+
+void Backend::rememberRecentIfEligible(const QString& path) {
+    rememberRecentProject(path);
+}
+
+void Backend::rememberRecentProject(const QString& path) {
+    if (!rememberRecentEnabled_) return;
+    const auto norm = normalizeProjectDir(path);
+    if (norm.isEmpty() || isInternalManagedPath(norm)) return;
+    if (!QFileInfo::exists(QDir(norm).filePath(QStringLiteral("project.montaduo")))) return;
+
+    const auto lockDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    QDir().mkpath(lockDir);
+    QLockFile lock(QDir(lockDir.isEmpty() ? QDir::tempPath() : lockDir).filePath(QStringLiteral("recent-projects.lock")));
+    if (!lock.tryLock(2000)) {
+        refresh(QStringLiteral("最近工程列表正忙，工程已打开但未能更新列表"));
+        loadRecentProjects();
+        return;
+    }
+    auto settings = appSettings();
+    auto list = settings.value(QStringLiteral("recentProjects")).toStringList();
+    QStringList next;
+    next << norm;
+    for (const auto& item : list) {
+        const auto n = normalizeProjectDir(item);
+        if (n.isEmpty() || sameProjectDir(n, norm)) continue;
+        next << n;
+        if (next.size() >= 10) break;
+    }
+    settings.setValue(QStringLiteral("recentProjects"), next);
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        refresh(QStringLiteral("最近工程列表写入失败，工程已打开"));
+    loadRecentProjects();
+}
+
+void Backend::removeRecentProject(const QString& path) {
+    const auto norm = normalizeProjectDir(path);
+    const auto lockDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    QDir().mkpath(lockDir);
+    QLockFile lock(QDir(lockDir.isEmpty() ? QDir::tempPath() : lockDir).filePath(QStringLiteral("recent-projects.lock")));
+    if (!lock.tryLock(2000)) {
+        refresh(QStringLiteral("最近工程列表正忙，请稍后重试移除"));
+        return;
+    }
+    auto settings = appSettings();
+    auto list = settings.value(QStringLiteral("recentProjects")).toStringList();
+    QStringList next;
+    for (const auto& item : list) {
+        const auto n = normalizeProjectDir(item);
+        if (n.isEmpty() || sameProjectDir(n, norm)) continue;
+        next << n;
+    }
+    settings.setValue(QStringLiteral("recentProjects"), next);
+    settings.sync();
+    loadRecentProjects();
+    refresh(QStringLiteral("已从最近工程移除"));
+}
+
+bool Backend::switchBlockedByBusy(QString* reason) const {
+    if (canvasBusy() || !pendingCanvas_.isEmpty()) {
+        if (reason) *reason = QStringLiteral("正在同步或保存，请稍候再切换工程");
+        return true;
+    }
+    if (agentRunActive()) {
+        if (reason) *reason = QStringLiteral("粗剪仍在进行，请先在原工程终止后再切换");
+        return true;
+    }
+    return false;
+}
+
+bool Backend::preflightDirectory(SwitchPurpose purpose, const QString& path, QString* error) const {
+    const auto norm = normalizeProjectDir(path);
+    if (norm.isEmpty()) {
+        if (error) *error = QStringLiteral("请选择有效的工程目录");
         return false;
     }
-    const auto name = QFileInfo(path).fileName();
-    return createProject(path, QStringLiteral("ui-proj"), name.isEmpty() ? QStringLiteral("UI Project") : name);
+    if (isInternalManagedPath(norm)) {
+        if (error) *error = QStringLiteral("这是画布工作目录，请用「同步画布」返回宿主画布，不要当作独立工程打开或新建");
+        return false;
+    }
+    if (purpose == SwitchPurpose::CreateDir) {
+        if (session_ && sameProjectDir(norm, projectPath())) {
+            if (error) *error = QStringLiteral("不能在当前工程目录上新建工程，请另选目录");
+            return false;
+        }
+        if (QFileInfo::exists(QDir(norm).filePath(QStringLiteral("project.montaduo")))) {
+            if (error) *error = QStringLiteral("该目录已有工程库，不能覆盖。请另选空目录，或改用「打开工程」。");
+            return false;
+        }
+        return true;
+    }
+    if (purpose == SwitchPurpose::OpenDir) {
+        if (!QFileInfo(norm).isDir()) {
+            if (error) *error = QStringLiteral("所选路径不是文件夹");
+            return false;
+        }
+        if (!QFileInfo::exists(QDir(norm).filePath(QStringLiteral("project.montaduo")))) {
+            if (error) *error = QStringLiteral("所选目录不是剪辑工程（缺少 project.montaduo）。请选择含工程库的文件夹，或改用「新建工程」。");
+            return false;
+        }
+        return true;
+    }
+    if (error) *error = QStringLiteral("未知操作");
+    return false;
+}
+
+bool Backend::commitIndependentDirectory() {
+    if (pendingSwitch_.purpose != SwitchPurpose::OpenDir && pendingSwitch_.purpose != SwitchPurpose::CreateDir)
+        return false;
+    const auto path = pendingSwitch_.targetPath;
+    const bool remember = pendingSwitch_.rememberRecent;
+    const auto purpose = pendingSwitch_.purpose;
+    clearPendingSwitch();
+
+    if (session_ && sameProjectDir(path, projectPath()) && purpose == SwitchPurpose::OpenDir) {
+        refresh(QStringLiteral("已在当前工程"));
+        loadRecentProjects();
+        return true;
+    }
+
+    QString err;
+    if (!preflightDirectory(purpose, path, &err)) {
+        refresh(err);
+        return false;
+    }
+    if (switchBlockedByBusy(&err)) {
+        refresh(err);
+        return false;
+    }
+
+    bool ok = false;
+    if (purpose == SwitchPurpose::CreateDir) {
+        const auto name = QFileInfo(path).fileName();
+        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        ok = createProject(path, id, name.isEmpty() ? QStringLiteral("未命名工程") : name);
+    } else {
+        ok = openProject(path);
+    }
+    if (!ok) {
+        // create/open already refreshed with mapped Chinese error
+        return false;
+    }
+    clearCanvasBindingKeepBridge();
+    // create/open already called activateProject; re-assert independent binding + name from store
+    if (session_) {
+        canvasName_ = QStringLiteral("未选画布");
+        liveCanvasId_.clear();
+        liveCanvasName_.clear();
+        emit projectChanged();
+    }
+    if (remember) rememberRecentProject(path);
+    else loadRecentProjects();
+    refresh(purpose == SwitchPurpose::CreateDir ? QStringLiteral("已新建工程") : QStringLiteral("已打开工程"));
+    return true;
+}
+
+void Backend::continuePendingSwitch() {
+    if (pendingSwitch_.purpose == SwitchPurpose::None) return;
+    if (pendingSwitch_.purpose == SwitchPurpose::Close) {
+        clearPendingSwitch();
+        emit canvasCloseApproved();
+        return;
+    }
+    if (pendingSwitch_.purpose == SwitchPurpose::Sync) {
+        // pendingCanvas_ already set; finish by switching
+        clearPendingSwitch();
+        switchToPendingCanvas();
+        return;
+    }
+    if (pendingSwitch_.purpose == SwitchPurpose::OpenDir || pendingSwitch_.purpose == SwitchPurpose::CreateDir) {
+        QString err;
+        if (canvasBusy()) {
+            refresh(QStringLiteral("正在同步或保存，请稍候再切换工程"));
+            return;
+        }
+        if (agentRunActive()) {
+            refresh(QStringLiteral("粗剪仍在进行，请先在原工程终止后再切换"));
+            return;
+        }
+        if (!preflightDirectory(pendingSwitch_.purpose, pendingSwitch_.targetPath, &err)) {
+            refresh(err);
+            clearPendingSwitch();
+            return;
+        }
+        commitIndependentDirectory();
+    }
+}
+
+void Backend::askLeaveCanvasOrContinue() {
+    if (canvasDirty()) {
+        const char* purpose = "switch";
+        if (pendingSwitch_.purpose == SwitchPurpose::Close) purpose = "close";
+        else if (pendingSwitch_.purpose == SwitchPurpose::Sync) purpose = "sync";
+        emit confirmCanvasChange(projectName(), QString::fromUtf8(purpose));
+        return;
+    }
+    continuePendingSwitch();
+}
+
+bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker) {
+    QString reason;
+    if (pendingSwitch_.purpose != SwitchPurpose::None) {
+        refresh(QStringLiteral("请先完成当前的工程切换或保存确认"));
+        return false;
+    }
+    if (switchBlockedByBusy(&reason)) {
+        refresh(reason);
+        return false;
+    }
+    // Occupy intent before nested native dialog.
+    pendingSwitch_.purpose = purpose;
+    pendingSwitch_.targetPath.clear();
+    pendingSwitch_.sourceRoot = projectPath();
+    pendingSwitch_.serial = ++switchSerial_;
+    pendingSwitch_.rememberRecent = true;
+    pendingSwitch_.savingContinuation = false;
+
+    QString path = directPath;
+    if (path.isEmpty() && allowPicker) {
+        const wchar_t* title = purpose == SwitchPurpose::CreateDir ? L"新建工程目录" : L"打开工程";
+        path = nativePickFolder(title);
+        if (path.isEmpty()) {
+            clearPendingSwitch();
+            return false; // cancel: no message
+        }
+    }
+    if (path.isEmpty()) {
+        clearPendingSwitch();
+        refresh(QStringLiteral("请选择工程目录"));
+        return false;
+    }
+    path = normalizeProjectDir(path);
+    QString err;
+    if (!preflightDirectory(purpose, path, &err)) {
+        clearPendingSwitch();
+        refresh(err);
+        return false;
+    }
+    if (purpose == SwitchPurpose::OpenDir && session_ && sameProjectDir(path, projectPath())) {
+        clearPendingSwitch();
+        refresh(QStringLiteral("已在当前工程"));
+        loadRecentProjects();
+        return true;
+    }
+    // Re-check busy after dialog
+    if (switchBlockedByBusy(&err)) {
+        clearPendingSwitch();
+        refresh(err);
+        return false;
+    }
+    pendingSwitch_.targetPath = path;
+    askLeaveCanvasOrContinue();
+    return true;
+}
+
+bool Backend::createProjectPrompt(const QString& fallbackPath)
+{
+    if (!fallbackPath.isEmpty())
+        return beginUserDirectoryAction(SwitchPurpose::CreateDir, fallbackPath, false);
+    return beginUserDirectoryAction(SwitchPurpose::CreateDir, {}, true);
 }
 
 bool Backend::openProjectPrompt(const QString& fallbackPath)
 {
-    QString path = nativePickFolder(L"\u6253\u5f00\u5de5\u7a0b");
-    if (path.isEmpty()) path = fallbackPath;
-    if (path.isEmpty()) {
-        refresh("Choose a project folder");
-        return false;
-    }
-    return openProject(path);
+    if (!fallbackPath.isEmpty())
+        return beginUserDirectoryAction(SwitchPurpose::OpenDir, fallbackPath, false);
+    return beginUserDirectoryAction(SwitchPurpose::OpenDir, {}, true);
+}
+
+bool Backend::openRecentProject(const QString& path)
+{
+    return beginUserDirectoryAction(SwitchPurpose::OpenDir, path, false);
 }
 
 bool Backend::renameAsset(const QString& assetVersionId, const QString& alias)
@@ -1713,6 +2140,7 @@ bool Backend::importFiles(const QStringList& paths) {
         refresh(QStringLiteral("没有导入文件"));
         return false;
     }
+    canvasMediaEdits_ += n;
     selectedAssetId_ = lastId;
     emit selectionChanged();
     rebuildEngine();
@@ -2309,17 +2737,17 @@ void Backend::startCanvasBridge(const QString& directory) {
 }
 
 bool Backend::canSaveCanvas() const {
-    return session_ && (isCanvasProjectId(liveCanvasId_) || canvasDirty());
+    return session_ && isCanvasProjectId(liveCanvasId_) && isCanvasScratchSession();
 }
 
 bool Backend::canvasDirty() const {
     if (!session_ || !canvasLinked()) return false;
-    return projectPath().startsWith(canvasScratch_.path() + "/")
-        && (revision() != savedCanvasRevision_ || canvasMediaEdits_ != savedCanvasMediaEdits_);
+    if (!isCanvasScratchSession()) return false;
+    return revision() != savedCanvasRevision_ || canvasMediaEdits_ != savedCanvasMediaEdits_;
 }
 
 void Backend::syncCanvas() {
-    if (canvasBusy() || !canvasLinked() || !pendingCanvas_.isEmpty() || canvasClosePending_) return;
+    if (canvasBusy() || !canvasLinked() || !pendingCanvas_.isEmpty() || pendingSwitch_.purpose != SwitchPurpose::None) return;
     canvasRequest_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
     QSaveFile request(QDir(canvasBridge_).filePath("request"));
     const auto id = canvasRequest_.toLatin1();
@@ -2363,7 +2791,16 @@ void Backend::acceptCanvasSnapshot(const QJsonObject& snapshot) {
     }
     pendingCanvas_ = snapshot;
     if (id != liveCanvasId_ && (isCanvasProjectId(liveCanvasId_) || canvasDirty())) {
-        emit confirmCanvasChange(projectName(), false);
+        if (pendingSwitch_.purpose != SwitchPurpose::None) {
+            refresh(QStringLiteral("请先完成当前的工程切换或保存确认"));
+            pendingCanvas_ = {};
+            return;
+        }
+        pendingSwitch_.purpose = SwitchPurpose::Sync;
+        pendingSwitch_.serial = ++switchSerial_;
+        pendingSwitch_.sourceRoot = projectPath();
+        pendingSwitch_.rememberRecent = false;
+        emit confirmCanvasChange(projectName(), QStringLiteral("sync"));
         return;
     }
     switchToPendingCanvas();
@@ -2471,16 +2908,24 @@ void Backend::saveCanvas() {
         emit canvasWorkflowChanged();
         if (!error.isEmpty()) {
             pendingCanvas_ = {};
-            canvasClosePending_ = false;
+            if (pendingSwitch_.savingContinuation)
+                clearPendingSwitch();
             refresh(error);
             return;
         }
         savedCanvasRevision_ = revisionAtStart;
         savedCanvasMediaEdits_ = mediaEditsAtStart;
         refresh(QStringLiteral("已保存「%1」").arg(name));
-        if ((canvasClosePending_ || !pendingCanvas_.isEmpty()) && canvasDirty())
-            emit confirmCanvasChange(projectName(), canvasClosePending_);
-        else finishCanvasChange();
+        if (pendingSwitch_.purpose != SwitchPurpose::None || !pendingCanvas_.isEmpty()) {
+            if (canvasDirty()) {
+                QString purpose = QStringLiteral("switch");
+                if (pendingSwitch_.purpose == SwitchPurpose::Close) purpose = QStringLiteral("close");
+                else if (pendingSwitch_.purpose == SwitchPurpose::Sync) purpose = QStringLiteral("sync");
+                emit confirmCanvasChange(projectName(), purpose);
+            } else {
+                finishCanvasChange();
+            }
+        }
     });
     job->setFuture(QtConcurrent::run([id, target = session_]() -> QString {
         try {
@@ -2515,24 +2960,60 @@ void Backend::saveCanvas() {
 
 bool Backend::requestCanvasClose() {
     if (canvasBusy()) return false;
+    if (pendingSwitch_.purpose != SwitchPurpose::None) return false;
     if (!canvasDirty()) return true;
-    canvasClosePending_ = true;
-    emit confirmCanvasChange(projectName(), true);
+    pendingSwitch_.purpose = SwitchPurpose::Close;
+    pendingSwitch_.serial = ++switchSerial_;
+    pendingSwitch_.sourceRoot = projectPath();
+    pendingSwitch_.rememberRecent = false;
+    emit confirmCanvasChange(projectName(), QStringLiteral("close"));
     return false;
 }
 
 void Backend::finishCanvasChange() {
-    if (std::exchange(canvasClosePending_, false)) emit canvasCloseApproved();
-    else switchToPendingCanvas();
+    continuePendingSwitch();
 }
 
 void Backend::resolveCanvasChange(const QString& action) {
-    if (canvasBusy()) return;
-    if (action == "save") saveCanvas();
-    else if (action == "discard") finishCanvasChange();
-    else {
+    if (canvasBusy() && action != QLatin1String("cancel")) return;
+    if (action == QLatin1String("save")) {
+        if (!canSaveCanvas()) {
+            // Dirty scratch without host canvas id: save as independent directory then continue.
+            const auto path = nativePickFolder(L"保存工程副本");
+            if (path.isEmpty()) {
+                // cancel leave
+                return;
+            }
+            const auto norm = normalizeProjectDir(path);
+            QString err;
+            if (!preflightDirectory(SwitchPurpose::CreateDir, norm, &err)) {
+                refresh(err);
+                return;
+            }
+            try {
+                session_->store().saveAs(montaduo::pathFromUtf8(norm.toStdString()));
+                {
+                    auto saved = montaduo::project::ProjectStore::open(montaduo::pathFromUtf8(norm.toStdString()));
+                    saved.collectMedia();
+                    saved.checkpoint();
+                }
+                savedCanvasRevision_ = revision();
+                savedCanvasMediaEdits_ = canvasMediaEdits_;
+                refresh(QStringLiteral("已保存工程副本到 %1").arg(norm));
+                // Do not remember anonymous copy as recent per plan.
+                finishCanvasChange();
+            } catch (const std::exception& ex) {
+                refresh(mapProjectError(QString::fromUtf8(ex.what())));
+            }
+            return;
+        }
+        pendingSwitch_.savingContinuation = true;
+        saveCanvas();
+    } else if (action == QLatin1String("discard")) {
+        finishCanvasChange();
+    } else {
         pendingCanvas_ = {};
-        canvasClosePending_ = false;
+        clearPendingSwitch();
     }
 }
 

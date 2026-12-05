@@ -142,8 +142,36 @@ ApplicationWindow {
                     MdMenu {
                         id: projectMenu
                         y: projectCrumb.height
-                        Action { text: "新建工程"; enabled: !backend.canvasLinked; onTriggered: backend.createProjectPrompt("") }
-                        Action { text: "打开工程"; enabled: !backend.canvasLinked; onTriggered: backend.openProjectPrompt("") }
+                        width: 280
+                        onAboutToShow: backend.refreshRecentProjects()
+                        Action { text: "新建工程"; onTriggered: backend.createProjectPrompt("") }
+                        Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
+                        MenuSeparator { }
+                        Instantiator {
+                            id: recentInstantiator
+                            model: backend.recentProjects
+                            delegate: MenuItem {
+                                text: (modelData.current ? "✓ " : "    ") + modelData.label + (modelData.missing ? "（失效）" : "")
+                                enabled: !(modelData.current === true)
+                                onTriggered: {
+                                    if (modelData.missing) {
+                                        removeRecentDialog.path = modelData.path
+                                        removeRecentDialog.label = modelData.label
+                                        removeRecentDialog.open()
+                                    } else {
+                                        backend.openRecentProject(modelData.path)
+                                    }
+                                }
+                            }
+                            onObjectAdded: function(index, object) { projectMenu.insertItem(3 + index, object) }
+                            onObjectRemoved: function(index, object) { projectMenu.removeItem(object) }
+                        }
+                        MenuItem {
+                            text: "无最近工程"
+                            enabled: false
+                            height: backend.recentProjects.length === 0 ? implicitHeight : 0
+                            visible: backend.recentProjects.length === 0
+                        }
                     }
                 }
                 MdAgentActivity {
@@ -428,9 +456,9 @@ ApplicationWindow {
 
     Connections {
         target: backend
-        function onConfirmCanvasChange(name, closing) {
+        function onConfirmCanvasChange(name, purpose) {
             canvasDialog.projectToSave = name
-            canvasDialog.switching = !closing
+            canvasDialog.purpose = purpose || "switch"
             canvasDialog.open()
         }
         function onCanvasCloseApproved() {
@@ -445,8 +473,9 @@ ApplicationWindow {
         anchors.centerIn: parent
         width: Math.min(480, root.width * 0.95)
         property string projectToSave
-        property bool switching
+        property string purpose: "switch"
         property string choice: "cancel"
+        readonly property string leaveVerb: purpose === "close" ? "关闭" : (purpose === "sync" ? "同步" : "切换")
         onAboutToShow: choice = "cancel"
         onOpened: saveProgress.forceActiveFocus()
         onClosed: backend.resolveCanvasChange(choice)
@@ -464,14 +493,45 @@ ApplicationWindow {
                 Layout.alignment: Qt.AlignRight
                 MdButton { text: "取消"; onClicked: canvasDialog.close() }
                 MdButton {
-                    text: canvasDialog.switching ? "放弃并同步" : "放弃并关闭"
+                    text: "放弃并" + canvasDialog.leaveVerb
                     onClicked: { canvasDialog.choice = "discard"; canvasDialog.close() }
                 }
                 MdButton {
                     id: saveProgress
                     primary: true
-                    text: canvasDialog.switching ? "保存并同步" : "保存并关闭"
+                    text: "保存并" + canvasDialog.leaveVerb
                     onClicked: { canvasDialog.choice = "save"; canvasDialog.close() }
+                }
+            }
+        }
+    }
+
+    MdDialog {
+        id: removeRecentDialog
+        heading: "最近工程不可用"
+        anchors.centerIn: parent
+        width: Math.min(480, root.width * 0.95)
+        property string path
+        property string label
+        ColumnLayout {
+            width: removeRecentDialog.availableWidth
+            spacing: 16
+            Text {
+                Layout.fillWidth: true
+                text: "「" + removeRecentDialog.label + "」当前无法打开。可从最近列表移除该条（不删除磁盘文件）。"
+                color: backend.displaySkin.text
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                MdButton { text: "取消"; onClicked: removeRecentDialog.close() }
+                MdButton {
+                    primary: true
+                    text: "从最近移除"
+                    onClicked: {
+                        backend.removeRecentProject(removeRecentDialog.path)
+                        removeRecentDialog.close()
+                    }
                 }
             }
         }

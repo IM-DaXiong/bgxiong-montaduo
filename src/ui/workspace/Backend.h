@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <QTemporaryDir>
 #include <QVariant>
+#include <QSettings>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -50,6 +51,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool canvasLinked READ canvasLinked NOTIFY canvasWorkflowChanged)
     Q_PROPERTY(bool canvasBusy READ canvasBusy NOTIFY canvasWorkflowChanged)
     Q_PROPERTY(bool canSaveCanvas READ canSaveCanvas NOTIFY projectChanged)
+    Q_PROPERTY(QVariantList recentProjects READ recentProjects NOTIFY recentProjectsChanged)
     Q_PROPERTY(bool agentRunActive READ agentRunActive NOTIFY agentRunChanged)
     Q_PROPERTY(QString agentRunId READ agentRunId NOTIFY agentRunChanged)
     Q_PROPERTY(QString agentRunStatus READ agentRunStatus NOTIFY agentRunChanged)
@@ -87,6 +89,13 @@ public:
     Q_INVOKABLE bool openProject(const QString& path);
     Q_INVOKABLE bool createProjectPrompt(const QString& fallbackPath = {});
     Q_INVOKABLE bool openProjectPrompt(const QString& fallbackPath = {});
+    Q_INVOKABLE bool openRecentProject(const QString& path);
+    Q_INVOKABLE void removeRecentProject(const QString& path);
+    Q_INVOKABLE void refreshRecentProjects();
+    Q_INVOKABLE void rememberRecentIfEligible(const QString& path);
+    QVariantList recentProjects() const { return recentProjects_; }
+    void setSettingsFileForTest(const QString& path);
+    void setRememberRecentEnabled(bool enabled) { rememberRecentEnabled_ = enabled; }
     Q_INVOKABLE QString search(const QString& text) const;
     Q_INVOKABLE bool undo();
     Q_INVOKABLE bool redo();
@@ -203,8 +212,9 @@ signals:
     void skinChanged();
     void importRequested();
     void canvasWorkflowChanged();
-    void confirmCanvasChange(const QString& name, bool closing);
+    void confirmCanvasChange(const QString& name, const QString& purpose);
     void canvasCloseApproved();
+    void recentProjectsChanged();
     void agentRunChanged();
     void agentFollowLiveChanged();
 
@@ -228,6 +238,31 @@ private:
     void readCanvasReply();
     void acceptCanvasSnapshot(const QJsonObject& snapshot);
     void switchToPendingCanvas();
+    enum class SwitchPurpose { None, Close, Sync, OpenDir, CreateDir };
+    struct PendingSwitch {
+        SwitchPurpose purpose{SwitchPurpose::None};
+        QString targetPath;
+        QString sourceRoot;
+        quint64 serial{0};
+        bool rememberRecent{false};
+        bool savingContinuation{false};
+    };
+    bool beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker);
+    bool preflightDirectory(SwitchPurpose purpose, const QString& path, QString* error) const;
+    bool switchBlockedByBusy(QString* reason) const;
+    void askLeaveCanvasOrContinue();
+    void continuePendingSwitch();
+    bool commitIndependentDirectory();
+    void clearCanvasBindingKeepBridge();
+    void clearPendingSwitch();
+    void rememberRecentProject(const QString& path);
+    void loadRecentProjects();
+    QString normalizeProjectDir(const QString& path) const;
+    bool sameProjectDir(const QString& a, const QString& b) const;
+    bool isInternalManagedPath(const QString& path) const;
+    bool isCanvasScratchSession() const;
+    QString mapProjectError(const QString& detail) const;
+    QSettings appSettings() const;
     void finishCanvasChange();
     bool canvasDirty() const;
     QTemporaryDir canvasScratch_;
@@ -245,7 +280,11 @@ private:
     int canvasMediaEdits_{0};
     int savedCanvasMediaEdits_{0};
     bool canvasJob_{false};
-    bool canvasClosePending_{false};
+    PendingSwitch pendingSwitch_;
+    quint64 switchSerial_{0};
+    QVariantList recentProjects_;
+    QString settingsFileOverride_;
+    bool rememberRecentEnabled_{true};
     QString status_{"未打开"};
     bool playing_{false};
     int playhead_{0};

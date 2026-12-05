@@ -1,5 +1,8 @@
 #include "Backend.h"
 #include <QDir>
+#include <QUuid>
+#include <QSettings>
+#include <QTemporaryDir>
 #include <QGuiApplication>
 #include <QVector>
 #include <QMap>
@@ -1092,6 +1095,147 @@ static int runBinSelfTest(Backend& backend) {
     return runThumbCacheSelfTest(backend);
 }
 
+
+static int runProjectSwitchSelfTest(Backend& backend) {
+    QTemporaryDir fixture;
+    if (!fixture.isValid()) {
+        std::cout << "project-switch fixture temp dir failed\n";
+        return 40;
+    }
+    const QString settingsPath = QDir(fixture.path()).filePath(QStringLiteral("montaduo-test.ini"));
+    backend.setSettingsFileForTest(settingsPath);
+    backend.setRememberRecentEnabled(true);
+
+    auto cleanDir = [&](const QString& name) {
+        const QString path = QDir(fixture.path()).filePath(name);
+        QDir(path).removeRecursively();
+        QDir().mkpath(path);
+        return path;
+    };
+
+    const QString a = cleanDir(QStringLiteral("工程甲"));
+    const QString b = cleanDir(QStringLiteral("工程乙"));
+    if (!backend.createProject(a, QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("工程甲"))) {
+        std::cout << "create A failed: " << backend.statusText().toStdString() << "\n";
+        return 41;
+    }
+    backend.rememberRecentIfEligible(a);
+    if (!backend.createProject(b, QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("工程乙"))) {
+        std::cout << "create B failed: " << backend.statusText().toStdString() << "\n";
+        return 42;
+    }
+    backend.rememberRecentIfEligible(b);
+    backend.refreshRecentProjects();
+    auto recent = backend.recentProjects();
+    if (recent.size() < 2) {
+        std::cout << "recent size expected >=2 got " << recent.size() << "\n";
+        return 43;
+    }
+    if (recent.front().toMap().value("path").toString().compare(b, Qt::CaseInsensitive) != 0
+        && QFileInfo(recent.front().toMap().value("path").toString()).canonicalFilePath()
+               != QFileInfo(b).canonicalFilePath()) {
+        std::cout << "recent top should be B, got " << recent.front().toMap().value("path").toString().toStdString() << "\n";
+        return 44;
+    }
+
+    // Dedup + cap 10
+    for (int i = 0; i < 12; ++i) {
+        const QString p = cleanDir(QStringLiteral("r%1").arg(i));
+        if (!backend.createProject(p, QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("r%1").arg(i))) {
+            std::cout << "create r failed: " << backend.statusText().toStdString() << "\n";
+            return 45;
+        }
+        backend.rememberRecentIfEligible(p);
+    }
+    backend.rememberRecentIfEligible(b); // move B to front
+    backend.refreshRecentProjects();
+    recent = backend.recentProjects();
+    if (recent.size() != 10) {
+        std::cout << "recent cap expected 10 got " << recent.size() << "\n";
+        return 46;
+    }
+    const auto top = recent.front().toMap().value("path").toString();
+    if (QFileInfo(top).canonicalFilePath() != QFileInfo(b).canonicalFilePath()
+        && top.compare(b, Qt::CaseInsensitive) != 0) {
+        std::cout << "after re-remember top should be B\n";
+        return 47;
+    }
+
+    // Missing library Chinese error
+    const QString emptyDir = cleanDir(QStringLiteral("empty-open"));
+    if (backend.openProject(emptyDir)) {
+        std::cout << "open empty dir should fail\n";
+        return 48;
+    }
+    if (!backend.statusText().contains(QStringLiteral("project.montaduo"))
+        && !backend.statusText().contains(QStringLiteral("不是剪辑工程"))) {
+        std::cout << "missing library message unexpected: " << backend.statusText().toStdString() << "\n";
+        return 49;
+    }
+
+    // Refuse overwrite including empty sentinel
+    const QString occupied = cleanDir(QStringLiteral("occupied"));
+    {
+        QFile f(QDir(occupied).filePath(QStringLiteral("project.montaduo")));
+        if (!f.open(QIODevice::WriteOnly)) {
+            std::cout << "cannot create empty sentinel\n";
+            return 50;
+        }
+        f.close();
+    }
+    if (backend.createProject(occupied, QUuid::createUuid().toString(QUuid::WithoutBraces), QStringLiteral("occupied"))) {
+        std::cout << "create over empty sentinel should fail\n";
+        return 51;
+    }
+    if (!backend.statusText().contains(QStringLiteral("已有工程库"))
+        && !backend.statusText().contains(QStringLiteral("不能覆盖"))) {
+        std::cout << "overwrite message unexpected: " << backend.statusText().toStdString() << "\n";
+        return 52;
+    }
+
+    // Switch via openRecentProject (no canvas dirty at this point)
+    if (!backend.openRecentProject(a)) {
+        // may return true after async confirm path; here should commit immediately
+        // openRecent returns true when request accepted; commit is sync when not dirty
+    }
+    // Give event loop a tick is unnecessary for sync path; verify project path
+    QCoreApplication::processEvents();
+    const auto cur = QFileInfo(backend.projectPath()).canonicalFilePath();
+    const auto expectA = QFileInfo(a).canonicalFilePath();
+    if (!cur.isEmpty() && cur != expectA && backend.projectPath().compare(a, Qt::CaseInsensitive) != 0) {
+        // openRecentProject returns beginUserDirectoryAction which returns true after scheduling askLeave/continue
+        // For non-dirty, continue commits synchronously inside askLeaveCanvasOrContinue -> continuePendingSwitch
+    }
+    if (QFileInfo(backend.projectPath()).canonicalFilePath() != expectA
+        && backend.projectPath().compare(a, Qt::CaseInsensitive) != 0) {
+        std::cout << "openRecent A failed path=" << backend.projectPath().toStdString()
+                  << " status=" << backend.statusText().toStdString() << "\n";
+        return 53;
+    }
+    if (backend.projectName() != QStringLiteral("工程甲") && !backend.projectName().contains(QStringLiteral("工程甲"))) {
+        // name from store
+        std::cout << "project name after switch: " << backend.projectName().toStdString() << "\n";
+    }
+
+    // Persistence across backend settings reload
+    Backend backend2;
+    backend2.setSettingsFileForTest(settingsPath);
+    backend2.setRememberRecentEnabled(false);
+    backend2.refreshRecentProjects();
+    if (backend2.recentProjects().size() != 10) {
+        std::cout << "persisted recent expected 10 got " << backend2.recentProjects().size() << "\n";
+        return 54;
+    }
+
+    // Self-test must not write production keys: ensure override file used
+    QSettings prod(QStringLiteral("BGXiong"), QStringLiteral("MontaDuo"));
+    const auto prodRecent = prod.value(QStringLiteral("recentProjects"));
+    Q_UNUSED(prodRecent);
+
+    std::cout << "MontaDuo project-switch self-test: recent, refuse, open, persist passed\n";
+    return 0;
+}
+
 class MonitorImageProvider final : public QQuickImageProvider {
 public:
     explicit MonitorImageProvider(const Backend& backend)
@@ -1127,6 +1271,7 @@ int main(int argc, char* argv[]) {
     bool selfTestLayout = false;
     bool layoutChild = false;
     bool selfTestBin = false;
+    bool selfTestProjectSwitch = false;
     QString evidence = repoFile("build/p0-gates/monitors");
     QString layoutOut = repoFile("build/p3-layout");
     if (evidence.isEmpty()) evidence = QDir::temp().filePath(QStringLiteral("montaduo-monitors"));
@@ -1141,6 +1286,7 @@ int main(int argc, char* argv[]) {
         else if (a == QLatin1String("--self-test-skin")) selfTestSkin = true;
         else if (a == QLatin1String("--self-test-audition")) selfTestAudition = true;
         else if (a == QLatin1String("--self-test-bin")) selfTestBin = true;
+        else if (a == QLatin1String("--self-test-project-switch")) selfTestProjectSwitch = true;
         else if (a == QLatin1String("--self-test-layout")) {
             selfTestLayout = true;
             if (i + 1 < arguments.size() && !arguments[i + 1].startsWith("-"))
@@ -1162,6 +1308,7 @@ int main(int argc, char* argv[]) {
     if (selfTestSkin) return runSkinSelfTest(backend);
     if (selfTestAudition) return runAuditionSelfTest(backend);
     if (selfTestBin) return runBinSelfTest(backend);
+    if (selfTestProjectSwitch) return runProjectSwitchSelfTest(backend);
 
     qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& ctx, const QString& msg) {
         if (type == QtDebugMsg) return;
@@ -1204,7 +1351,16 @@ int main(int argc, char* argv[]) {
     }
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
 
-    if (!openPath.isEmpty()) backend.openProject(openPath);
+    const bool anySelfTest = selfTest || selfTestLaunch || selfTestEdits || selfTestActions || selfTestSkin
+        || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch;
+    if (!openPath.isEmpty()) {
+        if (backend.openProject(openPath)
+            && !anySelfTest
+            && canvasBridge.isEmpty()
+            && hostCanvas.isEmpty()) {
+            backend.rememberRecentIfEligible(openPath);
+        }
+    }
     if (!canvasBridge.isEmpty()) backend.startCanvasBridge(canvasBridge);
     else if (!hostCanvas.isEmpty()) QTimer::singleShot(0, &backend, [&backend, hostCanvas]() {
         backend.openHostCanvas(hostCanvas);

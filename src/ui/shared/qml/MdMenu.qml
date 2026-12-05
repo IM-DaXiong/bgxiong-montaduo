@@ -20,7 +20,10 @@ Menu {
         padding: 0
         contentItem: Text {
             text: menuItem.text
-            color: menuItem.highlighted ? backend.displaySkin.selectedRowText : backend.displaySkin.text
+            color: !menuItem.enabled
+                   ? backend.displaySkin.textMuted
+                   : (menuItem.highlighted ? backend.displaySkin.selectedRowText : backend.displaySkin.text)
+            opacity: menuItem.enabled ? 1.0 : 0.55
             font.pixelSize: 14
             verticalAlignment: Text.AlignVCenter
             leftPadding: 12
