@@ -737,7 +737,8 @@ static bool readRgb(mlt_frame frame, mlt_profile profile, int& width, int& heigh
     return true;
 }
 
-bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb) {
+bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
+                         int maxDimension) {
     if (!tractor_) return false;
     auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
     if (frame < 0 || frame >= mlt_producer_get_playtime(producer)) return false;
@@ -748,6 +749,11 @@ bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uin
     if (!fr) return false;
     int w = profile ? profile->width : 0;
     int h = profile ? profile->height : 0;
+    const auto longestSide = std::max(w, h);
+    if (maxDimension > 0 && longestSide > maxDimension) {
+        w = std::max(2, (w * maxDimension / longestSide) & ~1);
+        h = std::max(2, (h * maxDimension / longestSide) & ~1);
+    }
     const bool ok = readRgb(fr, profile, w, h, rgb);
     if (ok) {
         width = w;

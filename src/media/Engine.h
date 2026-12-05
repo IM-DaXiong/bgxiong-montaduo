@@ -77,7 +77,8 @@ public:
     void setMinFrames(int64_t frames);
     bool buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio = {});
     bool grabFrame(int64_t frame, const std::filesystem::path& ppmPath);
-    bool getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb);
+    bool getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
+                     int maxDimension = 0);
     bool getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                           int maxW = 0, int maxH = 0);
     bool getMediaAudioPeaks(const std::filesystem::path& media, int64_t beginFrame, int64_t endFrame, int buckets,

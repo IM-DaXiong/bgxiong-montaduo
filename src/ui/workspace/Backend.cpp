@@ -578,9 +578,11 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
     if (playing_) pause();
     const int requested = std::max(0, frame);
     auto& position = program ? playhead_ : sourcePlayhead_;
+    bool finishedProgramDrag = false;
 #ifdef MONTADUO_HAS_MEDIA
     const auto* range = program && scrubGraph_ ? scrubGraph_->pictureRangeAt(requested) : nullptr;
     if (program) {
+        finishedProgramDrag = programDragging_ && !dragging;
         const int direction = (requested > position) - (requested < position);
         const bool reversed = direction && programScrubDirection_ && direction != programScrubDirection_;
         const bool crossedGap = scrubGraph_ && range != scrubGraph_->pictureRangeAt(position);
@@ -591,10 +593,13 @@ void Backend::scrubMonitor(bool program, int frame, bool dragging) {
 #else
     Q_UNUSED(dragging);
 #endif
-    if (position == requested) return;
-    position = requested;
-    if (program) emit playheadChanged();
-    else emit sourcePlayheadChanged();
+    if (position == requested) {
+        if (!finishedProgramDrag) return;
+    } else {
+        position = requested;
+        if (program) emit playheadChanged();
+        else emit sourcePlayheadChanged();
+    }
 #ifdef MONTADUO_HAS_MEDIA
     auto& serial = program ? programScrubSerial_ : sourceScrubSerial_;
     ++serial;
@@ -621,6 +626,7 @@ void Backend::renderPendingScrub() {
     const auto context = scrubContext_;
     const auto serial = program ? programScrubSerial_ : sourceScrubSerial_;
     const auto epoch = programScrubEpoch_;
+    const int previewLimit = program && programDragging_ ? 960 : 0;
     scrubInFlight_ = true;
     auto* worker = new QFutureWatcher<QImage>(this);
     connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program] {
@@ -641,7 +647,7 @@ void Backend::renderPendingScrub() {
         }
         renderPendingScrub();
     });
-    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame]() -> QImage {
+    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame, previewLimit]() -> QImage {
         try {
             if (!graph->engine) {
                 graph->engine = std::make_unique<montaduo::media::Engine>();
@@ -652,7 +658,7 @@ void Backend::renderPendingScrub() {
             int width = 0, height = 0;
             std::vector<uint8_t> pixels;
             const bool decoded = program
-                ? graph->programReady && graph->engine->getFrameRgb(frame, width, height, pixels)
+                ? graph->programReady && graph->engine->getFrameRgb(frame, width, height, pixels, previewLimit)
                 : !source.empty() && graph->engine->getMediaFrameRgb(source, frame, width, height, pixels);
             return decoded ? rgbToImage(width, height, pixels) : QImage{};
         } catch (const std::exception&) {

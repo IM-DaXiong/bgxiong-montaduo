@@ -1652,6 +1652,11 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
     mouse(QEvent::MouseButtonPress, pointAt(0), Qt::LeftButton, Qt::LeftButton);
     QVector<double> swapTimes;
     int swaps = 0;
+    int draftCount = 0;
+    const auto draft = QObject::connect(&backend, &Backend::framesChanged, &window, [&] {
+        const auto image = backend.programFrame();
+        if (!image.isNull() && std::max(image.width(), image.height()) <= 960) ++draftCount;
+    });
     const auto swapped = QObject::connect(&window, &QQuickWindow::frameSwapped, &window, [&] { ++swaps; });
     for (const int frame : {4, 8, 12, 16, 20, 24, 32, 47, 48, 54, 48, 47, 32, 24}) {
         const int previous = swaps;
@@ -1666,17 +1671,19 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
         if (!waitFor([&] { return swaps > previous; }, 1000)) return 58;
         swapTimes.push_back(elapsed.nsecsElapsed() / 1e6);
     }
+    if (!waitFor([&] { return draftCount > 0; }, 3000)) return 61;
     QElapsedTimer settle;
     settle.start();
     mouse(QEvent::MouseButtonRelease, pointAt(24), Qt::LeftButton, Qt::NoButton);
     const bool exact = waitFor([&] { return backend.programFrame() == greenFrame; }, 5000);
     QObject::disconnect(swapped);
+    QObject::disconnect(draft);
     if (!exact || backend.revision() != revision) return 59;
 
     std::sort(swapTimes.begin(), swapTimes.end());
     std::cout << "timeline_drag samples=" << swapTimes.size() << " swap_p50_ms=" << swapTimes[swapTimes.size() / 2]
               << " swap_p95_ms=" << swapTimes[static_cast<qsizetype>(std::ceil(swapTimes.size() * 0.95)) - 1]
-              << " max_ms=" << swapTimes.back() << " final_preview_ms=" << settle.nsecsElapsed() / 1e6 << std::endl;
+              << " max_ms=" << swapTimes.back() << " draft_frames=" << draftCount << " final_preview_ms=" << settle.nsecsElapsed() / 1e6 << std::endl;
     QDir().mkpath(evidence);
     if (!window.grabWindow().save(QDir(evidence).filePath("timeline.png"))) return 60;
     return 0;
