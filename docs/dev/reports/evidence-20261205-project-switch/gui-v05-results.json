@@ -1,0 +1,17 @@
+[
+  {
+    "case": "V05-menu-items",
+    "result": "PASS",
+    "detail": "['新建工程', '打开工程', '', '✓ proj-beta', '    proj-alpha', '']"
+  },
+  {
+    "case": "V05-current-mark",
+    "result": "PASS",
+    "detail": "['✓ proj-beta']"
+  },
+  {
+    "case": "V05-recent-click",
+    "result": "PASS",
+    "detail": "MontaDuo 剪辑台 — AlphaProject"
+  }
+]

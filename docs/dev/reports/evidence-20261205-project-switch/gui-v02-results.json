@@ -1,0 +1,17 @@
+[
+  {
+    "case": "V02-import",
+    "result": "PASS",
+    "detail": "imported via dialog"
+  },
+  {
+    "case": "V02-confirm-shown",
+    "result": "FAIL",
+    "detail": "no confirm title=MontaDuo 剪辑台 — 临时工程"
+  },
+  {
+    "case": "V02-save-fail",
+    "result": "NOT_RUN",
+    "detail": "未稳妥伪造保存失败"
+  }
+]
