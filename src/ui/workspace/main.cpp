@@ -36,6 +36,7 @@
 #include <QQuickImageProvider>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QMouseEvent>
 #include <QQuickStyle>
 #include <QScreen>
 #include <iostream>
@@ -431,6 +432,9 @@ static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
         if (b->isVisible() && b->width() >= 16 && b->height() >= 16) visibleTools++;
     };
     for (auto* b : buttons) addAction(b);
+    QVector<QQuickItem*> saveButtons;
+    collectNamed(root, "headerSave", saveButtons);
+    for (auto* b : saveButtons) addAction(b);
     for (auto* b : transportBtns) addAction(b);
     std::cout << "ui_toolbar=" << toolbar.size()
               << " workspaceHeader=" << header.size()
@@ -1549,6 +1553,135 @@ static int runProjectSwitchSelfTest(Backend& backend) {
     return 0;
 }
 
+// Run with the 24 fps fixture described in the timeline acceptance record.
+static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QString& evidence) {
+    const auto item = [](QQuickItem* parent, const char* name) -> QQuickItem* {
+        QVector<QQuickItem*> matches;
+        collectNamed(parent, name, matches);
+        return matches.isEmpty() ? nullptr : matches.front();
+    };
+    if (backend.projectName().isEmpty()) return 40;
+    const auto waitFor = [](const auto& condition, int timeoutMs) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!condition() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents();
+            QThread::msleep(1);
+        }
+        return condition();
+    };
+    if (!waitFor([&] { return window.isExposed(); }, 3000)) return 41;
+    const auto black = [](const QImage& image) {
+        return !image.isNull() && image.pixelColor(image.width() / 2, image.height() / 2) == QColor(Qt::black);
+    };
+    backend.setPlayhead(18);
+    const auto topLayer = backend.programFrame();
+    const auto blue = topLayer.isNull() ? QColor() : topLayer.pixelColor(20, 20);
+    if (!blue.isValid() || blue.blue() <= blue.red()) return 42;
+    backend.setPlayhead(24);
+    const auto greenFrame = backend.programFrame();
+    backend.setPlayhead(48);
+    if (!black(backend.programFrame()) || black(backend.sourceFrame())) return 43;
+    backend.setPlayhead(548);
+    if (!black(backend.programFrame())) return 44;
+    backend.setPlayhead(0);
+    backend.scrubMonitor(true, 24);
+    backend.scrubMonitor(true, 54);
+    if (!black(backend.programFrame())) return 45;
+    bool repaintedPastGap = false;
+    const auto gapCheck = QObject::connect(&backend, &Backend::framesChanged, &window, [&] {
+        if (backend.playhead() == 54 && !black(backend.programFrame())) repaintedPastGap = true;
+    });
+    waitFor([&] { return repaintedPastGap; }, 250);
+    QObject::disconnect(gapCheck);
+    if (repaintedPastGap) return 46;
+    backend.scrubMonitor(true, 24);
+    if (!waitFor([&] { return backend.programFrame() == greenFrame; }, 5000)) return 47;
+
+    auto* root = window.contentItem();
+    auto* timeline = item(root, "timeline");
+    auto* ruler = item(root, "timelineRuler");
+    auto* pointer = item(root, "timelinePlayheadPointer");
+    auto* split = item(root, "timelineTrackSplit");
+    auto* v3 = item(root, "timelineTrack.V3");
+    auto* v2 = item(root, "timelineTrack.V2");
+    auto* v1 = item(root, "timelineTrack.V1");
+    auto* a1 = item(root, "timelineTrack.A1");
+    auto* a2 = item(root, "timelineTrack.A2");
+    auto* save = item(root, "headerSave");
+    auto* exportButton = item(root, "headerExport");
+    if (!timeline || !ruler || !pointer || !split || !v3 || !v2 || !v1 || !a1 || !a2 || !save || !exportButton) return 48;
+    const auto y = [](QQuickItem* row) { return row->mapToScene({0, 0}).y(); };
+    if (!(y(v3) < y(v2) && y(v2) < y(v1) && y(v1) + v1->height() < y(a1) && y(a1) < y(a2))) return 49;
+    if (ruler->height() != 14 || save->property("kind").toString() != "saveProject"
+        || save->size() != exportButton->size() || save->property("primary") != exportButton->property("primary")) return 50;
+    for (const auto* name : {"winMin", "winMax", "winClose"}) {
+        const auto* control = item(root, name);
+        if (!control || control->width() != 32 || control->height() != 32) return 51;
+    }
+    const auto mouse = [&](QEvent::Type type, QPointF point, Qt::MouseButton button, Qt::MouseButtons held) {
+        QMouseEvent event(type, point, point, window.mapToGlobal(point), button, held, Qt::NoModifier);
+        QCoreApplication::sendEvent(&window, &event);
+    };
+    const auto drag = [&](QPointF from, QPointF delta, Qt::MouseButton button) {
+        mouse(QEvent::MouseButtonPress, from, button, button);
+        mouse(QEvent::MouseMove, from + delta, Qt::NoButton, button);
+        mouse(QEvent::MouseButtonRelease, from + delta, button, Qt::NoButton);
+        QCoreApplication::processEvents();
+    };
+    const auto revision = backend.revision();
+    const auto originalHeight = a1->height();
+    const auto a2Height = a2->height();
+    drag(a1->mapToScene({220, originalHeight - 2}), {0, 10}, Qt::LeftButton);
+    if (a1->height() <= originalHeight || a2->height() != a2Height) return 52;
+    auto* splitHandle = item(split, "splitHandle");
+    if (!splitHandle) return 53;
+    const auto splitY = y(splitHandle);
+    drag(splitHandle->mapToScene({260, 3}), {0, -24}, Qt::LeftButton);
+    if (y(splitHandle) >= splitY) return 54;
+    const auto panFrom = a1->mapToScene({400, 14});
+    drag(panFrom, {-130, 0}, Qt::MiddleButton);
+    if (timeline->property("scrollX").toReal() < 100 || backend.revision() != revision) return 55;
+    drag(panFrom, {160, 0}, Qt::MiddleButton);
+    if (timeline->property("scrollX").toReal() != 0) return 56;
+
+    const auto pointAt = [&](int frame) {
+        return ruler->mapToScene({timeline->property("nameWidth").toReal() + frame * 8, 5});
+    };
+    backend.setPlayhead(0);
+    mouse(QEvent::MouseButtonPress, pointAt(0), Qt::LeftButton, Qt::LeftButton);
+    QVector<double> swapTimes;
+    int swaps = 0;
+    const auto swapped = QObject::connect(&window, &QQuickWindow::frameSwapped, &window, [&] { ++swaps; });
+    for (const int frame : {4, 8, 12, 16, 20, 24, 32, 47, 48, 54, 48, 47, 32, 24}) {
+        const int previous = swaps;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        mouse(QEvent::MouseMove, pointAt(frame), Qt::NoButton, Qt::LeftButton);
+        if (backend.playhead() != frame || std::abs(pointer->mapToScene({6, 0}).x() - pointAt(frame).x()) > 1) {
+            std::cerr << "scrub requested=" << frame << " actual=" << backend.playhead()
+                      << " marker_x=" << pointer->mapToScene({6, 0}).x() << " expected_x=" << pointAt(frame).x() << '\n';
+            return 57;
+        }
+        if (!waitFor([&] { return swaps > previous; }, 1000)) return 58;
+        swapTimes.push_back(elapsed.nsecsElapsed() / 1e6);
+    }
+    QElapsedTimer settle;
+    settle.start();
+    mouse(QEvent::MouseButtonRelease, pointAt(24), Qt::LeftButton, Qt::NoButton);
+    const bool exact = waitFor([&] { return backend.programFrame() == greenFrame; }, 5000);
+    QObject::disconnect(swapped);
+    if (!exact || backend.revision() != revision) return 59;
+
+    std::sort(swapTimes.begin(), swapTimes.end());
+    std::cout << "timeline_drag samples=" << swapTimes.size() << " swap_p50_ms=" << swapTimes[swapTimes.size() / 2]
+              << " swap_p95_ms=" << swapTimes[static_cast<qsizetype>(std::ceil(swapTimes.size() * 0.95)) - 1]
+              << " max_ms=" << swapTimes.back() << " final_preview_ms=" << settle.nsecsElapsed() / 1e6 << std::endl;
+    QDir().mkpath(evidence);
+    if (!window.grabWindow().save(QDir(evidence).filePath("timeline.png"))) return 60;
+    return 0;
+}
+
 class MonitorImageProvider final : public QQuickImageProvider {
 public:
     explicit MonitorImageProvider(const Backend& backend)
@@ -1577,6 +1710,7 @@ int main(int argc, char* argv[]) {
     bool selfTest = false;
     bool selfTestLaunch = false;
     bool selfTestMonitors = false;
+    bool selfTestTimeline = false;
     bool selfTestEdits = false;
     bool selfTestActions = false;
     bool selfTestSkin = false;
@@ -1595,6 +1729,11 @@ int main(int argc, char* argv[]) {
         const auto& a = arguments[i];
         if (a == QLatin1String("--self-test")) selfTest = true;
         else if (a == QLatin1String("--self-test-launch")) selfTestLaunch = true;
+        else if (a == QLatin1String("--self-test-timeline")) {
+            selfTestTimeline = true;
+            if (i + 1 < arguments.size() && !arguments[i + 1].startsWith("-"))
+                evidence = arguments[++i];
+        }
         else if (a == QLatin1String("--self-test-edits")) selfTestEdits = true;
         else if (a == QLatin1String("--self-test-actions")) selfTestActions = true;
         else if (a == QLatin1String("--self-test-skin")) selfTestSkin = true;
@@ -1618,6 +1757,12 @@ int main(int argc, char* argv[]) {
     }
 
     Backend backend;
+    QTemporaryDir timelineSettings;
+    if (selfTestTimeline) {
+        if (!timelineSettings.isValid()) return 2;
+        backend.setSettingsFileForTest(timelineSettings.filePath("settings.ini"));
+        backend.setLayoutValue("timelineScale", 8);
+    }
     if (selfTestEdits) return runEditSelfTest(backend);
     if (selfTestActions) return runActionSelfTest(backend);
     if (selfTestSkin) return runSkinSelfTest(backend);
@@ -1668,7 +1813,7 @@ int main(int argc, char* argv[]) {
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
 
     const bool anySelfTest = selfTest || selfTestLaunch || selfTestEdits || selfTestActions || selfTestSkin
-        || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch || selfTestCanvasSync;
+        || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch || selfTestCanvasSync || selfTestTimeline;
     if (!openPath.isEmpty()) {
         if (backend.openProject(openPath)
             && !anySelfTest
@@ -1696,6 +1841,11 @@ int main(int argc, char* argv[]) {
         const int imported = runImportPathSelfTest(backend);
         if (imported != 0) return imported;
         return runThumbCacheSelfTest(backend);
+    }
+    if (selfTestTimeline) {
+        const auto windows = engine.rootObjects();
+        auto* window = windows.isEmpty() ? nullptr : qobject_cast<QQuickWindow*>(windows.first());
+        return window ? runTimelineSelfTest(*window, backend, evidence) : 2;
     }
     if (selfTestMonitors) {
         QDir().mkpath(evidence);

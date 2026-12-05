@@ -7,6 +7,7 @@ Item {
     id: root
     property string title: "监视器"
     property int playhead: 0
+    property real frameRate: 24
     property bool program: false
     property int timelineEnd: -1
     property int sourceEnd: {
@@ -17,7 +18,7 @@ Item {
     signal activated()
 
     function tc(frame) {
-        var fps = 24
+        var fps = Math.max(1, Math.round(root.frameRate))
         var f = Math.max(0, Math.floor(frame))
         var ff = f % fps
         var tot = Math.floor(f / fps)
@@ -172,11 +173,11 @@ Item {
                         y: Math.round((seek.availableHeight - height) / 2)
                         x: seek.leftPadding + seek.visualPosition * (seek.availableWidth - width)
                     }
-                    function scrubTo(frame) {
+                    function scrubTo(frame, dragging) {
                         root.activated()
-                        backend.scrubMonitor(root.program, Math.round(frame))
+                        backend.scrubMonitor(root.program, Math.round(frame), dragging)
                     }
-                    onMoved: scrubTo(value)
+                    onMoved: scrubTo(value, false)
                     MouseArea {
                         id: scrubMouse
                         objectName: "monitorScrubMouse"
@@ -185,19 +186,20 @@ Item {
                         preventStealing: true
                         cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
 
-                        function scrubAt(x) {
+                        function scrubAt(x, dragging) {
                             const handleWidth = seek.handle.width
                             const span = Math.max(1, seek.availableWidth - handleWidth)
                             const ratio = Math.max(0, Math.min(1, (x - seek.leftPadding - handleWidth / 2) / span))
-                            seek.scrubTo(seek.from + (seek.to - seek.from) * (seek.mirrored ? 1 - ratio : ratio))
+                            seek.scrubTo(seek.from + (seek.to - seek.from) * (seek.mirrored ? 1 - ratio : ratio), dragging)
                         }
 
                         onPressed: function(mouse) {
                             seek.forceActiveFocus(Qt.MouseFocusReason)
-                            scrubAt(mouse.x)
+                            scrubAt(mouse.x, true)
                         }
-                        onPositionChanged: function(mouse) { if (pressed) scrubAt(mouse.x) }
-                        onReleased: function(mouse) { scrubAt(mouse.x) }
+                        onPositionChanged: function(mouse) { if (pressed) scrubAt(mouse.x, true) }
+                        onReleased: function(mouse) { scrubAt(mouse.x, false) }
+                        onCanceled: backend.scrubMonitor(root.program, root.playhead)
                     }
                 }
             }

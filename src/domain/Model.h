@@ -43,7 +43,7 @@ struct Clip {
 struct Track {
     Id trackId;
     TrackKind kind{TrackKind::Video};
-    int index{0};  // video: 0 is the top-most layer
+    int index{0};  // video: 0 is the base layer
     bool locked{false};
     bool muted{false};
     double gainDb{0.0};

@@ -101,7 +101,7 @@ ApplicationWindow {
             RowLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 22
-                anchors.rightMargin: 146
+                anchors.rightMargin: windowControls.width + 10
                 spacing: 12
                 z: 1
                 clip: true
@@ -188,16 +188,17 @@ ApplicationWindow {
                     Layout.maximumWidth: 180
                 }
                 MdIconButton { objectName: "headerAgent"; kind: "copyAgent"; tooltipText: "复制给智能体"; onClicked: backend.copyAgentHandoff() }
-                MdButton {
+                MdIconButton {
+                    objectName: "headerSave"
                     actionId: "project.saveCanvas"
-                    text: "保存"
+                    kind: "saveProject"
+                    tooltipText: "保存"
                     enabled: backend.canSaveCanvas && !backend.canvasBusy
                     onClicked: backend.saveCanvas()
                 }
                 MdIconButton {
                     objectName: "headerExport"
                     kind: "exportProject"
-                    primary: true
                     tooltipText: "导出工程"
                     onClicked: exportMenu.popup()
                     MdMenu {
@@ -224,7 +225,7 @@ ApplicationWindow {
                     ]
                     delegate: Rectangle {
                         objectName: modelData.id
-                        width: 46
+                        width: height
                         height: 32
                         radius: 4
                         color: closeHover.hovered && modelData.danger ? backend.displaySkin.bgLocked : (btnHover.hovered ? backend.displaySkin.buttonHover : "transparent")
@@ -327,6 +328,7 @@ ApplicationWindow {
                             rightItem: MdMonitor {
                                 objectName: "programMonitor"
                                 timelineEnd: timelineSurface.lastFrame - 1
+                                frameRate: timelineSurface.frameRate
                                 anchors.fill: parent
                                 title: "时间线监视器"
                                 playhead: backend.playhead

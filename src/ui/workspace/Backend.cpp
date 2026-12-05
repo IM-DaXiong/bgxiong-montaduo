@@ -195,6 +195,15 @@ struct Backend::ScrubGraph {
     montaduo::Sequence sequence;
     std::unordered_map<std::string, std::filesystem::path> paths;
     int64_t length = 0;
+    std::vector<montaduo::HalfOpenRange> videoRanges;
+    QImage black;
+
+    const montaduo::HalfOpenRange* pictureRangeAt(int frame) const {
+        const auto next = std::upper_bound(videoRanges.begin(), videoRanges.end(), frame,
+            [](int position, const auto& range) { return position < range.begin; });
+        if (next == videoRanges.begin() || frame >= std::prev(next)->end) return nullptr;
+        return &*std::prev(next);
+    }
     std::unique_ptr<montaduo::media::Engine> engine;
     bool programReady = false;
 };
@@ -211,6 +220,7 @@ void Backend::rebuildEngine() {
     programUrl_.clear();
     sourceUrl_.clear();
     programFrame_ = {};
+    programBlank_ = false;
     sourceFrame_ = {};
     media_.reset();
     sourceMedia_.clear();
@@ -262,6 +272,22 @@ void Backend::rebuildEngine() {
     scrubGraph_->sequence = std::move(seq);
     scrubGraph_->paths = std::move(map);
     scrubGraph_->length = maxFrames;
+    auto& ranges = scrubGraph_->videoRanges;
+    for (const auto& track : scrubGraph_->sequence.videoTracks) {
+        for (const auto& clip : track.clips) {
+            if (clip.enabled) ranges.push_back(clip.timeline);
+        }
+    }
+    std::sort(ranges.begin(), ranges.end(),
+        [](const auto& left, const auto& right) { return left.begin < right.begin; });
+    size_t merged = 0;
+    for (const auto range : ranges) {
+        if (merged > 0 && range.begin <= ranges[merged - 1].end)
+            ranges[merged - 1].end = std::max(ranges[merged - 1].end, range.end);
+        else
+            ranges[merged++] = range;
+    }
+    ranges.resize(merged);
     const bool hasTimelineClips = maxFrames > 0 || std::any_of(scrubGraph_->sequence.audioTracks.begin(), scrubGraph_->sequence.audioTracks.end(),
         [](const auto& track) { return !track.clips.empty(); });
     if (!programGraphReady_ && hasTimelineClips)
@@ -287,6 +313,21 @@ void Backend::publishMonitorFrame(bool program, QImage frame) {
         .arg(++monitorFrameRevision_);
 }
 
+QImage Backend::blankProgramFrame() {
+#ifdef MONTADUO_HAS_MEDIA
+    if (scrubGraph_) {
+        const auto& seq = scrubGraph_->sequence;
+        auto& black = scrubGraph_->black;
+        if (black.isNull()) {
+            black = QImage(seq.width, seq.height, QImage::Format_RGB888);
+            black.fill(Qt::black);
+        }
+        return black;
+    }
+#endif
+    return {};
+}
+
 void Backend::pullFrames() {
 #ifdef MONTADUO_HAS_MEDIA
     ++scrubContext_;
@@ -299,9 +340,11 @@ void Backend::pullFrames() {
     }
     int w = 0, h = 0;
     std::vector<uint8_t> rgb;
-    if (programGraphReady_ && media_->getFrameRgb(playhead_, w, h, rgb)) {
+    const bool blank = scrubGraph_ && !scrubGraph_->pictureRangeAt(playhead_);
+    programFrame_ = blank ? blankProgramFrame() : QImage{};
+    programBlank_ = blank;
+    if (!blank && programGraphReady_ && media_->getFrameRgb(playhead_, w, h, rgb))
         programFrame_ = rgbToImage(w, h, rgb);
-    }
     if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb)) {
         sourceFrame_ = rgbToImage(w, h, rgb);
     } else if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, playhead_, w, h, rgb)) {
@@ -315,6 +358,8 @@ void Backend::pullFrames() {
     emit framesChanged();
     } catch (const std::exception& ex) {
         framesReady_ = false;
+        programBlank_ = false;
+        publishMonitorFrame(true, {});
         refresh(QStringLiteral("Preview error: %1").arg(QString::fromUtf8(ex.what())));
         emit framesChanged();
     }
@@ -529,15 +574,39 @@ void Backend::setSourcePlayhead(int frame) {
     pullFrames();
 }
 
-void Backend::scrubMonitor(bool program, int frame) {
+void Backend::scrubMonitor(bool program, int frame, bool dragging) {
     if (playing_) pause();
     const int requested = std::max(0, frame);
     auto& position = program ? playhead_ : sourcePlayhead_;
+#ifdef MONTADUO_HAS_MEDIA
+    const auto* range = program && scrubGraph_ ? scrubGraph_->pictureRangeAt(requested) : nullptr;
+    if (program) {
+        const int direction = (requested > position) - (requested < position);
+        const bool reversed = direction && programScrubDirection_ && direction != programScrubDirection_;
+        const bool crossedGap = scrubGraph_ && range != scrubGraph_->pictureRangeAt(position);
+        if (!programDragging_ || !dragging || reversed || crossedGap) ++programScrubEpoch_;
+        if (direction || !dragging) programScrubDirection_ = dragging ? direction : 0;
+        programDragging_ = dragging;
+    }
+#else
+    Q_UNUSED(dragging);
+#endif
     if (position == requested) return;
     position = requested;
     if (program) emit playheadChanged();
     else emit sourcePlayheadChanged();
 #ifdef MONTADUO_HAS_MEDIA
+    auto& serial = program ? programScrubSerial_ : sourceScrubSerial_;
+    ++serial;
+    if (program && scrubGraph_ && !range) {
+        pendingProgramScrub_ = false;
+        if (!programBlank_) {
+            publishMonitorFrame(true, blankProgramFrame());
+            programBlank_ = framesReady_ = !programFrame_.isNull();
+            emit framesChanged();
+        }
+        return;
+    }
     (program ? pendingProgramScrub_ : pendingSourceScrub_) = true;
     renderPendingScrub();
 #endif
@@ -550,15 +619,24 @@ void Backend::renderPendingScrub() {
     (program ? pendingProgramScrub_ : pendingSourceScrub_) = false;
     const int frame = program ? playhead_ : sourcePlayhead_;
     const auto context = scrubContext_;
+    const auto serial = program ? programScrubSerial_ : sourceScrubSerial_;
+    const auto epoch = programScrubEpoch_;
     scrubInFlight_ = true;
     auto* worker = new QFutureWatcher<QImage>(this);
-    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, program] {
+    connect(worker, &QFutureWatcher<QImage>::finished, this, [this, worker, context, serial, epoch, program] {
         const auto image = worker->result();
         worker->deleteLater();
         scrubInFlight_ = false;
-        if (context == scrubContext_) {
+        const bool latest = serial == (program ? programScrubSerial_ : sourceScrubSerial_);
+        // In order within a drag, show completed frames while decoding catches up.
+        // A reversal, a gap, or release requires a frame from the new request.
+        const bool progressing = program && programDragging_ && epoch == programScrubEpoch_;
+        if (context == scrubContext_ && (latest || progressing)) {
             publishMonitorFrame(program, image);
-            if (program) framesReady_ = !image.isNull();
+            if (program) {
+                programBlank_ = false;
+                framesReady_ = !image.isNull();
+            }
             emit framesChanged();
         }
         renderPendingScrub();
@@ -1029,12 +1107,12 @@ bool Backend::seedTestTimeline() {
 }
 
 QVariant Backend::layoutValue(const QString& key, const QVariant& fallback) const {
-    QSettings settings(QStringLiteral("BGXiong"), QStringLiteral("MontaDuo"));
+    auto settings = appSettings();
     return settings.value(QStringLiteral("layout/") + key, fallback);
 }
 
 void Backend::setLayoutValue(const QString& key, const QVariant& value) {
-    QSettings settings(QStringLiteral("BGXiong"), QStringLiteral("MontaDuo"));
+    auto settings = appSettings();
     settings.setValue(QStringLiteral("layout/") + key, value);
 }
 

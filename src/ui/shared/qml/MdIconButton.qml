@@ -1,42 +1,42 @@
 import QtQuick
 import QtQuick.Controls
 
-// Official header icon button (开发规范): icon only, no visible label, tooltip keeps the Chinese name.
-Item {
+AbstractButton {
     id: root
     property string kind: "copyAgent"
+    property string actionId: ""
     property bool primary: false
     property string tooltipText: ""
-    signal clicked()
 
-    width: 32
-    height: 32
+    implicitWidth: 32
+    implicitHeight: 32
+    hoverEnabled: true
+    focusPolicy: Qt.StrongFocus
+    Accessible.name: tooltipText
+    opacity: enabled ? 1 : 0.4
 
-    ToolTip.visible: hover.containsMouse && tooltipText.length > 0
+    ToolTip.visible: (hovered || visualFocus) && tooltipText.length > 0
     ToolTip.delay: 400
     ToolTip.text: tooltipText
 
-    Rectangle {
-        anchors.fill: parent
+    background: Rectangle {
         radius: 5
+        border.width: root.visualFocus ? 1 : 0
+        border.color: backend.displaySkin.accent
         color: root.primary
-               ? (hover.pressed || hover.containsMouse ? backend.displaySkin.accentHover : backend.displaySkin.accentFill)
-               : (hover.pressed || hover.containsMouse ? backend.displaySkin.buttonHover : "transparent")
+               ? (root.down || root.hovered ? backend.displaySkin.accentHover : backend.displaySkin.accentFill)
+               : (root.down || root.hovered ? backend.displaySkin.buttonHover : "transparent")
     }
 
-    MdChromeIcon {
-        anchors.centerIn: parent
-        width: 17
-        height: 17
-        kind: root.kind
-        ink: root.primary ? (hover.pressed || hover.containsMouse ? backend.displaySkin.accentHoverText : backend.displaySkin.accentText) : backend.displaySkin.text
+    contentItem: Item {
+        MdChromeIcon {
+            anchors.centerIn: parent
+            width: 17
+            height: 17
+            kind: root.kind
+            ink: root.primary ? (root.down || root.hovered ? backend.displaySkin.accentHoverText : backend.displaySkin.accentText) : backend.displaySkin.text
+        }
     }
 
-    MouseArea {
-        id: hover
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        onClicked: root.clicked()
-    }
+    HoverHandler { cursorShape: root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
 }

@@ -12,6 +12,8 @@ Item {
     property int minFirst: 80
     property int minSecond: 80
     property bool vertical: false
+    property color handleColor: backend.displaySkin.bgDeep
+    signal resizeFinished()
 
     function reset() { ratio = defaultRatio }
     function nudge(steps) {
@@ -34,22 +36,23 @@ Item {
     Rectangle {
         id: handle
         objectName: "splitHandle"
-        color: backend.displaySkin.bgDeep
+        color: root.handleColor
         x: root.vertical ? 0 : firstSlot.width
         y: root.vertical ? firstSlot.height : 0
         width: root.vertical ? root.width : 6
         height: root.vertical ? 6 : root.height
         activeFocusOnTab: true
-        Keys.onLeftPressed: function() { if (!root.vertical) root.nudge(-1) }
-        Keys.onRightPressed: function() { if (!root.vertical) root.nudge(1) }
-        Keys.onUpPressed: function() { if (root.vertical) root.nudge(-1) }
-        Keys.onDownPressed: function() { if (root.vertical) root.nudge(1) }
+        Keys.onLeftPressed: function() { if (!root.vertical) { root.nudge(-1); root.resizeFinished() } }
+        Keys.onRightPressed: function() { if (!root.vertical) { root.nudge(1); root.resizeFinished() } }
+        Keys.onUpPressed: function() { if (root.vertical) { root.nudge(-1); root.resizeFinished() } }
+        Keys.onDownPressed: function() { if (root.vertical) { root.nudge(1); root.resizeFinished() } }
         MouseArea {
             anchors.fill: parent
             anchors.margins: -2
             cursorShape: root.vertical ? Qt.SizeVerCursor : Qt.SizeHorCursor
             onPressed: handle.forceActiveFocus()
-            onDoubleClicked: root.reset()
+            onDoubleClicked: { root.reset(); root.resizeFinished() }
+            onReleased: root.resizeFinished()
             onPositionChanged: function(m) {
                 if (!pressed) return
                 if (root.vertical) root.applyPos(handle.mapToItem(root, 0, m.y).y, root.height)

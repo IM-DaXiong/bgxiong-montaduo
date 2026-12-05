@@ -740,6 +740,7 @@ static bool readRgb(mlt_frame frame, mlt_profile profile, int& width, int& heigh
 bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb) {
     if (!tractor_) return false;
     auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    if (frame < 0 || frame >= mlt_producer_get_playtime(producer)) return false;
     auto* profile = reinterpret_cast<mlt_profile>(profile_);
     mlt_producer_seek(producer, static_cast<mlt_position>(frame));
     mlt_frame fr = nullptr;
