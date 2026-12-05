@@ -387,12 +387,12 @@ nlohmann::json RoughCutRun::status(const std::string& runId, int64_t afterEventS
             {"lastCommit", lastCommit},
             {"canContinue", canContinue},
             {"humanEditSuperseded", humanEdit},
-            {"resume", snap->status == "stopped" ? "start_new_run" : nullptr},
+            {"resume", snap->status == "stopped" ? nlohmann::json("start_new_run") : nlohmann::json(nullptr)},
             {"subscriptions", live},
             {"visibility", visibility},
             {"headlessOk", true},
             {"recovery", live.empty() ? nlohmann::json("Open the project window to follow this run. Stdio without a window stays available.")
-                                      : nullptr}};
+                                      : nlohmann::json(nullptr)}};
 }
 
 nlohmann::json RoughCutRun::observe(const std::string& runId, const nlohmann::json& observation) {
