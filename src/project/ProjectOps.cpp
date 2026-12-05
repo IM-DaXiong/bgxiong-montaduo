@@ -1,4 +1,4 @@
-#include "ProjectStore.h"
+﻿#include "ProjectStore.h"
 #include "Schema.h"
 #include "Sha256.h"
 #include "common/PathUtf8.h"
@@ -190,9 +190,13 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         if (item.contains("characters")) rec.characters = item["characters"].get<std::string>();
         if (item.contains("intent")) rec.intent = item["intent"].get<std::string>();
         if (item.contains("prompt")) rec.prompt = item["prompt"].get<std::string>();
-        if (item.contains("mediaPath") && !item["mediaPath"].get<std::string>().empty()) {
-            rec.originalPath = item["mediaPath"].get<std::string>();
-            rec.mediaObjectId = "media-" + rec.assetVersionId;
+        if (item.contains("mediaPath") && item["mediaPath"].is_string() && !item["mediaPath"].get<std::string>().empty()) {
+            const auto mediaPath = item["mediaPath"].get<std::string>();
+            const auto path = montaduo::pathFromUtf8(mediaPath);
+            if (std::filesystem::exists(path) && std::filesystem::is_regular_file(path)) {
+                rec.originalPath = mediaPath;
+                rec.mediaObjectId = "media-" + rec.assetVersionId;
+            }
         }
         records.push_back(std::move(rec));
     }
@@ -243,6 +247,37 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         tx.commit();
     }
     return static_cast<int>(records.size());
+}
+
+
+nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent) {
+    nlohmann::json unavailable = nlohmann::json::array();
+    int missingMedia = 0;
+    if (snapshot.contains("versions") && snapshot["versions"].is_array()) {
+        for (const auto& item : snapshot["versions"]) {
+            const auto id = item.value("assetVersionId", item.value("id", std::string{}));
+            bool hasPath = item.contains("mediaPath") && item["mediaPath"].is_string() && !item["mediaPath"].get<std::string>().empty();
+            bool exists = false;
+            if (hasPath) {
+                exists = std::filesystem::exists(montaduo::pathFromUtf8(item["mediaPath"].get<std::string>()));
+            }
+            if (!hasPath || !exists) {
+                ++missingMedia;
+                nlohmann::json row = nlohmann::json::object();
+                row["assetVersionId"] = id;
+                row["reason"] = !hasPath ? "missing_media_path" : "media_file_missing";
+                row["alias"] = item.value("alias", id);
+                if (item.contains("sourceNodeId")) row["sourceNodeId"] = item["sourceNodeId"];
+                if (hasPath) row["mediaPath"] = item["mediaPath"];
+                unavailable.push_back(std::move(row));
+            }
+        }
+    }
+    if (snapshot.contains("unavailable") && snapshot["unavailable"].is_array()) {
+        for (const auto& u : snapshot["unavailable"]) unavailable.push_back(u);
+    }
+    const int imported = importCanvas(snapshot, refreshCurrent);
+    return {{"ok", true}, {"imported", imported}, {"unavailable", unavailable}, {"missingMedia", missingMedia}};
 }
 
 int ProjectStore::seedIndex(int count, const std::string& prefix) {

@@ -1,4 +1,4 @@
-#include "application/Session.h"
+﻿#include "application/Session.h"
 
 #include "application/RoughCutRun.h"
 
@@ -221,6 +221,9 @@ Json handle(const Json& request, ServerState& state) {
               {"mediaPath",{{"type","string"}}},{"keywords",{{"type","string"}}}}},
 
              {"required",Json::array({"assetVersionId","alias","mediaPath"})},{"additionalProperties",true}}, false);
+        add("montaduo_import_canvas", "Import a canvas/story media snapshot; merges by stable assetVersionId and reports missing files.",
+            {{"type","object"},{"properties",{{"snapshot",{{"type","object"}}},{"refreshCurrent",{{"type","boolean"}}}}},
+             {"required",Json::array({"snapshot"})},{"additionalProperties",true}}, false);
 
         add("montaduo_save_as", "Copy the consistent project to a new directory without writing in place.",
 
@@ -496,6 +499,11 @@ Json handle(const Json& request, ServerState& state) {
 
                 result = okCall({{"ok", true}, {"assetVersionId", rec.assetVersionId}});
 
+            
+            } else if (name == "montaduo_import_canvas") {
+                auto& store = requireSession(state)->store();
+                const bool refresh = arguments.value("refreshCurrent", false);
+                result = okCall(store.importCanvasReport(arguments.at("snapshot"), refresh));
             } else if (name == "montaduo_save_as") {
 
                 auto& store = requireSession(state)->store();

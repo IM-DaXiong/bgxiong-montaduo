@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "JsonCodec.h"
 #include "Sqlite.h"
 #include "domain/CommandApply.h"
@@ -120,6 +120,7 @@ public:
     int collectMedia();
     int relinkByHash(const std::filesystem::path& searchRoot);
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false);
+    nlohmann::json importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent = false);
     int seedIndex(int count, const std::string& prefix = "av-");
     void checkpoint();
 
