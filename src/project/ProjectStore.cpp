@@ -18,12 +18,22 @@
 #include "Schema.h"
 #include "SearchNormalize.h"
 #include <chrono>
+#include <thread>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 
 namespace montaduo::project {
 namespace {
+
+void waitRoughCutBarrier(const char* envName) {
+    const char* path = std::getenv(envName);
+    if (!path || !*path) return;
+    for (int i = 0; i < 2000; ++i) {
+        if (std::ifstream(path).good()) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
 
 std::string nowIso() {
     const auto now = std::chrono::system_clock::now();
@@ -453,7 +463,23 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         return result;
     }
 
+    waitRoughCutBarrier("MONTADUO_ROUGHCUT_COMMIT_BARRIER");
     Transaction tx(db_.get());
+    if (batch.runId) {
+        auto runStmt = prepare(db_.get(), "SELECT status FROM roughcut_run WHERE run_id=?");
+        bindText(runStmt.get(), 1, *batch.runId);
+        const auto runRc = sqlite3_step(runStmt.get());
+        if (runRc == SQLITE_DONE) {
+            result.error = OperationError{-1, "unknown_run", "roughcut run not found"};
+            return result;
+        }
+        check(runRc, db_.get(), "load run for commit");
+        const auto st = columnText(runStmt.get(), 0);
+        if (st != "running" && st != "waiting") {
+            result.error = OperationError{-1, "run_not_writable", "roughcut run status is " + st};
+            return result;
+        }
+    }
     auto next = before.revision + 1;
     auto seq = applied.sequence;
     seq.revision = next;
@@ -504,6 +530,37 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
     bindText(receiptRow.get(), 3, receipt.dump());
     bindText(receiptRow.get(), 4, nowIso());
     check(sqlite3_step(receiptRow.get()), db_.get(), "receipt");
+    if (batch.runId) {
+        auto upd = prepare(db_.get(), "UPDATE roughcut_run SET revision=?, last_step_id=?, updated_at=? WHERE run_id=? AND status IN ('running','waiting')");
+        bindInt64(upd.get(), 1, next);
+        bindText(upd.get(), 2, batch.requestId);
+        bindText(upd.get(), 3, nowIso());
+        bindText(upd.get(), 4, *batch.runId);
+        check(sqlite3_step(upd.get()), db_.get(), "update run revision");
+        if (sqlite3_changes(db_.get()) != 1) {
+            result.ok = false;
+            result.error = OperationError{-1, "run_not_writable", "roughcut run lost writable status during commit"};
+            return result;
+        }
+        auto seqEv = prepare(db_.get(), "SELECT COALESCE(MAX(event_seq),0)+1 FROM roughcut_event WHERE run_id=?");
+        bindText(seqEv.get(), 1, *batch.runId);
+        check(sqlite3_step(seqEv.get()), db_.get(), "next commit event");
+        const auto eventSeq = sqlite3_column_int64(seqEv.get(), 0);
+        auto insEv = prepare(db_.get(),
+                             "INSERT INTO roughcut_event(run_id,event_seq,step_id,phase,target,revision,receipt_id,created_at) "
+                             "VALUES(?,?,?, 'committed', NULL, ?, ?, ?)");
+        bindText(insEv.get(), 1, *batch.runId);
+        bindInt64(insEv.get(), 2, eventSeq);
+        bindText(insEv.get(), 3, batch.requestId);
+        bindInt64(insEv.get(), 4, next);
+        bindText(insEv.get(), 5, result.receiptId);
+        bindText(insEv.get(), 6, nowIso());
+        check(sqlite3_step(insEv.get()), db_.get(), "insert committed event");
+        auto cursor = prepare(db_.get(), "UPDATE roughcut_run SET event_cursor=? WHERE run_id=?");
+        bindInt64(cursor.get(), 1, eventSeq);
+        bindText(cursor.get(), 2, *batch.runId);
+        check(sqlite3_step(cursor.get()), db_.get(), "update event cursor");
+    }
     saveUndoLocked(db_.get(), before.revision, before, batch.requestId);
     redo_.clear();
     persistHistory(db_.get(), undo_, redo_);

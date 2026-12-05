@@ -2,11 +2,23 @@
 #include "project/Sqlite.h"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <thread>
 #include <random>
 #include <stdexcept>
 
 namespace montaduo::application {
 namespace {
+
+void waitBarrier(const char* envName) {
+    const char* path = std::getenv(envName);
+    if (!path || !*path) return;
+    for (int i = 0; i < 2000; ++i) {
+        if (std::ifstream(path).good()) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
 
 using project::bindInt64;
 using project::bindText;
@@ -347,6 +359,7 @@ nlohmann::json RoughCutRun::stop(const std::string& runId) {
         // Idempotent: same terminal snapshot.
         return {{"ok", true}, {"run", toJson(*snap)}, {"idempotent", true}};
     }
+    waitBarrier("MONTADUO_ROUGHCUT_STOP_BARRIER");
     Transaction tx(store_.raw());
     auto mark = prepare(store_.raw(), "UPDATE roughcut_run SET status='stopping', updated_at=? WHERE run_id=? AND status IN ('running','waiting')");
     bindText(mark.get(), 1, nowIso());
