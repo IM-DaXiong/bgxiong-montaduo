@@ -1,4 +1,4 @@
-#include "Backend.h"
+﻿#include "Backend.h"
 #include "domain/IntMath.h"
 #include "domain/Model.h"
 #include "domain/Commands.h"
@@ -100,6 +100,21 @@ static std::vector<montaduo::Clip> linkGroupCopies(const montaduo::Sequence& seq
 }
 
 Backend::Backend(QObject* parent) : QObject(parent) {
+    agentPoll_.setInterval(200);
+    connect(&agentPoll_, &QTimer::timeout, this, [this]() { agentMonitor_.poll(); });
+    connect(&agentMonitor_, &AgentRunMonitor::changed, this, [this]() { emit agentRunChanged(); });
+    connect(&agentMonitor_, &AgentRunMonitor::followLiveChanged, this, [this]() { emit agentFollowLiveChanged(); });
+    connect(&agentMonitor_, &AgentRunMonitor::committedRevision, this, [this](qint64) {
+        if (!session_) return;
+        if (agentMonitor_.followLive()) {
+            refresh(QStringLiteral("智能体已落剪"));
+            emit projectChanged();
+            rebuildEngine();
+        } else {
+            refresh(QStringLiteral("智能体已落剪（实时反馈关闭）"));
+        }
+    });
+    agentPoll_.start();
     playTimer_.setInterval(1000 / 24);
     connect(&playTimer_, &QTimer::timeout, this, [this]() {
         const int dir = shuttleRate_ >= 0 ? 1 : -1;
@@ -348,6 +363,7 @@ void Backend::activateProject(std::shared_ptr<montaduo::application::Session> ne
 
     pause();
     session_ = std::move(next);
+    agentMonitor_.setSession(session_);
     canvasName_ = name;
     playhead_ = sourcePlayhead_ = markIn_ = markOut_ = 0;
     selectedClipId_ = clipId;
@@ -2874,3 +2890,13 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height)
     return QUrl::fromLocalFile(outPath).toString();
 }
 
+
+bool Backend::agentRunActive() const { return agentMonitor_.active(); }
+QString Backend::agentRunId() const { return agentMonitor_.runId(); }
+QString Backend::agentRunStatus() const { return agentMonitor_.status(); }
+QString Backend::agentRunPhase() const { return agentMonitor_.phase(); }
+QString Backend::agentRunStep() const { return agentMonitor_.stepSummary(); }
+bool Backend::agentFollowLive() const { return agentMonitor_.followLive(); }
+qint64 Backend::agentRunRevision() const { return agentMonitor_.revision(); }
+void Backend::setAgentFollowLive(bool on) { agentMonitor_.setFollowLive(on); }
+bool Backend::stopAgentRun() { return agentMonitor_.stopRun(); }

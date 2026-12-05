@@ -1,4 +1,4 @@
-import QtQuick
+﻿import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import MontaDuo
@@ -31,7 +31,8 @@ Item {
     Rectangle {
         anchors.fill: parent
         color: "transparent"
-        border.width: 0
+        border.width: (backend.agentRunActive && backend.agentFollowLive && !root.program) ? 2 : 0
+        border.color: backend.displaySkin.accentFill
 
         ColumnLayout {
             anchors.fill: parent

@@ -1,4 +1,4 @@
-import QtQuick
+﻿import QtQuick
 import QtQuick.Window
 import QtQml
 import QtQuick.Controls
@@ -145,6 +145,11 @@ ApplicationWindow {
                         Action { text: "新建工程"; enabled: !backend.canvasLinked; onTriggered: backend.createProjectPrompt("") }
                         Action { text: "打开工程"; enabled: !backend.canvasLinked; onTriggered: backend.openProjectPrompt("") }
                     }
+                }
+                MdAgentActivity {
+                    Layout.preferredWidth: Math.min(560, Math.max(280, parent.width * 0.42))
+                    Layout.preferredHeight: 34
+                    Layout.alignment: Qt.AlignVCenter
                 }
                 Item { Layout.fillWidth: true }
                 Text {

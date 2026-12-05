@@ -1,4 +1,4 @@
-import QtQuick
+﻿import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import MontaDuo
@@ -6,7 +6,8 @@ Rectangle {
     id: root
     objectName: "timeline"
     color: backend.displaySkin.bg
-    border.width: 0
+    border.width: (backend.agentRunActive && backend.agentFollowLive) ? 2 : 0
+    border.color: backend.displaySkin.accentFill
     property var seq: ({})
     property real scale: Number(backend.layoutValue("timelineScale", 0.8))
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))

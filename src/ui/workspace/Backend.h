@@ -1,5 +1,6 @@
-#pragma once
+﻿#pragma once
 #include "application/Session.h"
+#include "AgentRunMonitor.h"
 #include "project/ProjectStore.h"
 #include <QImage>
 #include <QJsonObject>
@@ -49,6 +50,13 @@ class Backend : public QObject {
     Q_PROPERTY(bool canvasLinked READ canvasLinked NOTIFY canvasWorkflowChanged)
     Q_PROPERTY(bool canvasBusy READ canvasBusy NOTIFY canvasWorkflowChanged)
     Q_PROPERTY(bool canSaveCanvas READ canSaveCanvas NOTIFY projectChanged)
+    Q_PROPERTY(bool agentRunActive READ agentRunActive NOTIFY agentRunChanged)
+    Q_PROPERTY(QString agentRunId READ agentRunId NOTIFY agentRunChanged)
+    Q_PROPERTY(QString agentRunStatus READ agentRunStatus NOTIFY agentRunChanged)
+    Q_PROPERTY(QString agentRunPhase READ agentRunPhase NOTIFY agentRunChanged)
+    Q_PROPERTY(QString agentRunStep READ agentRunStep NOTIFY agentRunChanged)
+    Q_PROPERTY(bool agentFollowLive READ agentFollowLive WRITE setAgentFollowLive NOTIFY agentFollowLiveChanged)
+    Q_PROPERTY(qint64 agentRunRevision READ agentRunRevision NOTIFY agentRunChanged)
 public:
     explicit Backend(QObject* parent = nullptr);
     QString projectPath() const;
@@ -170,6 +178,15 @@ public:
     Q_INVOKABLE bool reloadSkin();
     Q_INVOKABLE QString lastAuditionJson() const;
     Q_INVOKABLE bool auditionSpeakers(int milliseconds = 180);
+    bool agentRunActive() const;
+    QString agentRunId() const;
+    QString agentRunStatus() const;
+    QString agentRunPhase() const;
+    QString agentRunStep() const;
+    bool agentFollowLive() const;
+    qint64 agentRunRevision() const;
+    Q_INVOKABLE void setAgentFollowLive(bool on);
+    Q_INVOKABLE bool stopAgentRun();
     bool grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm);
 
 signals:
@@ -186,6 +203,8 @@ signals:
     void canvasWorkflowChanged();
     void confirmCanvasChange(const QString& name, bool closing);
     void canvasCloseApproved();
+    void agentRunChanged();
+    void agentFollowLiveChanged();
 
 private:
     void activateProject(std::shared_ptr<montaduo::application::Session> next);
@@ -211,6 +230,8 @@ private:
     bool canvasDirty() const;
     QTemporaryDir canvasScratch_;
     std::shared_ptr<montaduo::application::Session> session_;
+    AgentRunMonitor agentMonitor_;
+    QTimer agentPoll_;
     QString canvasBridge_;
     QString canvasRequest_;
     QString liveCanvasId_;

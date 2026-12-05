@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+﻿cmake_minimum_required(VERSION 3.24)
 project(MontaDuo VERSION 0.1.1 LANGUAGES C CXX)
 
 include(FetchContent)
@@ -152,7 +152,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
   if(QT_KNOWN_POLICY_QTP0001)
     qt_policy(SET QTP0001 NEW)
   endif()
-  qt_add_executable(montaduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp)
+  qt_add_executable(montaduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp src/ui/workspace/AgentRunMonitor.cpp)
   set_target_properties(montaduo-app PROPERTIES WIN32_EXECUTABLE TRUE AUTOMOC ON)
   if(WIN32)
     target_sources(montaduo-app PRIVATE src/ui/shared/montaduo.rc)
@@ -164,6 +164,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
     VERSION 1.0
     QML_FILES
       src/ui/workspace/qml/Main.qml
+      src/ui/shared/qml/MdAgentActivity.qml
       src/ui/shared/qml/MdButton.qml
       src/ui/shared/qml/MdSplit.qml
       src/ui/shared/qml/MdMonitor.qml
