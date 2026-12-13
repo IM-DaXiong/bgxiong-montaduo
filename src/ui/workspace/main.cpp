@@ -722,14 +722,19 @@ static int runPlanRemainderSelfTest(Backend& backend) {
         return 33;
     }
 
-    // Linked A/V insert of a video file.
+    // lake.mp4 is silent. Test linkage with a real audio stream.
+    QTemporaryDir fixture;
+    if (!fixture.isValid()) return 34;
+    const QString av = fixture.filePath("linked-av.mp4");
+    if (QProcess::execute("ffmpeg", {"-v","error","-i",media+"/lake.mp4","-f","lavfi","-i",
+        "sine=frequency=440:sample_rate=48000:duration=8","-c:v","copy","-c:a","aac","-shortest",av}) != 0
+        || !backend.importFiles({av})) return 34;
     const auto current = QJsonDocument::fromJson(backend.binJson(QStringLiteral("current")).toUtf8()).array();
     QString lakeId;
     QString lakeAlias;
     for (const auto& v : current) {
         const auto o = v.toObject();
-        if (o.value("alias").toString().contains("lake", Qt::CaseInsensitive)
-            || o.value("path").toString().contains("lake.mp4")) {
+        if (o.value("alias").toString() == "linked-av") {
             lakeId = o.value("assetVersionId").toString();
             lakeAlias = o.value("alias").toString();
         }
@@ -1936,6 +1941,84 @@ int main(int argc, char* argv[]) {
     }
 
     Backend backend;
+    if (arguments.contains("--self-test-source-clock")) {
+        QTemporaryDir tmp;
+        if (!tmp.isValid()) return 90;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!backend.createProject(tmp.filePath("project"),"source-clock","Source clock")
+            || !backend.importFiles({arguments.last()})) {
+            std::cerr << backend.statusText().toStdString() << std::endl;
+            return 91;
+        }
+        backend.activateMonitor("source");
+        std::cout << "source " << backend.sourceDurationFrames() << " @ " << backend.sourceFps() << std::endl;
+        if (backend.sourceDurationFrames()!=300 || backend.sourceFps()!=30) return 92;
+        backend.setSourcePlayhead(60);
+        backend.setMarkIn();
+        backend.setSourcePlayhead(89);
+        backend.setMarkOut();
+        if (backend.markOut()!=90 || !backend.insertFromMarks()) return 93;
+        auto seq = QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+        auto clip = seq["videoTracks"].toArray().first().toObject()["clips"].toArray().first().toObject();
+        if (clip["timeline"].toObject()["end"].toInt()!=24) return 94;
+        backend.activateMonitor("source");
+        backend.setSourcePlayhead(295);
+        backend.monitorOptions(false,0,20,true);
+        backend.togglePlay();
+        QEventLoop events;
+        QTimer::singleShot(1500,&events,&QEventLoop::quit);
+        events.exec();
+        std::cout << "end " << backend.sourcePlayhead() << " playing " << backend.playing() << std::endl;
+        if (backend.playing() || backend.sourcePlayhead()!=299) return 95;
+        backend.monitorOptions(false,2,40,true);
+        int wraps = 0, previous = 60;
+        bool inBounds = true;
+        const auto handle = QObject::connect(&backend, &Backend::sourcePlayheadChanged, &events, [&] {
+            const int now = backend.sourcePlayhead();
+            if (now < 60 || now >= 90) inBounds = false;
+            if (now < previous && ++wraps == 20) events.quit();
+            previous = now;
+        });
+        QElapsedTimer elapsed;
+        backend.togglePlay();
+        elapsed.start();
+        QTimer guard;
+        guard.setSingleShot(true);
+        QObject::connect(&guard,&QTimer::timeout,&events,&QEventLoop::quit);
+        guard.start(45000);
+        events.exec();
+        guard.stop();
+        QObject::disconnect(handle);
+        const bool looped = backend.playing() && inBounds && wraps == 20;
+        backend.pause();
+        std::cout << "loops " << wraps << " in " << elapsed.elapsed() << "ms" << std::endl;
+        if (!looped || elapsed.elapsed()>20300 || elapsed.elapsed()<19900) return 96;
+        backend.clearMarks();
+        backend.setSourcePlayhead(62);
+        backend.setMarkIn();
+        backend.setMarkOut();
+        backend.setPlayhead(24);
+        if (!backend.insertFromMarks()) return 97;
+        if (qEnvironmentVariable("SDL_AUDIODRIVER") == "disk") {
+            backend.clearMarks();
+            backend.setSourcePlayhead(0);
+            backend.monitorOptions(false,0,100,false);
+            backend.togglePlay();
+            auto wait = [&events] {
+                QTimer::singleShot(550,&events,&QEventLoop::quit);
+                events.exec();
+            };
+            wait();
+            backend.monitorOptions(false,0,25,false);
+            wait();
+            backend.monitorOptions(false,0,25,true);
+            wait();
+            backend.monitorOptions(false,0,100,false);
+            wait();
+            backend.pause();
+        }
+        return 0;
+    }
     QTemporaryDir timelineSettings;
     if (selfTestTimeline) {
         if (!timelineSettings.isValid()) return 2;

@@ -50,7 +50,7 @@ ApplicationWindow {
     }
 
     function tc(frame) {
-        var fps = 24
+        var fps = Math.max(1, Math.round(backend.sourceFps))
         var f = Math.max(0, Math.floor(frame))
         var ff = f % fps
         var tot = Math.floor(f / fps)
@@ -401,6 +401,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         title: "原素材监视器"
                         playhead: backend.sourcePlayhead
+                        frameRate: backend.sourceFps
                         program: false
                         onActivated: backend.activateMonitor("source")
                     }
@@ -444,7 +445,7 @@ ApplicationWindow {
                             onClicked: assetInfoDialog.open()
                         }
                         Text {
-                            text: "选区 " + root.tc(backend.markIn).slice(3) + " – " + root.tc(backend.markOut).slice(3)
+                            text: "选区 " + root.tc(backend.markIn).slice(3) + " – " + root.tc(backend.markOut-1).slice(3)
                             color: backend.displaySkin.textMuted
                             font.pixelSize: 12
                         }

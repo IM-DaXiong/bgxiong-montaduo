@@ -4,6 +4,7 @@
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
+#include <chrono>
 #include "Sha256.h"
 #include "common/PathUtf8.h"
 #include <cstdlib>
@@ -228,11 +229,26 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
     if (version > kSchemaVersion) {
         throw std::runtime_error("unsupported schema_version " + std::to_string(version));
     }
+    stmt.reset();
+    if (version < 1) throw std::runtime_error("invalid schema_version");
     if (version < kSchemaVersion) {
+        // SQLite produces a consistent standalone copy, including committed WAL data.
+        auto backup = prepare(store.db_.get(), "VACUUM INTO ?");
+        const auto suffix = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+        bindText(backup.get(), 1, pathToUtf8(directory / ("pre-v4-" + suffix + ".montaduo")));
+        check(sqlite3_step(backup.get()), store.db_.get(), "backup before schema migration");
+        backup.reset();
         Transaction migrateTx(store.db_.get());
         // Re-apply additive IF NOT EXISTS statements for the current schema.
         check(sqlite3_exec(store.db_.get(), std::string(kSchemaSql).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
               "schema migrate");
+        auto fields = prepare(store.db_.get(), "SELECT 1 FROM pragma_table_info('clip') WHERE name='picture_only'");
+        const auto found = sqlite3_step(fields.get());
+        check(found, store.db_.get(), "check clip schema");
+        fields.reset();
+        if (found == SQLITE_DONE)
+            check(sqlite3_exec(store.db_.get(), "ALTER TABLE clip ADD COLUMN picture_only INTEGER NOT NULL DEFAULT 0",
+                               nullptr, nullptr, nullptr), store.db_.get(), "add audio routing");
         montaduo::application::ensureRoughCutSchema(store.db_.get());
         auto bump = prepare(store.db_.get(), "UPDATE project SET schema_version=?");
         bindInt64(bump.get(), 1, kSchemaVersion);
@@ -315,7 +331,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
         auto clips = prepare(db,
                              "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
                              "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
-                             "clip_muted,link_group_id,enabled FROM clip WHERE track_id=? ORDER BY timeline_begin");
+                             "clip_muted,link_group_id,enabled,picture_only FROM clip WHERE track_id=? ORDER BY timeline_begin");
         bindText(clips.get(), 1, t.trackId);
         while (sqlite3_step(clips.get()) == SQLITE_ROW) {
             Clip c;
@@ -336,6 +352,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
             c.audio.fadeOutFrames = sqlite3_column_int64(clips.get(), 14);
             c.audio.muted = sqlite3_column_int(clips.get(), 15) != 0;
             if (sqlite3_column_type(clips.get(), 16) != SQLITE_NULL) c.linkGroupId = columnText(clips.get(), 16);
+            c.pictureOnly = sqlite3_column_int(clips.get(), 18) != 0;
             c.enabled = sqlite3_column_int(clips.get(), 17) != 0;
             t.clips.push_back(std::move(c));
         }
@@ -358,7 +375,7 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
     auto insClip = prepare(db,
                            "INSERT INTO clip(clip_id,track_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,"
                            "source_end_pts,source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,"
-                           "fade_in,fade_out,clip_muted,link_group_id,enabled) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+                           "fade_in,fade_out,clip_muted,link_group_id,enabled,picture_only) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     auto writeTrack = [&](const Track& t) {
         sqlite3_reset(insTrack.get());
         sqlite3_clear_bindings(insTrack.get());
@@ -391,6 +408,7 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
             bindInt64(insClip.get(), 16, c.audio.fadeOutFrames);
             bindInt64(insClip.get(), 17, c.audio.muted ? 1 : 0);
             bindTextOrNull(insClip.get(), 18, c.linkGroupId);
+            bindInt64(insClip.get(), 20, c.pictureOnly ? 1 : 0);
             bindInt64(insClip.get(), 19, c.enabled ? 1 : 0);
             check(sqlite3_step(insClip.get()), db, "insert clip");
         }
@@ -428,7 +446,14 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
             try {
                 const auto start=ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,after.frameRate);
                 const auto end=ticksToProjectFrame(clip.sourceEnd.pts,clip.sourceEnd.timeBase,after.frameRate);
-                if (start>=0 && end>start && end<=limit && clip.timeline.duration()<=limit-start) continue;
+                const auto& first = clip.sourceStart;
+                const auto& last = clip.sourceEnd;
+                if (first.timeBase == last.timeBase && first.pts >= 0 && last.pts > first.pts) {
+                    const auto duration = ticksToProjectFrame(last.pts-first.pts, first.timeBase, after.frameRate);
+                    const auto span = clip.timeline.duration();
+                    if (start>=0 && end<=limit && span<=limit-start && span>=duration && span-duration<=1)
+                        continue;
+                }
             } catch (const std::exception&) {}
             return OperationError{-1,"source_range","素材时长不足，请缩短片段"};
         }

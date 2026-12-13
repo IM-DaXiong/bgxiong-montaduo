@@ -57,6 +57,36 @@
 
 namespace montaduo::media {
 namespace {
+// Apply the envelope to the decoded samples. No optional MLT volume plugin required.
+int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* rate, int* channels, int* samples) {
+    auto filter = static_cast<mlt_filter>(mlt_frame_pop_audio(frame));
+    auto props = MLT_FILTER_PROPERTIES(filter);
+    const double offset = mlt_filter_get_position(filter, frame) - mlt_properties_get_double(props, "start");
+    *fmt = mlt_audio_f32le;
+    const int rc = mlt_frame_get_audio(frame, buffer, fmt, rate, channels, samples);
+    if (rc || !*buffer || *samples <= 0) return rc;
+    const double gain = mlt_properties_get_double(props, "amplitude");
+    const double length = mlt_properties_get_double(props, "lengthFrames");
+    const double fadeIn = mlt_properties_get_double(props, "attack");
+    const double fadeOut = mlt_properties_get_double(props, "release");
+    for (int i = 0; i < *samples; ++i) {
+        const double x = offset + double(i) / *samples;
+        const double level = gain * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
+                                  * (fadeOut > 0 ? std::clamp((length - x) / fadeOut, 0., 1.) : 1.);
+        for (int c = 0; c < *channels; ++c) {
+            const int k = (*fmt == mlt_audio_float || *fmt == mlt_audio_s32) ? c * *samples + i : i * *channels + c;
+            if (*fmt == mlt_audio_f32le || *fmt == mlt_audio_float)
+                static_cast<float*>(*buffer)[k] *= static_cast<float>(level);
+            else if (*fmt == mlt_audio_s16)
+                static_cast<int16_t*>(*buffer)[k] = static_cast<int16_t>(std::clamp(static_cast<int16_t*>(*buffer)[k]*level,-32768.,32767.));
+            else if (*fmt == mlt_audio_s32 || *fmt == mlt_audio_s32le)
+                static_cast<int32_t*>(*buffer)[k] = static_cast<int32_t>(std::clamp(static_cast<int32_t*>(*buffer)[k]*level,-2147483648.,2147483647.));
+            else return 1;
+        }
+    }
+    return 0;
+}
+
 #ifdef MONTADUO_STILL_IMAGE
 // The packaged MLT modules have no qimage producer. Decode once, then hand
 // each frame an independent buffer because downstream filters modify pixels.
@@ -383,10 +413,90 @@ int Engine::pumpFrames(int count) {
 void Engine::closeSourceProducer() {
     if (sourceProducer_) mlt_producer_close(reinterpret_cast<mlt_producer>(sourceProducer_));
     sourceProducer_ = nullptr;
+    if (sourceProfile_) mlt_profile_close(static_cast<mlt_profile>(sourceProfile_));
+    sourceProfile_ = nullptr;
     sourcePath_.clear();
 }
 
+Engine::SourceInfo Engine::probeMedia(const std::filesystem::path& path) {
+    SourceInfo info;
+    auto profile = static_cast<mlt_profile>(profile_);
+    if (!profile || path.empty()) return info;
+    info.fps = {profile->frame_rate_num,profile->frame_rate_den};
+#ifdef MONTADUO_STILL_IMAGE
+    const auto suffix = QString::fromStdString(path.extension().string()).toLower();
+    if (suffix==".png" || suffix==".jpg" || suffix==".jpeg") {
+        info.still = !loadStill(path).isNull();
+        if (info.still) info.frames = int(std::round(3 * info.fps.toDouble()));
+        return info;
+    }
+#endif
+    auto resource = posixPath(path);
+    auto* p = mlt_factory_producer(profile, "avformat", resource.c_str());
+    if (!p) return info;
+    mlt_producer_probe(p);
+    auto props = MLT_PRODUCER_PROPERTIES(p);
+    info.video = mlt_properties_get_int(props,"video_index") >= 0;
+    info.audio = mlt_properties_get_int(props,"audio_index") >= 0;
+    const int n = mlt_properties_get_int(props,"meta.media.frame_rate_num");
+    const int d = mlt_properties_get_int(props,"meta.media.frame_rate_den");
+    auto frames = mlt_producer_get_length(p);
+    mlt_producer_close(p);
+    if (info.video && n>0 && d>0 && double(n)/d <= 240 && double(n)/d >= 1) {
+        auto native = mlt_profile_clone(profile);
+        if (native) {
+            native->frame_rate_num=n;
+            native->frame_rate_den=d;
+            if (auto producer = mlt_factory_producer(native,"avformat",resource.c_str())) {
+                info.fps = Rational::reduced(n,d);
+                frames = mlt_producer_get_length(producer);
+                mlt_producer_close(producer);
+            }
+            mlt_profile_close(native);
+        }
+    }
+    if (frames > 0 && frames <= INT_MAX) info.frames = int(frames);
+    return info;
+}
+
+void Engine::stopListening() {
+    if (auto c = static_cast<mlt_consumer>(listener_)) {
+        mlt_consumer_stop(c);
+        mlt_consumer_close(c);
+        listener_ = nullptr;
+    }
+}
+
+void Engine::setListenVolume(double volume) {
+    if (auto c = static_cast<mlt_consumer>(listener_))
+        mlt_properties_set_double(MLT_CONSUMER_PROPERTIES(c), "volume", std::clamp(volume, 0., 1.));
+}
+
+int Engine::listenPosition() const {
+    auto c = static_cast<mlt_consumer>(listener_);
+    return c ? int(mlt_consumer_position(c)) : -1;
+}
+
+bool Engine::listen(int start, int begin, int end, bool loop, double volume) {
+    stopListening();
+    if (!tractor_ || !profile_ || start >= end || !completeGraph_) return false;
+    auto c = mlt_factory_consumer(static_cast<mlt_profile>(profile_), "sdl2_audio", nullptr);
+    if (!c) return false;
+    listener_ = c;
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(c), "audio_buffer", 512);
+    setListenVolume(volume);
+    auto producer = mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
+    mlt_producer_set_in_and_out(producer, begin, end - 1);
+    mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "eof", loop ? "loop" : "pause");
+    mlt_producer_seek(producer, start - begin);
+    mlt_producer_set_speed(producer, 1.);
+    if (!mlt_consumer_connect(c, MLT_PRODUCER_SERVICE(producer)) && !mlt_consumer_start(c)) return true;
+    stopListening();
+    return false;
+}
+
 Engine::~Engine() {
+    stopListening();
     closeSourceProducer();
     if (tractor_) mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
     if (profile_) mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
@@ -394,6 +504,7 @@ Engine::~Engine() {
 
 bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio) {
     if (!ok_) return false;
+    stopListening();
     closeSourceProducer();
     if (tractor_) {
         mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
@@ -455,7 +566,8 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                     ++failed;
                 }
             }
-            auto* mix = mlt_factory_transition(profile, "mix", "-1");
+            // Constant unity sum. A negative start makes MLT ramp over the entire track.
+            auto* mix = mlt_factory_transition(profile, "mix", "1");
             if (mix) {
                 auto* properties = MLT_TRANSITION_PROPERTIES(mix);
                 mlt_properties_set_int(properties, "always_active", 1);
@@ -500,7 +612,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             }
             const bool still=it->second.kind=="image";
             auto* properties=MLT_PRODUCER_PROPERTIES(prod);
-            if (still || !it->second.hasAudio || (track.kind==TrackKind::Video && clip.linkGroupId))
+            if (still || !it->second.hasAudio || (track.kind==TrackKind::Video && (clip.linkGroupId || clip.pictureOnly)))
                 mlt_properties_set_int(properties,"audio_index",-1);
             if (track.kind==TrackKind::Audio)
                 mlt_properties_set_int(properties,"video_index",-1);
@@ -548,11 +660,22 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             }
             const double gain = clip.audio.gainDb + track.gainDb;
             const bool muted = clip.audio.muted || track.muted;
-            if (muted || gain != 0.0) {
-                mlt_filter vol = mlt_factory_filter(profile, "volume", nullptr);
-                if (vol) {
-                    mlt_properties_set_double(MLT_FILTER_PROPERTIES(vol), "gain", muted ? -60.0 : gain);
-                    mlt_producer_attach(prod, vol);
+            if (muted || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
+                auto vol = mlt_filter_new();
+                if (!vol) ++failed;
+                else {
+                    auto p = MLT_FILTER_PROPERTIES(vol);
+                    mlt_properties_set_double(p, "amplitude", muted ? 0. : std::pow(10., gain / 20.));
+                    mlt_properties_set_double(p, "start", double(start));
+                    mlt_properties_set_double(p, "lengthFrames", double(clip.timeline.duration()));
+                    mlt_properties_set_double(p, "attack", double(clip.audio.fadeInFrames));
+                    mlt_properties_set_double(p, "release", double(clip.audio.fadeOutFrames));
+                    vol->process = [](mlt_filter filter, mlt_frame frame) {
+                        mlt_frame_push_audio(frame, filter);
+                        mlt_frame_push_audio(frame, reinterpret_cast<void*>(envelopeAudio));
+                        return frame;
+                    };
+                    if (mlt_producer_attach(prod, vol)) ++failed;
                     mlt_filter_close(vol);
                 }
             }
@@ -731,7 +854,7 @@ PlayReport Engine::measurePlayback(const std::string& label, double seconds, int
 
 ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps) {
     ExportReport report;
-    report.outputPath = output.string();
+    report.outputPath = pathToUtf8(output);
     if (!tractor_ || !profile_ || !completeGraph_) {
         report.notes = "graph is missing media or a required effect";
         return report;
@@ -761,8 +884,11 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     mlt_producer_set_in_and_out(producer, static_cast<mlt_position>(beginFrame), static_cast<mlt_position>(endFrame - 1));
     mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer), "in", static_cast<mlt_position>(beginFrame));
     mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer), "out", static_cast<mlt_position>(endFrame - 1));
-    mlt_consumer_connect(consumer, MLT_PRODUCER_SERVICE(producer));
-    mlt_consumer_start(consumer);
+    if (mlt_consumer_connect(consumer, MLT_PRODUCER_SERVICE(producer)) || mlt_consumer_start(consumer)) {
+        mlt_consumer_close(consumer);
+        report.notes = "cannot start encoder";
+        return report;
+    }
     const auto exportDeadline = std::chrono::steady_clock::now()
         + std::chrono::seconds(static_cast<long long>(std::max<int64_t>(60, (endFrame - beginFrame) / std::max(1, fps) + 90)));
     bool timedOut = false;
@@ -784,9 +910,38 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         report.notes = "MLT did not write a complete output file";
         return report;
     }
+    // AAC padding can extend the container by a fraction of one frame.
+    auto* check = mlt_factory_producer(profile, "avformat", target.c_str());
+    if (!check) {
+        report.notes = "encoded file cannot be opened";
+        return report;
+    }
+    mlt_producer_probe(check);
+    auto meta = MLT_PRODUCER_PROPERTIES(check);
+    const auto length = mlt_producer_get_length(check);
+    const auto expected = endFrame - beginFrame;
+    bool valid = length >= expected && length <= expected + 1 &&
+        mlt_properties_get_int(meta,"video_index") >= 0 && mlt_properties_get_int(meta,"audio_index") >= 0;
+    if (valid) {
+        mlt_producer_seek(check, static_cast<mlt_position>(expected - 1));
+        mlt_frame last = nullptr;
+        mlt_service_get_frame(MLT_PRODUCER_SERVICE(check), &last, 0);
+        uint8_t* bytes = nullptr;
+        mlt_image_format format = mlt_image_none;
+        int w = 0, h = 0;
+        valid = last && !mlt_frame_is_test_card(last) &&
+                !mlt_frame_get_image(last, &bytes, &format, &w, &h, 0) && bytes &&
+                w == profile->width && h == profile->height;
+        if (last) mlt_frame_close(last);
+    }
+    mlt_producer_close(check);
+    if (!valid) {
+        report.notes = "encoded file failed stream, duration or final frame validation";
+        return report;
+    }
     report.width = profile->width;
     report.height = profile->height;
-    report.frameCount = static_cast<int>(endFrame - beginFrame);
+    report.frameCount = static_cast<int>(expected);
     report.sampleRate = 48000;
     report.notes = "exported via MLT avformat; frame-id and pulse comparison is done by the Python checker";
     return report;
@@ -842,7 +997,7 @@ bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uin
 }
 
 bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
-                              int maxW, int maxH) {
+                              int maxW, int maxH, Rational rate) {
 #ifdef MONTADUO_STILL_IMAGE
     const auto suffix=QString::fromStdString(media.extension().string()).toLower();
     if (suffix==".png" || suffix==".jpeg" || suffix==".jpg") {
@@ -858,11 +1013,19 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
     if (!ok_ || !profile_) return false;
     try {
     auto* profile = reinterpret_cast<mlt_profile>(profile_);
-    if (!sourceProducer_ || sourcePath_ != media) {
+    auto current = static_cast<mlt_profile>(sourceProfile_);
+    if (rate.num <= 0) rate = {profile->frame_rate_num,profile->frame_rate_den};
+    if (!sourceProducer_ || sourcePath_ != media || !current ||
+        current->frame_rate_num != rate.num || current->frame_rate_den != rate.den) {
         closeSourceProducer();
+        current = mlt_profile_clone(profile);
+        if (!current) return false;
+        sourceProfile_ = current;
+        current->frame_rate_num = int(rate.num);
+        current->frame_rate_den = int(rate.den);
         const auto resource = posixPath(media);
         if (!hwAccel_.empty()) applyHwAccelEnvironment();
-        auto* producer = mlt_factory_producer(profile, "avformat", resource.c_str());
+        auto* producer = mlt_factory_producer(current, "avformat", resource.c_str());
         if (!producer) return false;
         sourceProducer_ = producer;
         sourcePath_ = media;

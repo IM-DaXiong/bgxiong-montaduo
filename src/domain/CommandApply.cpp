@@ -129,8 +129,6 @@ ApplyOutcome applyOverwrite(Sequence seq, const OverwriteClip& cmd, int index) {
             left.sourceEnd = advanceSource(existing.sourceStart, left.timeline.duration(), o.sequence.frameRate);
             pushChange(o, "overwriteTrim", left.clipId, before, left.timeline, track->trackId);
             kept.push_back(std::move(left));
-            // Right remainder needs a new identity if both sides survive; handled below using a derived id.
-            existing.sourceStart = advanceSource(existing.sourceStart, cmd.timeline.begin - before.begin, o.sequence.frameRate);
         }
         // Right remainder
         if (existing.timeline.end > cmd.timeline.end) {
@@ -411,12 +409,19 @@ ApplyOutcome applyUnlink(Sequence seq, const UnlinkClip& cmd, int index) {
         return o;
     }
     const auto group = *clip->linkGroupId;
+    for (const auto* tracks : {&o.sequence.videoTracks, &o.sequence.audioTracks})
+        for (const auto& t : *tracks)
+            if (t.locked)
+                for (const auto& c : t.clips)
+                    if (c.linkGroupId == clip->linkGroupId)
+                        return fail(std::move(o.sequence), {index, "track_locked", "linked track locked"});
     int n = 0;
     auto clear = [&](std::vector<Track>& tracks) {
         for (auto& t : tracks) {
             if (t.locked) continue;
             for (auto& c : t.clips) {
                 if (c.linkGroupId && *c.linkGroupId == group) {
+                    if (t.kind == TrackKind::Video) c.pictureOnly = true;
                     c.linkGroupId.reset();
                     ++n;
                     pushChange(o, "unlinkClip", c.clipId, c.timeline, c.timeline, t.trackId);

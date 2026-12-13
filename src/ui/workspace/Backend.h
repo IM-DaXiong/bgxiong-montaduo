@@ -7,6 +7,7 @@
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QTemporaryDir>
 #include <QVariant>
 #include <QSettings>
@@ -32,6 +33,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(int playhead READ playhead NOTIFY playheadChanged)
     Q_PROPERTY(int sourcePlayhead READ sourcePlayhead NOTIFY sourcePlayheadChanged)
+    Q_PROPERTY(double sourceFps READ sourceFps NOTIFY selectionChanged)
     Q_PROPERTY(int markIn READ markIn NOTIFY marksChanged)
     Q_PROPERTY(int markOut READ markOut NOTIFY marksChanged)
     Q_PROPERTY(int shuttleRate READ shuttleRate NOTIFY playingChanged)
@@ -143,6 +145,7 @@ public:
     Q_INVOKABLE bool arrangeByShot();
     Q_INVOKABLE bool renameAsset(const QString& assetVersionId, const QString& alias);
     Q_INVOKABLE QString assetAlias(const QString& assetVersionId) const;
+    double sourceFps() const { return sourceRate_.toDouble(); }
     Q_INVOKABLE int sourceDurationFrames() const;
     Q_INVOKABLE bool replaceSelected();
     Q_INVOKABLE bool addVideoTrack();
@@ -191,7 +194,8 @@ public:
     Q_INVOKABLE bool applySkinFile(const QString& path);
     Q_INVOKABLE bool reloadSkin();
     Q_INVOKABLE QString lastAuditionJson() const;
-    Q_INVOKABLE bool auditionSource();
+    Q_INVOKABLE void monitorOptions(bool program, int loop, int volume, bool muted);
+    Q_INVOKABLE void clearMarks();
     Q_INVOKABLE bool auditionSpeakers(int milliseconds = 180);
     bool agentRunActive() const;
     QString agentRunId() const;
@@ -321,7 +325,23 @@ private:
     QString programUrl_;
     QString sourceUrl_;
     quint64 monitorFrameRevision_{0};
-    QTimer playTimer_;
+    QTimer playTimer_, auditionTimer_;
+    QElapsedTimer clock_;
+    struct MonitorOptions {
+        int loop = 0;
+        int volume = 75;
+        bool muted = false;
+        double level() const { return muted ? 0. : volume / 100.; }
+    } monitor_[2];
+    int clockStart_ = 0, clockBegin_ = 0, clockEnd_ = 0;
+    int sourceLength_ = 0, programLength_ = 0;
+    montaduo::Rational sourceRate_{24,1};
+    double clockFps_ = 24.;
+    void tickPlayback();
+    void updateSourceLength();
+#ifdef MONTADUO_HAS_MEDIA
+    std::unique_ptr<montaduo::media::Engine> listener_;
+#endif
     bool exportInProgress_{false};
 #ifdef MONTADUO_HAS_MEDIA
     struct ScrubGraph;

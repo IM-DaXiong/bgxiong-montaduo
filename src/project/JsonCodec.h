@@ -31,6 +31,7 @@ inline nlohmann::json toJson(const Clip& c) {
                         {"transform", toJson(c.transform)},
                         {"audio", toJson(c.audio)},
                         {"enabled", c.enabled}};
+    if (c.pictureOnly) j["pictureOnly"] = true;
     if (c.linkGroupId) j["linkGroupId"] = *c.linkGroupId;
     return j;
 }

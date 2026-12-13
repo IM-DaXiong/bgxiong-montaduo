@@ -35,7 +35,7 @@ Rectangle {
     readonly property var audioTracks: seq.audioTracks || []
     readonly property real frameRate: seq.frameRate ? seq.frameRate.num / seq.frameRate.den : 24
     readonly property int lastFrame: videoTracks.concat(audioTracks).reduce((end, track) =>
-        (track.clips || []).reduce((trackEnd, clip) => Math.max(trackEnd, clip.timeline.end), end), 0)
+        (track.clips || []).reduce((trackEnd, clip) => clip.enabled === false ? trackEnd : Math.max(trackEnd, clip.timeline.end), end), 0)
     readonly property real maxScroll: Math.max(200, lastFrame + Math.ceil(frameRate * 2)) * pixelsPerFrame
 
     function reload() {

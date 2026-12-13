@@ -35,6 +35,7 @@ Sequence sequenceFromJson(const nlohmann::json& document)
                 clip.sourceEnd = sourceTimeFromJson(item.at("sourceEnd"));
                 clip.transform = {image.at("scale"), image.at("rotationDeg"), image.at("x"), image.at("y")};
                 clip.audio = {audio.at("gainDb"), audio.at("fadeInFrames"), audio.at("fadeOutFrames"), audio.at("muted")};
+                clip.pictureOnly = item.value("pictureOnly", false);
                 clip.enabled = item.at("enabled");
                 if (item.contains("linkGroupId")) clip.linkGroupId = item.at("linkGroupId").template get<std::string>();
                 track.clips.push_back(std::move(clip));

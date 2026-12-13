@@ -77,6 +77,16 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
+    struct SourceInfo {
+        Rational fps{24,1};
+        int frames{};
+        bool video{}, audio{}, still{};
+    };
+    SourceInfo probeMedia(const std::filesystem::path& path);
+    bool listen(int start, int begin, int end, bool loop, double volume);
+    void setListenVolume(double volume);
+    int listenPosition() const;
+    void stopListening();
     bool ok() const { return ok_; }
     const std::string& error() const { return error_; }
 
@@ -91,7 +101,7 @@ public:
     bool getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                      int maxDimension = 0);
     bool getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
-                          int maxW = 0, int maxH = 0);
+                          int maxW = 0, int maxH = 0, Rational rate = {0,1});
     bool getMediaAudioPeaks(const std::filesystem::path& media, int64_t beginFrame, int64_t endFrame, int buckets,
                             std::vector<float>& peaks);
     void setHwAccel(std::string name);
@@ -109,8 +119,10 @@ public:
     AuditionReport auditionToSpeakers(int64_t startFrame, int milliseconds);
 
 private:
+    void* listener_{nullptr};
     void* profile_{nullptr};
     void* tractor_{nullptr};
+    void* sourceProfile_{nullptr};
     void* sourceProducer_{nullptr};
     std::filesystem::path sourcePath_;
     void closeSourceProducer();

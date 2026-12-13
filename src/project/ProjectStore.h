@@ -49,7 +49,8 @@ struct AssetVersionRecord {
             const auto a=std::gcd(timeBase.num,fps.den), b=std::gcd(timeBase.den,fps.num);
             const auto num=mulDivRound(timeBase.num/a,fps.num/b,1);
             const auto den=mulDivRound(timeBase.den/b,fps.den/a,1);
-            const auto f=mulDivChecked(durationTicks,num,den,false);
+            auto f=mulDivChecked(durationTicks,num,den,false);
+            if (f < INT32_MAX && durationTicks % (den / std::gcd(num,den))) ++f;
             return f<=0 || f>INT32_MAX ? 0 : static_cast<int>(f);
         } catch (const std::exception&) {return 0;}
     }

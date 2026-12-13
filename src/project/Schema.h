@@ -3,7 +3,7 @@
 
 namespace montaduo::project {
 
-inline constexpr int kSchemaVersion = 3;
+inline constexpr int kSchemaVersion = 4;
 
 // Single authority for the on-disk SQLite schema. Statements are applied inside an exclusive
 // transaction by ProjectStore::openOrCreate.
@@ -168,6 +168,7 @@ CREATE TABLE IF NOT EXISTS clip (
   fade_out INTEGER NOT NULL DEFAULT 0,
   clip_muted INTEGER NOT NULL DEFAULT 0,
   link_group_id TEXT,
+  picture_only INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL DEFAULT 1,
   FOREIGN KEY(track_id) REFERENCES track(track_id),
   FOREIGN KEY(asset_version_id) REFERENCES asset_version(asset_version_id)

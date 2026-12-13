@@ -37,6 +37,7 @@ struct Clip {
     AudioParams audio{};
     std::optional<Id> linkGroupId;
     bool enabled{true};
+    bool pictureOnly{false};
     friend bool operator==(const Clip&, const Clip&) = default;
 };
 

@@ -15,6 +15,10 @@ Item {
         void backend.revision
         return Math.max(1, backend.sourceDurationFrames() - 1)
     }
+    property int cycle: 0
+    property bool silent: false
+    property int lastVolume: 75
+    function applyOptions() { backend.monitorOptions(program, cycle, Math.round(level.value), silent) }
     signal activated()
 
     function tc(frame) {
@@ -140,17 +144,6 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     height: 28
                     spacing: deckInfo.gap
-                    MdButton {
-                        visible: root.program || backend.selectedMediaKind === "audio"
-                        anchors.verticalCenter: parent.verticalCenter
-                        objectName: "mdButton"
-                        actionId: "preview.audition"
-                        flat: true
-                        text: "试听"
-                        pixelSize: 12
-                        implicitHeight: 22
-                        onClicked: root.program ? backend.invokeAction("preview.audition") : backend.auditionSource()
-                    }
                     Text {
                         id: deckClock
                         anchors.verticalCenter: parent.verticalCenter
@@ -165,6 +158,39 @@ Item {
 
             // Shared seek row (same height on both monitors). Source I/O marks
             // are drawn in the track, not as a second layout row.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 4
+                MdButton {
+                    text: ["循环关","整段循环","选区循环"][root.cycle]
+                    pixelSize: 12
+                    primary: root.cycle !== 0
+                    onClicked: { root.cycle = (root.cycle + 1) % (root.program ? 2 : 3); root.applyOptions() }
+                }
+                MdButton {
+                    text: root.silent ? "取消静音" : "静音"
+                    primary: root.silent
+                    pixelSize: 12
+                    onClicked: { root.silent = !root.silent; if (!root.silent && !level.value) level.value=root.lastVolume; root.applyOptions() }
+                }
+                Slider {
+                    id: level
+                    Accessible.name: "监听音量"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 42
+                    from: 0; to: 100; value: 75
+                    onMoved: { root.silent = Math.round(value) === 0; if (!root.silent) root.lastVolume=Math.round(value); root.applyOptions() }
+                }
+                Text { text: (root.silent ? 0 : Math.round(level.value)) + "%"; color: backend.displaySkin.text }
+                MdButton {
+                    visible: root.program
+                    text: "试听"
+                    actionId: "preview.audition"
+                    pixelSize: 12
+                    onClicked: { root.activated(); backend.invokeAction(actionId) }
+                }
+                MdButton { visible: !root.program; text: "清除标记"; pixelSize: 12; onClicked: backend.clearMarks() }
+            }
             Item {
                 id: seekRow
                 objectName: "monitorSeek"
@@ -191,7 +217,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         height: 4
                         radius: 2
-                        width: Math.max(2, ((backend.markOut - backend.markIn) / Math.max(1, sourceMarks.dur)) * parent.width)
+                        width: Math.max(2, ((backend.markOut - 1 - backend.markIn) / Math.max(1, sourceMarks.dur)) * parent.width)
                         x: (backend.markIn / Math.max(1, sourceMarks.dur)) * parent.width
                         color: backend.displaySkin.accentFill
                         opacity: 0.35
@@ -207,7 +233,7 @@ Item {
                         visible: !root.program
                         width: 2
                         height: parent.height
-                        x: (backend.markOut / Math.max(1, sourceMarks.dur)) * parent.width
+                        x: (Math.max(0,backend.markOut-1) / Math.max(1, sourceMarks.dur)) * parent.width
                         color: backend.displaySkin.accentFill
                     }
                 }
@@ -250,12 +276,14 @@ Item {
                             seek.scrubTo(seek.from + (seek.to - seek.from) * (seek.mirrored ? 1 - ratio : ratio), dragging)
                         }
 
+                        property bool restorePlay: false
                         onPressed: function(mouse) {
+                            restorePlay = backend.playing && backend.activeMonitor === (root.program ? "program" : "source")
                             seek.forceActiveFocus(Qt.MouseFocusReason)
                             scrubAt(mouse.x, true)
                         }
                         onPositionChanged: function(mouse) { if (pressed) scrubAt(mouse.x, true) }
-                        onReleased: function(mouse) { scrubAt(mouse.x, false) }
+                        onReleased: function(mouse) { scrubAt(mouse.x, false); if (restorePlay && !backend.playing) backend.togglePlay() }
                         onCanceled: backend.scrubMonitor(root.program, root.playhead)
                     }
                 }
