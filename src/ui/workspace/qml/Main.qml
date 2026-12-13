@@ -163,6 +163,7 @@ ApplicationWindow {
                         onAboutToShow: backend.refreshRecentProjects()
                         Action { text: "新建工程"; onTriggered: backend.createProjectPrompt("") }
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
+                        Action { text: "另存工程副本"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt() }
                         MenuSeparator { }
                         Instantiator {
                             id: recentInstantiator

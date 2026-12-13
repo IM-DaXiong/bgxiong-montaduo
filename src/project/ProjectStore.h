@@ -42,7 +42,7 @@ struct AssetVersionRecord {
     bool hasAudio{};
     std::optional<int> sampleRate, channels;
     int frames(const Rational& fps) const {
-        if (!kind) return durationTicks>0 && durationTicks<=INT32_MAX ? static_cast<int>(durationTicks) : 48;
+        if (!kind) return durationTicks>0 && durationTicks<=INT32_MAX ? static_cast<int>(durationTicks) : 0;
         try {
             if (fps.num<=0 || fps.den<=0) return 0;
             if (kind==MediaKind::Image) return static_cast<int>(std::clamp<int64_t>(mulDivRound(3,fps.num,fps.den),1,INT32_MAX));

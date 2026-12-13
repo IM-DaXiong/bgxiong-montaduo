@@ -1,4 +1,5 @@
 ﻿#include "ProjectStore.h"
+#include "media/MediaProbe.h"
 #include "Schema.h"
 #include "Sha256.h"
 #include "common/PathUtf8.h"
@@ -19,13 +20,14 @@ void copyTree(const std::filesystem::path& from, const std::filesystem::path& to
     if (!std::filesystem::exists(from)) return;
     std::filesystem::create_directories(to);
     for (const auto& entry : std::filesystem::recursive_directory_iterator(from)) {
-        const auto rel = std::filesystem::relative(entry.path(), from);
+        if (entry.is_symlink()) throw std::runtime_error("Cannot copy linked media directory entries");
+        const auto rel = entry.path().lexically_relative(from);
         const auto dest = to / rel;
         if (entry.is_directory()) {
             std::filesystem::create_directories(dest);
         } else if (entry.is_regular_file()) {
             std::filesystem::create_directories(dest.parent_path());
-            std::filesystem::copy_file(entry.path(), dest, std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(entry.path(), dest);
         }
     }
 }
@@ -49,28 +51,57 @@ void ProjectStore::saveAs(const std::filesystem::path& destination) {
         std::filesystem::equivalent(dest, root_)) {
         throw std::runtime_error("saveAs destination must differ from the open project");
     }
+    const auto target = dest / "project.montaduo";
+    const auto relative = std::filesystem::weakly_canonical(dest).lexically_relative(
+        std::filesystem::weakly_canonical(root_ / "media"));
+    if (!relative.empty() && *relative.begin() != "..")
+        throw std::runtime_error("Cannot save inside the source media directory");
+    if (std::filesystem::exists(target) ||
+        (std::filesystem::exists(dest / "media") && !std::filesystem::is_empty(dest / "media")))
+        throw std::runtime_error("Destination already contains a project or media");
     std::filesystem::create_directories(dest / "media");
     std::filesystem::create_directories(dest / "exports");
-    {
-        std::lock_guard lock(*mutex_);
-        sqlite3_wal_checkpoint_v2(db_.get(), nullptr, SQLITE_CHECKPOINT_FULL, nullptr, nullptr);
-        const auto destDbPath = montaduo::pathToUtf8(dest / "project.montaduo");
-        sqlite3* destDb = nullptr;
-        check(sqlite3_open(destDbPath.c_str(), &destDb), destDb, "open saveAs destination");
-        sqlite3_backup* bak = sqlite3_backup_init(destDb, "main", db_.get(), "main");
-        if (!bak) {
-            const std::string err = sqlite3_errmsg(destDb);
-            sqlite3_close(destDb);
-            throw std::runtime_error("sqlite backup init failed: " + err);
-        }
-        const int rc = sqlite3_backup_step(bak, -1);
-        sqlite3_backup_finish(bak);
-        sqlite3_close(destDb);
-        if (rc != SQLITE_DONE && rc != SQLITE_OK) {
-            throw SqliteError(rc, "sqlite backup failed");
-        }
+    // A private WAL reader pins a single revision. The application connection
+    // and the writer mutex remain available throughout the backup.
+    sqlite3* raw = nullptr;
+    const int opened = sqlite3_open_v2(pathToUtf8(root_ / "project.montaduo").c_str(),
+        &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+    DbPtr reader(raw);
+    check(opened,reader.get(),"open project snapshot");
+    check(sqlite3_exec(reader.get(),"BEGIN; SELECT 1 FROM project LIMIT 1",nullptr,nullptr,nullptr),
+          reader.get(),"pin project snapshot");
+    const auto pending = dest / "project.montaduo.saving";
+    if (!std::filesystem::create_directory(pending))
+        throw std::runtime_error("Destination has an unfinished project copy");
+    const auto copy = pending / "project.montaduo";
+    try {
+        auto output = openDb(pathToUtf8(copy));
+        auto* backup = sqlite3_backup_init(output.get(),"main",reader.get(),"main");
+        if (!backup) throw std::runtime_error(sqlite3_errmsg(output.get()));
+        int rc;
+        do { rc = sqlite3_backup_step(backup,256); } while (rc==SQLITE_OK);
+        const int finished = sqlite3_backup_finish(backup);
+        check(rc,output.get(),"copy project snapshot");
+        check(finished,output.get(),"finish project snapshot");
+        reader.reset();
+        auto verify = prepare(output.get(),"PRAGMA quick_check");
+        if (sqlite3_step(verify.get())!=SQLITE_ROW || columnText(verify.get(),0)!="ok")
+            throw std::runtime_error("Copied project failed integrity check");
+        verify.reset();
+        check(sqlite3_wal_checkpoint_v2(output.get(),nullptr,SQLITE_CHECKPOINT_TRUNCATE,nullptr,nullptr),
+              output.get(),"flush project copy");
+        output.reset();
+        copyTree(root_ / "media",dest / "media");
+        if (std::filesystem::exists(target)) throw std::runtime_error("Project destination changed");
+        std::filesystem::rename(copy,target);
+    } catch (...) {
+        std::error_code ec;
+        std::filesystem::remove(copy,ec);
+        std::filesystem::remove(pending,ec);
+        throw;
     }
-    copyTree(root_ / "media", dest / "media");
+    std::error_code cleanup;
+    std::filesystem::remove(pending,cleanup);
 }
 
 int ProjectStore::collectMedia() {
@@ -301,7 +332,13 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 continue;
             }
             const auto path=montaduo::pathFromUtf8(*rec.originalPath);
+#ifdef MONTADUO_MEDIA_PROBE
+            const auto info = media::probeLocal(path);
+            const bool picture = info.still, audio = info.audio && !info.video, video = info.video;
+            const bool readable = info.frames>0;
+#else
             std::ifstream file(path,std::ios::binary);
+            const bool readable = bool(file);
             char header[16]{};
             file.read(header,sizeof(header));
             const std::string_view h(header,sizeof(header));
@@ -309,7 +346,8 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
             const bool audio=(h.starts_with("RIFF") && h.substr(8,4)=="WAVE") || h.starts_with("ID3")
                 || (static_cast<unsigned char>(header[0])==255 && (header[1]&0xe0)==0xe0 && !picture);
             const bool video=h.substr(4,4)=="ftyp" || h.starts_with("\x1a\x45\xdf\xa3") || h.substr(8,4)=="AVI ";
-            if (!file || !(picture || audio || video) || picture!=(type=="image") || audio!=(type=="audio")) {
+#endif
+            if (!readable || !(picture || audio || video) || picture!=(type=="image") || audio!=(type=="audio")) {
                 stats.issue(rec.assetVersionId,type,!(picture||audio||video) ? "probe_failed" : "media_kind_mismatch");
                 if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
                 continue;
@@ -321,6 +359,19 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 continue;
             }
         }
+#ifdef MONTADUO_MEDIA_PROBE
+        if (!mixed && rec.originalPath) {
+            const auto info = media::probeLocal(pathFromUtf8(*rec.originalPath));
+            if (info.frames>0) {
+                rec.kind = info.still ? MediaKind::Image : info.video ? MediaKind::Video : MediaKind::Audio;
+                rec.durationTicks = info.duration;
+                rec.timeBase = info.timeBase;
+                rec.hasAudio = info.audio;
+                if (info.audio) { rec.channels=info.channels; rec.sampleRate=info.sampleRate; }
+                if (info.width>0) { rec.width=info.width; rec.height=info.height; }
+            }
+        }
+#endif
         records.push_back(std::move(rec));
     }
     int accepted=0;

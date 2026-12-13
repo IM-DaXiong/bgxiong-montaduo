@@ -18,6 +18,10 @@
 #endif
 #endif
 
+#include <atomic>
+#include <memory>
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
 #include <algorithm>
 #include <fstream>
 #include <chrono>
@@ -419,80 +423,153 @@ void Engine::closeSourceProducer() {
 }
 
 Engine::SourceInfo Engine::probeMedia(const std::filesystem::path& path) {
-    SourceInfo info;
     auto profile = static_cast<mlt_profile>(profile_);
-    if (!profile || path.empty()) return info;
-    info.fps = {profile->frame_rate_num,profile->frame_rate_den};
-#ifdef MONTADUO_STILL_IMAGE
-    const auto suffix = QString::fromStdString(path.extension().string()).toLower();
-    if (suffix==".png" || suffix==".jpg" || suffix==".jpeg") {
-        info.still = !loadStill(path).isNull();
-        if (info.still) info.frames = int(std::round(3 * info.fps.toDouble()));
-        return info;
+    return profile ? probeLocal(path,{profile->frame_rate_num,profile->frame_rate_den}) : SourceInfo{};
+}
+
+namespace {
+// Only the decoder touches MLT. The real-time callback consumes interleaved
+// stereo without locks, file I/O or allocations. Silence on underrun does
+// not advance the edit clock.
+struct MonitorStream {
+    static constexpr int capacity = 16384;
+    std::atomic<int64_t> pulse{-1};
+    int silentSamples = 48000;
+    float ring[capacity][2]{};
+    std::atomic<int64_t> read{0}, written{0};
+    std::atomic<float> gain{0}, peaks[2]{};
+    std::atomic<bool> stopping{false}, failed{false};
+    SDL_AudioDeviceID device = 0;
+    std::thread decoder;
+    double fps = 0;
+    int origin = 0;
+    ~MonitorStream() {
+        stopping = true;
+        if (device) SDL_CloseAudioDevice(device);
+        if (decoder.joinable()) decoder.join();
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
-#endif
-    auto resource = posixPath(path);
-    auto* p = mlt_factory_producer(profile, "avformat", resource.c_str());
-    if (!p) return info;
-    mlt_producer_probe(p);
-    auto props = MLT_PRODUCER_PROPERTIES(p);
-    info.video = mlt_properties_get_int(props,"video_index") >= 0;
-    info.audio = mlt_properties_get_int(props,"audio_index") >= 0;
-    const int n = mlt_properties_get_int(props,"meta.media.frame_rate_num");
-    const int d = mlt_properties_get_int(props,"meta.media.frame_rate_den");
-    auto frames = mlt_producer_get_length(p);
-    mlt_producer_close(p);
-    if (info.video && n>0 && d>0 && double(n)/d <= 240 && double(n)/d >= 1) {
-        auto native = mlt_profile_clone(profile);
-        if (native) {
-            native->frame_rate_num=n;
-            native->frame_rate_den=d;
-            if (auto producer = mlt_factory_producer(native,"avformat",resource.c_str())) {
-                info.fps = Rational::reduced(n,d);
-                frames = mlt_producer_get_length(producer);
-                mlt_producer_close(producer);
+    static void SDLCALL consume(void* context, Uint8* bytes, int size) {
+        auto& self = *static_cast<MonitorStream*>(context);
+        auto* dst = reinterpret_cast<float*>(bytes);
+        const auto first = self.read.load();
+        const auto count = std::min<int64_t>(size / 8, self.written.load() - first);
+        const float level = self.gain.load();
+        float peak[2]{};
+        std::memset(bytes,0,size);
+        for (int64_t i=0; i<count; ++i) {
+            const auto* input = self.ring[(first+i)%capacity];
+            if (std::max(std::abs(input[0]),std::abs(input[1])) > .02f) {
+                if (self.silentSamples > 2400) self.pulse = first+i;
+                self.silentSamples = 0;
+            } else if (self.silentSamples < 48000) ++self.silentSamples;
+            for (int c=0; c<2; ++c) {
+                const float value = self.ring[(first+i)%capacity][c] * level;
+                dst[2*i+c] = value;
+                peak[c] = std::max(peak[c],std::abs(value));
             }
-            mlt_profile_close(native);
+        }
+        for (int c=0; c<2; ++c)
+            self.peaks[c] = std::max(peak[c], self.peaks[c].load() * .92f);
+        self.read = first + count;
+    }
+    void fill(mlt_producer producer, int begin, int end, bool loop) {
+        int pos = origin;
+        int64_t producedFrames = 0;
+        while (!stopping) {
+            int n = mlt_audio_calculate_frame_samples(float(fps),48000,producedFrames++);
+            if (n <= 0 || n > capacity) { failed = true; return; }
+            const auto offset = written.load();
+            while (offset + n - read.load() > capacity) {
+                if (stopping) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            mlt_frame frame = nullptr;
+            if (mlt_service_get_frame(MLT_PRODUCER_SERVICE(producer), &frame, 0) || !frame) {
+                if (frame) mlt_frame_close(frame);
+                failed = true;
+                return;
+            }
+            void* data = nullptr;
+            mlt_audio_format fmt = mlt_audio_f32le;
+            int rate = 48000, channels = 2, samples = n;
+            const int rc = mlt_frame_get_audio(frame,&data,&fmt,&rate,&channels,&samples);
+            if (rc || !data || rate!=48000 || samples<=0 || channels<1 ||
+                (fmt!=mlt_audio_f32le && fmt!=mlt_audio_float && fmt!=mlt_audio_s16)) {
+                mlt_frame_close(frame);
+                failed = true;
+                return;
+            }
+            for (int i=0;i<n;++i) {
+                int s = std::min(samples-1,i);
+                for (int c=0;c<2;++c) {
+                    const int channel = std::min(c,channels-1);
+                    int k = fmt==mlt_audio_float ? channel*samples+s : s*channels+channel;
+                    ring[(offset+i)%capacity][c] = fmt==mlt_audio_s16 ?
+                        static_cast<int16_t*>(data)[k]/32768.f : static_cast<float*>(data)[k];
+                }
+            }
+            mlt_frame_close(frame);
+            written = offset+n;
+            if (++pos == end) {
+                if (!loop) return;
+                pos = begin;
+                mlt_producer_seek(producer,begin);
+            }
         }
     }
-    if (frames > 0 && frames <= INT_MAX) info.frames = int(frames);
-    return info;
+};
 }
 
 void Engine::stopListening() {
-    if (auto c = static_cast<mlt_consumer>(listener_)) {
-        mlt_consumer_stop(c);
-        mlt_consumer_close(c);
-        listener_ = nullptr;
-    }
+    delete static_cast<MonitorStream*>(listener_);
+    listener_ = nullptr;
 }
 
 void Engine::setListenVolume(double volume) {
-    if (auto c = static_cast<mlt_consumer>(listener_))
-        mlt_properties_set_double(MLT_CONSUMER_PROPERTIES(c), "volume", std::clamp(volume, 0., 1.));
+    if (auto* stream = static_cast<MonitorStream*>(listener_))
+        stream->gain = float(std::clamp(volume,0.,1.));
 }
 
-int Engine::listenPosition() const {
-    auto c = static_cast<mlt_consumer>(listener_);
-    return c ? int(mlt_consumer_position(c)) : -1;
+int64_t Engine::listenSamples() const {
+    auto* s = static_cast<MonitorStream*>(listener_);
+    return s && !s->failed && SDL_GetAudioDeviceStatus(s->device)==SDL_AUDIO_PLAYING ? s->read.load() : -1;
+}
+
+int64_t Engine::lastPulse() const {
+    auto* s = static_cast<MonitorStream*>(listener_);
+    return s ? s->pulse.load() : -1;
+}
+
+float Engine::listenPeak(int channel) const {
+    auto* s = static_cast<MonitorStream*>(listener_);
+    return s ? s->peaks[channel==1].load() : 0.f;
 }
 
 bool Engine::listen(int start, int begin, int end, bool loop, double volume) {
     stopListening();
-    if (!tractor_ || !profile_ || start >= end || !completeGraph_) return false;
-    auto c = mlt_factory_consumer(static_cast<mlt_profile>(profile_), "sdl2_audio", nullptr);
-    if (!c) return false;
-    listener_ = c;
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(c), "audio_buffer", 512);
-    setListenVolume(volume);
+    if (!tractor_ || !profile_ || start<begin || start>=end || !completeGraph_) return false;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
+    auto s = std::make_unique<MonitorStream>();
+    s->origin = start;
+    s->fps = mlt_profile_fps(static_cast<mlt_profile>(profile_));
+    s->gain = float(std::clamp(volume,0.,1.));
+    SDL_AudioSpec spec{};
+    spec.freq = 48000;
+    spec.channels = 2;
+    spec.samples = 512;
+    spec.format = AUDIO_F32SYS;
+    spec.callback = MonitorStream::consume;
+    spec.userdata = s.get();
+    s->device = SDL_OpenAudioDevice(nullptr,0,&spec,nullptr,0);
+    if (!s->device) return false;
     auto producer = mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
-    mlt_producer_set_in_and_out(producer, begin, end - 1);
-    mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "eof", loop ? "loop" : "pause");
-    mlt_producer_seek(producer, start - begin);
-    mlt_producer_set_speed(producer, 1.);
-    if (!mlt_consumer_connect(c, MLT_PRODUCER_SERVICE(producer)) && !mlt_consumer_start(c)) return true;
-    stopListening();
-    return false;
+    mlt_producer_seek(producer,start);
+    mlt_producer_set_speed(producer,1.);
+    s->decoder = std::thread(&MonitorStream::fill,s.get(),producer,begin,end,loop);
+    SDL_PauseAudioDevice(s->device,0);
+    listener_ = s.release();
+    return true;
 }
 
 Engine::~Engine() {

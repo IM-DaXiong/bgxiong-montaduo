@@ -13,7 +13,15 @@ Item {
     property int sourceEnd: {
         void backend.selectedAssetId
         void backend.revision
-        return Math.max(1, backend.sourceDurationFrames() - 1)
+        return backend.sourceDurationFrames() - 1
+    }
+    readonly property int endFrame: program ? timelineEnd : sourceEnd
+    readonly property bool focusedDeck: backend.activeMonitor === (program ? "program" : "source")
+    readonly property bool marked: !program && backend.hasSourceMarks && backend.markOut > backend.markIn
+    onMarkedChanged: if (!marked && cycle === 2) { cycle = 0; applyOptions() }
+    function jump(position) {
+        root.activated()
+        backend.scrubMonitor(program, Math.min(Math.max(0,endFrame),Math.max(0,position)), false)
     }
     property int cycle: 0
     property bool silent: false
@@ -36,7 +44,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         color: "transparent"
-        border.width: (backend.agentRunActive && backend.agentFollowLive && !root.program) ? 2 : 0
+        border.width: root.focusedDeck ? 1 : 0
         border.color: backend.displaySkin.accentFill
 
         ColumnLayout {
@@ -83,7 +91,7 @@ Item {
                     anchors.right: transport.left
                     anchors.rightMargin: deckInfo.gap
                     anchors.verticalCenter: parent.verticalCenter
-                    text: root.title
+                    text: deckInfo.width > 560 ? root.title : ""
                     color: backend.displaySkin.text
                     font.pixelSize: 14
                     font.weight: Font.Medium
@@ -144,14 +152,66 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     height: 28
                     spacing: deckInfo.gap
-                    Text {
+                    TextInput {
                         id: deckClock
+                        objectName: "monitorClock"
+                        Accessible.name: "定位时码"
+                        selectByMouse: true
+                        enabled: root.endFrame >= 0
+                        maximumLength: 12
+                        onActiveFocusChanged: if (activeFocus) { root.activated(); selectAll() }
+                        onEditingFinished: {
+                            let parts = text.split(":").map(Number)
+                            const fps = Math.max(1, Math.round(root.frameRate))
+                            if (parts.length === 4 && parts.every(v => Number.isInteger(v) && v >= 0)
+                                    && parts[1]<60 && parts[2]<60 && parts[3]<fps)
+                                root.jump(((parts[0]*60+parts[1])*60+parts[2])*fps+parts[3])
+                            text = Qt.binding(function() { return root.tc(root.playhead) })
+                            focus = false
+                        }
+                        Keys.onEscapePressed: { text = root.tc(root.playhead); focus = false }
                         anchors.verticalCenter: parent.verticalCenter
                         text: root.tc(root.playhead)
                         color: backend.displaySkin.accentInk
                         font.family: "Consolas"
                         font.pixelSize: 14
                         font.bold: true
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 24
+                spacing: 3
+                MdButton { text: "首"; pixelSize: 11; enabled: root.endFrame>=0; onClicked: root.jump(0) }
+                MdButton { text: "尾"; pixelSize: 11; enabled: root.endFrame>=0; onClicked: root.jump(root.endFrame) }
+                MdButton { text: "到入点"; pixelSize: 11; visible: root.marked; onClicked: root.jump(backend.markIn) }
+                MdButton { text: "到出点"; pixelSize: 11; visible: root.marked; onClicked: root.jump(backend.markOut-1) }
+                Item { Layout.fillWidth: true }
+                Text {
+                    text: root.tc(root.endFrame+1)
+                    font.family: "Consolas"
+                    font.pixelSize: 12
+                    color: backend.displaySkin.text
+                }
+                Column {
+                    Layout.preferredWidth: root.width<360 ? 32 : 62
+                    spacing: 2
+                    Repeater {
+                        model: 2
+                        Rectangle {
+                            required property int index
+                            width: parent.width
+                            height: 5
+                            color: backend.displaySkin.mediaMatte
+                            readonly property real amplitude: root.focusedDeck ? (index ? backend.rightPeak : backend.leftPeak) : 0
+                            Rectangle {
+                                height: parent.height
+                                width: parent.width * Math.min(1,Math.max(0,1+Math.log10(Math.max(0.001,parent.amplitude))/3))
+                                color: parent.amplitude>=1 ? backend.displaySkin.accentHover : backend.displaySkin.accentFill
+                            }
+                        }
                     }
                 }
             }
@@ -165,7 +225,7 @@ Item {
                     text: ["循环关","整段循环","选区循环"][root.cycle]
                     pixelSize: 12
                     primary: root.cycle !== 0
-                    onClicked: { root.cycle = (root.cycle + 1) % (root.program ? 2 : 3); root.applyOptions() }
+                    onClicked: { root.cycle = (root.cycle + 1) % (root.marked ? 3 : 2); root.applyOptions() }
                 }
                 MdButton {
                     text: root.silent ? "取消静音" : "静音"
@@ -175,13 +235,31 @@ Item {
                 }
                 Slider {
                     id: level
+                    visible: root.width >= 360
                     Accessible.name: "监听音量"
                     Layout.fillWidth: true
                     Layout.minimumWidth: 42
                     from: 0; to: 100; value: 75
                     onMoved: { root.silent = Math.round(value) === 0; if (!root.silent) root.lastVolume=Math.round(value); root.applyOptions() }
                 }
-                Text { text: (root.silent ? 0 : Math.round(level.value)) + "%"; color: backend.displaySkin.text }
+                MdButton {
+                    text: (root.silent ? 0 : Math.round(level.value)) + "%"
+                    pixelSize: 11
+                    onClicked: volumePopup.open()
+                    Popup {
+                        id: volumePopup
+                        y: -height
+                        width: 160
+                        x: Math.min(0,root.width-160-parent.mapToItem(root,0,0).x)
+                        background: Rectangle { color: backend.displaySkin.mediaMatte; radius: 4 }
+                        contentItem: Slider {
+                            Accessible.name: "监听音量"
+                            from: 0; to: 100
+                            value: level.value
+                            onMoved: { level.value = value; level.moved() }
+                        }
+                    }
+                }
                 MdButton {
                     visible: root.program
                     text: "试听"
@@ -189,7 +267,7 @@ Item {
                     pixelSize: 12
                     onClicked: { root.activated(); backend.invokeAction(actionId) }
                 }
-                MdButton { visible: !root.program; text: "清除标记"; pixelSize: 12; onClicked: backend.clearMarks() }
+                MdButton { visible: root.marked; text: "清除标记"; pixelSize: 12; onClicked: backend.clearMarks() }
             }
             Item {
                 id: seekRow
@@ -244,7 +322,8 @@ Item {
                     objectName: "monitorScrubber"
                     z: 1
                     from: 0
-                    to: root.program ? Math.max(1, root.timelineEnd < 0 ? 24 : root.timelineEnd) : root.sourceEnd
+                    to: Math.max(0,root.endFrame)
+                    enabled: root.endFrame > 0
                     value: root.playhead
                     background: Item { }
                     handle: Rectangle {

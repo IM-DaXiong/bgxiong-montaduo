@@ -1,5 +1,6 @@
 #pragma once
 #include "domain/Model.h"
+#include "MediaProbe.h"
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -77,15 +78,13 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    struct SourceInfo {
-        Rational fps{24,1};
-        int frames{};
-        bool video{}, audio{}, still{};
-    };
+    using SourceInfo = montaduo::media::SourceInfo;
     SourceInfo probeMedia(const std::filesystem::path& path);
     bool listen(int start, int begin, int end, bool loop, double volume);
     void setListenVolume(double volume);
-    int listenPosition() const;
+    int64_t listenSamples() const;
+    int64_t lastPulse() const;
+    float listenPeak(int channel) const;
     void stopListening();
     bool ok() const { return ok_; }
     const std::string& error() const { return error_; }

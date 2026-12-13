@@ -12,6 +12,7 @@
 #include <QVariant>
 #include <QSettings>
 #include <filesystem>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@
 
 class Backend : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectChanged)
     Q_PROPERTY(QString projectId READ projectId NOTIFY projectChanged)
     Q_PROPERTY(QString projectName READ projectName NOTIFY projectChanged)
@@ -31,9 +33,12 @@ class Backend : public QObject {
     Q_PROPERTY(QString sequenceJson READ sequenceJson NOTIFY projectChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
+    Q_PROPERTY(double leftPeak READ leftPeak NOTIFY levelsChanged)
+    Q_PROPERTY(double rightPeak READ rightPeak NOTIFY levelsChanged)
     Q_PROPERTY(int playhead READ playhead NOTIFY playheadChanged)
     Q_PROPERTY(int sourcePlayhead READ sourcePlayhead NOTIFY sourcePlayheadChanged)
     Q_PROPERTY(double sourceFps READ sourceFps NOTIFY selectionChanged)
+    Q_PROPERTY(bool hasSourceMarks READ hasSourceMarks NOTIFY marksChanged)
     Q_PROPERTY(int markIn READ markIn NOTIFY marksChanged)
     Q_PROPERTY(int markOut READ markOut NOTIFY marksChanged)
     Q_PROPERTY(int shuttleRate READ shuttleRate NOTIFY playingChanged)
@@ -75,6 +80,7 @@ public:
     bool playing() const { return playing_; }
     int playhead() const { return playhead_; }
     int sourcePlayhead() const { return sourcePlayhead_; }
+    bool hasSourceMarks() const { return marked_; }
     int markIn() const { return markIn_; }
     int markOut() const { return markOut_; }
     int shuttleRate() const { return shuttleRate_; }
@@ -104,6 +110,8 @@ public:
     Q_INVOKABLE bool undo();
     Q_INVOKABLE bool redo();
     Q_INVOKABLE bool splitAtPlayhead();
+    Q_INVOKABLE void saveCopyPrompt();
+    void saveCopyAsync(const QString& directory, bool leaving);
     Q_INVOKABLE bool saveAs(const QString& path);
     Q_INVOKABLE void togglePlay();
     Q_INVOKABLE void pause();
@@ -131,6 +139,9 @@ public:
     Q_INVOKABLE bool insertFromMarks();
     Q_INVOKABLE bool insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId = {});
     Q_INVOKABLE bool overwriteFromMarks();
+    bool importing() const { return bool(importCancel_); }
+    Q_INVOKABLE void cancelImport();
+    Q_INVOKABLE bool queueImport(const QVariant& urls, int atFrame=-1, const QString& trackId={});
     Q_INVOKABLE bool importPrompt();
     Q_INVOKABLE bool importFiles(const QStringList& paths);
     Q_INVOKABLE bool importUrls(const QVariant& urls);
@@ -145,6 +156,11 @@ public:
     Q_INVOKABLE bool arrangeByShot();
     Q_INVOKABLE bool renameAsset(const QString& assetVersionId, const QString& alias);
     Q_INVOKABLE QString assetAlias(const QString& assetVersionId) const;
+    double leftPeak() const { return peaks_[0]; }
+    double rightPeak() const { return peaks_[1]; }
+    qint64 deviceSamples() const;
+    qint64 lastPulse() const;
+    qint64 playedSamples() const { return playedSamples_; }
     double sourceFps() const { return sourceRate_.toDouble(); }
     Q_INVOKABLE int sourceDurationFrames() const;
     Q_INVOKABLE bool replaceSelected();
@@ -214,6 +230,7 @@ public:
 signals:
     void projectChanged();
     void playingChanged();
+    void levelsChanged();
     void playheadChanged();
     void sourcePlayheadChanged();
     void marksChanged();
@@ -221,6 +238,7 @@ signals:
     void selectionChanged();
     void framesChanged();
     void skinChanged();
+    void importingChanged();
     void importRequested();
     void canvasWorkflowChanged();
     void confirmCanvasChange(const QString& name, const QString& purpose);
@@ -230,6 +248,8 @@ signals:
     void agentFollowLiveChanged();
 
 private:
+    std::shared_ptr<std::atomic_bool> importCancel_;
+    bool queuePaths(const QStringList& paths, int atFrame=-1, const QString& trackId={});
     void activateProject(std::shared_ptr<montaduo::application::Session> next);
     void refresh(const QString& status);
     void rebuildEngine(bool deferProgram = false);
@@ -312,6 +332,15 @@ private:
     bool playing_{false};
     int playhead_{0};
     int sourcePlayhead_{0};
+    QString indexedSource_;
+    quint64 indexRequest_ = 0;
+    std::vector<int64_t> pts_;
+    montaduo::Rational sourceTimeBase_{1,24};
+    bool variable_ = false;
+    int displayIndex(int frame) const;
+    int frameSlot(int index) const;
+    montaduo::SourceTime sourceBoundary(int frame, bool exclusive) const;
+    bool marked_ = false;
     int markIn_{0};
     int markOut_{0};
     int shuttleRate_{0};
@@ -327,6 +356,8 @@ private:
     quint64 monitorFrameRevision_{0};
     QTimer playTimer_, auditionTimer_;
     QElapsedTimer clock_;
+    double peaks_[2]{};
+    qint64 playedSamples_ = 0;
     struct MonitorOptions {
         int loop = 0;
         int volume = 75;

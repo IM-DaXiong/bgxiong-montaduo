@@ -773,7 +773,7 @@ Rectangle {
                     const urls = Array.from(drop.urls)
                     drop.acceptProposedAction()
                     Qt.callLater(function() {
-                        if (backend.importAndDropUrls(urls, target.frame, target.trackId)) backend.activateMonitor("program")
+                        backend.queueImport(urls, target.frame, target.trackId)
                     })
                 }
             }

@@ -146,15 +146,25 @@ static int runEditSelfTest(Backend& backend) {
         std::cout << "trimIn range unexpected\n";
         return 11;
     }
-    backend.setMarkIn();
-    backend.setSourcePlayhead(12);
-    backend.setMarkOut();
+    // The seed is offline, so it must not accept arbitrary marks.
     backend.selectAsset("av-1");
+    if (backend.setMarkIn() || backend.setMarkOut()) return 12;
+    QTemporaryDir inputs;
+    const auto media = inputs.filePath("trim.mp4");
+    if (!inputs.isValid() || QProcess::execute("ffmpeg",{"-v","error","-f","lavfi","-i",
+            "testsrc2=s=320x180:r=24:d=2","-c:v","mpeg4",media})!=0 ||
+        !backend.importFiles({media}) || !backend.setMarkIn()) return 12;
+    backend.setSourcePlayhead(12);
+    if (!backend.setMarkOut() || backend.markOut()!=13) return 12;
     backend.setPlayhead(40);
     if (!backend.insertFromMarks()) {
         std::cout << "insertFromMarks failed: " << backend.statusText().toStdString() << "\n";
         return 12;
     }
+    const auto after = clipRanges(backend.sequenceJson());
+    if (std::none_of(after.begin(),after.end(),[](const auto& entry) {
+            return entry.second==std::make_pair(40,53);
+        })) return 12;
     std::cout << "MontaDuo edit self-test: ripple, undo, delete, trim, insert passed\n";
     QDir(dir).removeRecursively();
     return 0;
@@ -1941,7 +1951,60 @@ int main(int argc, char* argv[]) {
     }
 
     Backend backend;
-    if (arguments.contains("--self-test-source-clock")) {
+    if (arguments.contains("--self-test-source-import")) {
+        QTemporaryDir tmp;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!tmp.isValid() || !backend.createProject(tmp.filePath("first"),"first","First")) return 110;
+        QDir inputs(arguments.last());
+        auto count = [&] { return QJsonDocument::fromJson(backend.binJson().toUtf8()).array().size(); };
+        auto wait = [&](int ms) {
+            QEventLoop events;
+            QTimer::singleShot(ms,&events,&QEventLoop::quit);
+            QObject::connect(&backend,&Backend::importingChanged,&events,[&] {
+                if (!backend.importing()) events.quit();
+            });
+            events.exec();
+        };
+        QStringList files{inputs.filePath("30.mov")};
+        if (!backend.queueImport(files) || !backend.importing()) return 111;
+        backend.cancelImport();
+        wait(200);
+        if (count()!=0) return 112;
+        if (!backend.queueImport(files)) return 113;
+        if (!backend.createProject(tmp.filePath("second"),"second","Second")) return 114;
+        wait(200);
+        if (count()!=0 || backend.importing()) return 115;
+        if (!backend.queueImport(files)) return 116;
+        wait(10000);
+        if (count()!=1 || backend.sourceDurationFrames()!=300 || backend.importing()) return 117;
+        backend.setSourcePlayhead(150);
+        backend.setMarkIn();
+        backend.activateMonitor("source");
+        backend.togglePlay();
+        if (!backend.queueImport(QStringList{inputs.filePath("pulse.wav")})) return 118;
+        wait(10000);
+        if (count()!=2 || backend.playing() || backend.hasSourceMarks() || backend.sourcePlayhead()) return 119;
+        if (!backend.openProject(tmp.filePath("second")) || count()!=2) return 120;
+#ifdef MONTADUO_HAS_MEDIA
+        for (const auto& name : inputs.entryList({"*.mov","*.wav","*.png"},QDir::Files)) {
+            auto info = montaduo::media::probeLocal(std::filesystem::path(inputs.filePath(name).toStdWString()));
+            std::cout << name.toStdString() << " fps=" << info.fps.toDouble()
+                      << " n=" << info.frames << " pts=" << info.start << " rotation=" << info.rotation
+                      << " vfr=" << info.variable << " audio=" << info.channels << std::endl;
+            if (name=="vfr.mov") {
+                auto pts = montaduo::media::presentationTimes(std::filesystem::path(inputs.filePath(name).toStdWString()),info);
+                if (pts.size()!=226 || pts.back()!=info.duration || pts[151]-pts[150]!=2*(pts[1]-pts[0])) return 122;
+            }
+            if (!info.frames || (name=="rotate.mov" && info.rotation!=90)
+                || (name=="offset.mov" && !info.start) || (name=="vfr.mov" && !info.variable)
+                || (name=="alpha.png" && !info.still) || (name=="pulse.wav" && info.channels!=2)
+                || (name=="silent.mov" && info.audio)) return 121;
+        }
+#endif
+        std::cout << "PASS cancel, switch, import, reopen and media probe" << std::endl;
+        return 0;
+    }
+    if (arguments.contains("--self-test-source-clock") || arguments.contains("--self-test-source-pulses")) {
         QTemporaryDir tmp;
         if (!tmp.isValid()) return 90;
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
@@ -1952,6 +2015,42 @@ int main(int argc, char* argv[]) {
         }
         backend.activateMonitor("source");
         std::cout << "source " << backend.sourceDurationFrames() << " @ " << backend.sourceFps() << std::endl;
+        if (arguments.contains("--self-test-source-pulses")) {
+            const int frames = backend.sourceDurationFrames();
+            if (frames < 300 || frames%30 || backend.sourceFps()!=30) return 101;
+            backend.monitorOptions(false,0,0,true);
+            QEventLoop events;
+            QElapsedTimer time;
+            int flashes = 0, worst = 0, unmatched = 0, previous = -1;
+            auto record = [&] {
+                const int frame = backend.sourcePlayhead();
+                if (frame==previous || frame%30) return;
+                previous = frame;
+                const auto image = backend.sourceFrame();
+                if (image.isNull() || image.pixelColor(image.width()*4/5,image.height()*3/5).lightness()<245) return;
+                const auto pulse = backend.lastPulse();
+                const auto samples = backend.deviceSamples();
+                if (pulse<0 || std::abs(pulse-frame*1600LL)>1600) ++unmatched;
+                const int delta = int(std::abs(samples-pulse));
+                worst = std::max(worst,delta);
+                ++flashes;
+                if (frame%300==0 || frame+30==frames || delta>1600)
+                    std::cout << "ms=" << time.elapsed() << " white=" << frame << " audio=" << pulse
+                              << " consumed=" << samples << " delta=" << delta << std::endl;
+            };
+            QObject::connect(&backend,&Backend::framesChanged,&events,record);
+            QObject::connect(&backend,&Backend::playingChanged,&events,[&] {
+                if (!backend.playing()) events.quit();
+            });
+            QTimer::singleShot(frames/30*1100+5000,&events,&QEventLoop::quit);
+            time.start();
+            backend.togglePlay();
+            events.exec();
+            std::cout << "flashes=" << flashes << " unmatched=" << unmatched << " worst=" << worst
+                      << " total=" << backend.playedSamples() << " ms=" << time.elapsed() << std::endl;
+            return !backend.playing() && flashes>=frames/30-1 && !unmatched && worst<=1600
+                && backend.playedSamples()==frames*1600LL ? 0 : 102;
+        }
         if (backend.sourceDurationFrames()!=300 || backend.sourceFps()!=30) return 92;
         backend.setSourcePlayhead(60);
         backend.setMarkIn();
@@ -1992,7 +2091,11 @@ int main(int argc, char* argv[]) {
         const bool looped = backend.playing() && inBounds && wraps == 20;
         backend.pause();
         std::cout << "loops " << wraps << " in " << elapsed.elapsed() << "ms" << std::endl;
-        if (!looped || elapsed.elapsed()>20300 || elapsed.elapsed()<19900) return 96;
+        const auto consumed = backend.playedSamples();
+        std::cout << "samples " << consumed << std::endl;
+        if (!looped || (qEnvironmentVariable("SDL_AUDIODRIVER") == "disk"
+                ? (consumed < 960000 || consumed > 963200)
+                : (elapsed.elapsed()>20300 || elapsed.elapsed()<19900))) return 96;
         backend.clearMarks();
         backend.setSourcePlayhead(62);
         backend.setMarkIn();

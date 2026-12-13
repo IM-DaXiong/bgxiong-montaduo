@@ -77,8 +77,7 @@ Rectangle {
         keys: ["text/uri-list"]
         onEntered: function(d) { d.accepted = d.hasUrls }
         onDropped: function(drop) {
-            if (drop.hasUrls) backend.importUrls(drop.urls)
-            else if (drop.urls && drop.urls.length) backend.importUrls(drop.urls)
+            if (drop.hasUrls || (drop.urls && drop.urls.length)) backend.queueImport(drop.urls)
             drop.acceptProposedAction()
         }
     }
@@ -366,7 +365,7 @@ Rectangle {
                 anchors.rightMargin: 13
                 spacing: 8
                 Item { Layout.fillWidth: true }
-                MdButton { objectName: "mdButton"; actionId: "media.import"; text: "导入"; pixelSize: 12; implicitHeight: 22; onClicked: backend.invokeAction("media.import") }
+                MdButton { objectName: "mdButton"; actionId: "media.import"; text: backend.importing ? "取消导入" : "导入"; pixelSize: 12; implicitHeight: 22; onClicked: backend.importing ? backend.cancelImport() : backend.invokeAction("media.import") }
                 MdButton { objectName: "mdButton"; actionId: "media.syncCanvas"; text: "同步画布"; pixelSize: 12; implicitHeight: 22; enabled: backend.canvasLinked && !backend.canvasBusy; onClicked: backend.syncCanvas() }
                 MdButton { objectName: "arrangeByShotBtn"; actionId: "edit.arrangeByShot"; text: "按分镜铺轨"; pixelSize: 12; implicitHeight: 22; onClicked: backend.arrangeByShot() }
             }
