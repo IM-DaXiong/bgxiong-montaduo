@@ -1905,7 +1905,8 @@ public:
         : QQuickImageProvider(QQuickImageProvider::Image), backend_(backend) {}
 
     QImage requestImage(const QString& id, QSize* size, const QSize&) override {
-        const auto frame = id.startsWith(QLatin1String("program/")) ? backend_.programFrame() : backend_.sourceFrame();
+        const auto frame = id.startsWith("cut/") ? backend_.trimImage(id.startsWith("cut/right/")) :
+            id.startsWith(QLatin1String("program/")) ? backend_.programFrame() : backend_.sourceFrame();
         if (size) *size = frame.size();
         return frame;
     }
@@ -1915,6 +1916,12 @@ private:
 };
 
 int main(int argc, char* argv[]) {
+#ifdef Q_OS_WIN
+    if (qEnvironmentVariable("QT_QPA_PLATFORM")=="offscreen" && !qEnvironmentVariableIsSet("QT_QPA_FONTDIR")) {
+        const auto fonts=QDir(qEnvironmentVariable("WINDIR")).filePath("Fonts");
+        if (QDir(fonts).exists()) qputenv("QT_QPA_FONTDIR",fonts.toLocal8Bit());
+    }
+#endif
     QGuiApplication app(argc, argv);
     app.setWindowIcon(QIcon(QStringLiteral(":/montaduo.png")));
     QQuickStyle::setStyle(QStringLiteral("Fusion"));
@@ -2034,6 +2041,61 @@ int main(int argc, char* argv[]) {
         if (clips.isEmpty() || clips.first().toObject()["timeline"].toObject()["end"].toInt()!=241) return 192;
         return 0;
     }
+    if (arguments.contains("--self-test-latency")) {
+        QTemporaryDir tmp;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        const bool program=arguments.contains("timeline");
+        QElapsedTimer t;
+        t.start();
+        if (program) {
+            if (!backend.openProject(arguments.last())) return 269;
+        } else if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"bench","Test",1920,1080,24,1) ||
+                   !backend.importFiles({arguments.last()}) || backend.sourceDurationFrames()!=120) return 270;
+        backend.activateMonitor(program?"program":"source");
+        std::cout<<(program?"timeline":"source")<<" open_ms="<<t.elapsed()<<std::endl;
+        auto measure=[&](const char* label,int width) {
+            std::vector<double> submit,ready;
+            for (int i=0;i<=100;++i) {
+                const int n=(i*433+11)%(program?24000:120);
+                auto image=[&]{return program?backend.programFrame():backend.sourceFrame();};
+                auto prior=image().cacheKey();
+                t.restart();
+                backend.scrubMonitor(program,n,true);
+                backend.scrubMonitor(program,n,false);
+                auto comm=t.nsecsElapsed()/1.e6;
+                int seen=-1;
+                while (t.elapsed()<60000) {
+                    app.processEvents(QEventLoop::AllEvents,2);
+                    auto frame=image();
+                    if (frame.cacheKey()!=prior && !frame.isNull()) {
+                        seen=0;
+                        for (int bit=0;bit<8;++bit)
+                            if (frame.pixelColor((2*bit+1)*frame.width()/16,frame.height()/2).red()>128) seen|=1<<bit;
+                        if (seen==n%120 && frame.width()==width) break;
+                    }
+                    QThread::msleep(1);
+                }
+                if (t.elapsed()>=60000 || seen!=n%120) {
+                    std::cout<<label<<" requested="<<n<<" decoded="<<seen<<" width="<<image().width()<<std::endl;return false;
+                }
+                if (!i) {std::cout<<label<<" first_ms="<<t.elapsed()<<std::endl;continue;}
+                submit.push_back(comm);
+                ready.push_back(t.nsecsElapsed()/1.e6);
+            }
+            std::sort(submit.begin(),submit.end());
+            std::sort(ready.begin(),ready.end());
+            std::cout<<label<<" n=100 errors=0 submit_ms="<<submit[49]<<","<<submit[94]<<" ready_ms="<<ready[49]<<","<<ready[94]<<std::endl;
+            return true;
+        };
+        if (!measure(program?"1000clips":"4k",program?1920:3840)) return 271;
+        if (!program) {
+            backend.proxyAction("build");
+            t.restart();
+            while (backend.proxyState()=="building" && t.elapsed()<120000) {app.processEvents();QThread::msleep(5);}
+            if (backend.proxyState()!="proxy" || !measure("proxy",1920)) return 272;
+        }
+        return 0;
+    }
     if (arguments.contains("--self-test-bus")) {
         QTemporaryDir tmp;
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
@@ -2077,6 +2139,16 @@ int main(int argc, char* argv[]) {
         waitVoice(200);
         if (!backend.endVoice(false) || tracks().size()!=before+1 ||
             QDir(tmp.filePath("test/media")).entryList({"*.wav"},QDir::Files|QDir::Hidden).size()!=2) return 249;
+        const auto music=tracks().last().toObject()["clips"].toArray().first().toObject()["clipId"].toString();
+        if (!backend.redo()) return 260;
+        auto speech=tracks().last().toObject()["trackId"].toString();
+        if (!backend.setTrackMuted(tracks().at(before).toObject()["trackId"].toString(),false)) return 261;
+        const auto rev=backend.revision();
+        auto keys=backend.duckMusic(music,speech,12,3,rev,false);
+        if (keys.isEmpty() || keys.first().toMap()["db"].toDouble()!=-12 || rev!=backend.revision() ||
+            backend.duckMusic(music,speech,12,3,rev,true)!=keys || backend.revision()!=rev+1 ||
+            !backend.duckMusic(music,speech,12,3,rev,true).isEmpty() || !backend.undo()) return 262;
+        std::cout<<"PASS duck preview, apply, stale reject and undo"<<std::endl;
         std::cout<<"PASS dummy recording, countdown cancel, two takes, mute, undo and discard"<<std::endl;
         return 0;
     }
@@ -2094,6 +2166,13 @@ int main(int argc, char* argv[]) {
         backend.setPlayhead(90);
         if (!backend.splitAtPlayhead()) return 237;
         backend.selectClip(original["clipId"].toString());
+        auto limits=backend.rollLimits();
+        if (limits["in"].toInt()!=89 || limits["out"].toInt()!=209 ||
+            !backend.rollAt(backend.selectedClipId(),backend.revision(),3,true)) return 273;
+        QElapsedTimer deadline;deadline.start();
+        while (backend.trimState()=="busy" && deadline.elapsed()<12000) {app.processEvents();QThread::msleep(10);}
+        if (backend.trimImage(false).isNull() || backend.trimImage(true).isNull() ||
+            backend.trimImage(false)==backend.trimImage(true) || backend.revision()!=limits["revision"].toInt()) return 274;
         if (backend.transitionFrames()!=90 || backend.transitionFrames(91)!=0 || backend.transitionFrames(12)!=12) {
             std::cout<<backend.statusText().toStdString()<<std::endl;return 238;
         }
@@ -2312,6 +2391,18 @@ int main(int argc, char* argv[]) {
         backend.pause();
         const auto black=backend.programFrame();
         if (backend.playhead()<=240 || black.isNull() || black.pixelColor(80,80).lightness()>5) return 160;
+        backend.setPlayhead(301);
+        const auto silentPicture=backend.programFrame();
+        if (!backend.saveCaptions(QStringLiteral(R"([{"begin":300,"end":320,"text":"TITLE","title":true,"size":24,"y":50}])"),backend.revision())) return 279;
+        backend.setPlayhead(301);
+        const auto title=backend.programFrame();
+        if (title.isNull() || title==silentPicture) return 280;
+        backend.scrubMonitor(true,298);
+        wait(100);
+        if (backend.programFrame()!=silentPicture) return 281;
+        backend.scrubMonitor(true,301);
+        wait(500);
+        if (backend.programFrame()!=title || !backend.undo()) return 282;
         backend.setPlayhead(475);
         backend.togglePlay();
         wait(600);
@@ -2692,6 +2783,18 @@ int main(int argc, char* argv[]) {
             !QMetaObject::invokeMethod(dlg,"append",Q_ARG(QVariant,QVariant(false))) ||
             !capture("captions.png")) return 224;
         QMetaObject::invokeMethod(dlg,"close");
+        auto* roll=win->findChild<QObject*>("rollDialog");
+        const auto clip=backend.selectedClipId();
+        if (!roll || !backend.splitAtPlayhead()) return 275;
+        backend.selectClip(clip);
+        if (!QMetaObject::invokeMethod(roll,"showCut")) return 276;
+        settle();
+        roll->setProperty("offset",3);
+        settle();
+        if (!capture("roll.png") || !roll->property("valid").toBool() || backend.trimState()=="error") return 277;
+        QMetaObject::invokeMethod(roll,"close");
+        if (!backend.undo()) return 278;
+        backend.selectClip(clip);
         if (backend.captionData()!="[]" ||
             !backend.saveCaptions(QStringLiteral(R"([{"begin":24,"end":72,"text":"跳切之前\n字幕与声音"}])"),backend.revision())) return 225;
         settle();

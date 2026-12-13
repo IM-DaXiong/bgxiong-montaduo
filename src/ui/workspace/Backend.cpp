@@ -6,6 +6,7 @@
 #include "domain/IntMath.h"
 #include "domain/Model.h"
 #include "domain/Commands.h"
+#include "domain/CommandApply.h"
 #include "project/JsonCodec.h"
 #include "project/Sha256.h"
 #include "common/PathUtf8.h"
@@ -232,6 +233,34 @@ struct Backend::ScrubGraph {
     }
     std::unique_ptr<montaduo::media::Engine> engine;
     bool programReady = false;
+    int64_t windowBegin=0,windowEnd=0;
+    // A scrub requests one picture, so only clips covering the cursor can
+    // contribute. Retain all video layers, source offsets and absolute times.
+    // Audio playback and export continue to use the full immutable graph.
+    void preparePicture(int frame) {
+        if (programReady && frame>=windowBegin && frame<windowEnd) return;
+        windowBegin=0;windowEnd=length;
+        auto picture=sequence;
+        picture.audioTracks.clear();
+        for (auto& track:picture.videoTracks) {
+            std::erase_if(track.clips,[&](const auto& clip) {
+                if (!clip.enabled || track.hidden) return true;
+                auto a=clip.timeline.begin,b=clip.timeline.end;
+                if (b<=frame) {windowBegin=std::max(windowBegin,b);return true;}
+                if (a>frame) {windowEnd=std::min(windowEnd,a);return true;}
+                windowBegin=std::max(windowBegin,a);
+                windowEnd=std::min(windowEnd,b);
+                return false;
+            });
+        }
+        engine->setMediaInputs(paths);
+        engine->setMinFrames(length);
+        // A caption over a gap needs the continuous black bed from the full
+        // project. An empty media graph is intentionally invalid for export.
+        const bool hasPicture=std::any_of(picture.videoTracks.begin(),picture.videoTracks.end(),
+            [](const auto& track){return !track.clips.empty();});
+        programReady=engine->buildGraph(hasPicture?picture:sequence);
+    }
 };
 #endif
 
@@ -326,6 +355,8 @@ void Backend::rebuildEngine(bool deferProgram) {
             if (!track.hidden && clip.enabled) ranges.push_back(clip.timeline);
         }
     }
+    for (const auto& cue:scrubGraph_->sequence.captions)
+        if (cue.visible && cue.begin<maxFrames) ranges.push_back({cue.begin,std::min(cue.end,maxFrames)});
     std::sort(ranges.begin(), ranges.end(),
         [](const auto& left, const auto& right) { return left.begin < right.begin; });
     size_t merged = 0;
@@ -989,12 +1020,8 @@ void Backend::renderPendingScrub() {
                 auto image=proxyFrame(proxy,frame);
                 if (!image.isNull()) return image;
             }
-            if (!graph->engine) {
-                graph->engine = std::make_unique<montaduo::media::Engine>();
-                graph->engine->setMediaInputs(graph->paths);
-                graph->engine->setMinFrames(graph->length);
-                graph->programReady = graph->engine->buildGraph(graph->sequence);
-            }
+            if (!graph->engine) graph->engine = std::make_unique<montaduo::media::Engine>();
+            if (program) graph->preparePicture(frame);
             int width = 0, height = 0;
             std::vector<uint8_t> pixels;
             const bool decoded = program
@@ -1199,6 +1226,7 @@ void Backend::proxyAction(const QString& action) {
     const auto file=sourceMedia_;
     const auto key=proxyKey_;
     const auto target=proxyCache_;
+    const int limit=key.endsWith("|1920-v1")?1920:960;
     const auto count=sourceLength_;
     const auto rate=sourceRate_;
     auto* worker=new QFutureWatcher<QString>(this);
@@ -1231,7 +1259,7 @@ void Backend::proxyAction(const QString& action) {
             const auto info=engine.probeMedia(file);
             auto size=QSize(info.width,info.height);
             if (std::abs(info.rotation)%180==90) size.transpose();
-            if (std::max(size.width(),size.height())>960) size.scale(960,960,Qt::KeepAspectRatio);
+            if (std::max(size.width(),size.height())>limit) size.scale(limit,limit,Qt::KeepAspectRatio);
             std::vector<uint8_t> rgb;
             int w=0,h=0;
             for (int i=0;i<count;++i) {
@@ -1239,7 +1267,7 @@ void Backend::proxyAction(const QString& action) {
                 if (token->load()<0) return "已取消代理";
                 if (!engine.getMediaFrameRgb(file,i,w,h,rgb,size.width(),size.height(),rate)) return QString("原片第 %1 帧不可读").arg(i);
                 auto image=rgbToImage(w,h,rgb);
-                if (std::max(w,h)>960) image=image.scaled(960,960,Qt::KeepAspectRatio,Qt::SmoothTransformation);
+                if (std::max(w,h)>limit) image=image.scaled(limit,limit,Qt::KeepAspectRatio,Qt::SmoothTransformation);
                 offsets[i]=out.pos();
                 QByteArray bytes;
                 QBuffer buffer(&bytes);
@@ -1289,7 +1317,7 @@ void Backend::updateSourceLength() {
         sourceRate_ = info.fps;
         const auto hash=rec && rec->sha256?QString::fromStdString(*rec->sha256):QString{};
         const auto identity=selectedAssetId_+"|"+hash+"|"+QString::number(info.fps.num)+"/"+QString::number(info.fps.den)
-            +"|"+QString::number(info.width)+"x"+QString::number(info.height)+"|960-v1";
+            +"|"+QString::number(info.width)+"x"+QString::number(info.height)+(std::max(info.width,info.height)>1920?"|1920-v1":"|960-v1");
         if (identity!=proxyKey_) {
             clearProxySelection();
             proxyKey_=identity;
@@ -1625,8 +1653,38 @@ int Backend::transitionFrames(int duration) {
     return duration>0 && commitOps(std::move(ops),"Dissolve",&seq)?duration:0;
 }
 
-bool Backend::precisionEdit(const QString& mode,int delta) {
-    if (!session_ || !delta) return false;
+QVariantMap Backend::rollLimits() {
+    if (!session_) return {};
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    const auto* chosen=resolveTargetClip(seq);
+    if (!chosen) return {};
+    int64_t left=INT_MAX,right=INT_MAX;
+    for (const auto& item:linkGroupCopies(seq,*chosen)) {
+        auto* tr=findTrack(seq,item.trackId);
+        if (!tr || tr->locked || item.timeline!=chosen->timeline) return {};
+        auto after=std::find_if(tr->clips.begin(),tr->clips.end(),[&](const auto& c){return c.timeline.begin==item.timeline.end;});
+        if (after==tr->clips.end()) return {};
+        const auto asset=store.getAsset(item.assetVersionId);
+        if (!asset) return {};
+        auto start=montaduo::ticksToProjectFrame(item.sourceStart.pts,item.sourceStart.timeBase,seq.frameRate);
+        auto head=montaduo::ticksToProjectFrame(after->sourceStart.pts,after->sourceStart.timeBase,seq.frameRate);
+        left=std::min({left,item.timeline.duration()-1,head});
+        right=std::min(right,after->timeline.duration()-1);
+        if (asset->kind!=montaduo::project::MediaKind::Image)
+            right=std::min(right,asset->frames(seq.frameRate)-start-item.timeline.duration());
+    }
+    return {{"clip",QString::fromStdString(chosen->clipId)},{"revision",int(seq.revision)},
+        {"in",int(std::max<int64_t>(0,left))},{"out",int(std::max<int64_t>(0,right))},{"cut",int(chosen->timeline.end)}};
+}
+
+bool Backend::rollAt(const QString& clip,int rev,int delta,bool preview) {
+    if (clip!=selectedClipId_ || revision()!=rev) {refresh("工程或选择已变化，请重新选择剪点");return false;}
+    return precisionEdit("roll",delta,preview);
+}
+
+bool Backend::precisionEdit(const QString& mode,int delta,bool preview) {
+    if (!session_ || (!delta && !preview)) return false;
     auto& store=session_->store();
     auto seq=store.loadSequence(store.sequenceIds().front());
     const auto* target=resolveTargetClip(seq);
@@ -1682,6 +1740,54 @@ bool Backend::precisionEdit(const QString& mode,int delta) {
     }
     shrink.insert(shrink.end(),move.begin(),move.end());
     shrink.insert(shrink.end(),extend.begin(),extend.end());
+    if (preview) {
+#ifdef MONTADUO_HAS_MEDIA
+        if (!scrubGraph_ || trimStatus_=="busy") return false;
+        if (playing_) pause();
+        if (delta) {
+            montaduo::EditBatch batch;
+            batch.projectId=session_->projectId();
+            batch.sequenceId=seq.sequenceId;
+            batch.requestId=newClipId("roll-preview");
+            batch.expectedRevision=seq.revision;
+            batch.operations=shrink;
+            if (!store.preview(batch).ok) return boundary();
+            auto draft=montaduo::applyBatch(seq,shrink);
+            if (!draft.ok) return boundary();
+            seq=std::move(draft.sequence);
+        }
+        const auto serial=++trimRequest_;
+        trimStatus_="busy";emit trimChanged();
+        auto* job=new QFutureWatcher<QPair<QImage,QImage>>(this);
+        connect(job,&QFutureWatcher<QPair<QImage,QImage>>::finished,this,[this,job,serial,owner=session_,rev=seq.revision]{
+            auto pair=job->result();
+            job->deleteLater();
+            if (serial!=trimRequest_) return;
+            trimImages_[0]=pair.first;trimImages_[1]=pair.second;
+            trimStatus_=owner==session_ && rev==revision() && !pair.first.isNull() && !pair.second.isNull()?
+                QString::number(serial):QString("error");
+            emit trimChanged();
+        });
+        job->setFuture(QtConcurrent::run([seq=std::move(seq),at=cut+delta,paths=scrubGraph_->paths]() -> QPair<QImage,QImage> {
+            try {
+                montaduo::media::Engine engine;
+                engine.setMediaInputs(paths);
+                if (!engine.buildGraph(seq)) return {};
+                auto frame=[&](int64_t pos) {
+                    int w=0,h=0;
+                    std::vector<uint8_t> rgb;
+                    if (!engine.getFrameRgb(pos,w,h,rgb,640)) return QImage{};
+                    return rgbToImage(w,h,rgb);
+                };
+                auto a=frame(at-1);
+                return {a,frame(at)};
+            } catch (...) {return {};}
+        }));
+        return true;
+#else
+        return false;
+#endif
+    }
     return commitOps(std::move(shrink),mode,&seq);
 }
 
@@ -1908,6 +2014,53 @@ bool Backend::setClipTransform(double scale, double rotationDeg, double x, doubl
     auto t=target->transform;
     t.scale=scale;t.rotationDeg=rotationDeg;t.x=x;t.y=y;
     return commitOps({montaduo::SetTransform{target->clipId,t}}, "Transform");
+}
+
+// Dialogue is the occupied time of the chosen track. Preview and commit
+// share the frozen revision. Never erase a manually authored envelope.
+QVariantList Backend::duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int rev,bool apply) {
+    if (!session_ || reduction<1 || reduction>48 || ramp<1 || ramp>300) return {};
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    if (seq.revision!=rev) {refresh("工程已变更，请重新预演");return {};}
+    const auto* bed=montaduo::findClip(seq,clip.toStdString());
+    const auto* track=montaduo::findTrack(seq,speech.toStdString());
+    if (!bed || !track || track->kind!=montaduo::TrackKind::Audio || track->muted || track->trackId==bed->trackId ||
+        montaduo::findTrack(seq,bed->trackId)->kind!=montaduo::TrackKind::Audio ||
+        montaduo::findTrack(seq,bed->trackId)->locked) {refresh("请选择未锁定的配乐片段及另一条有声对白轨");return {};}
+    auto fx=bed->transform;
+    if (!fx.keys.empty()) {refresh("所选片段已有关键帧，请先另存或移除曲线");return {};}
+    const auto start=bed->timeline.begin, last=bed->timeline.end-1;
+    std::vector<std::pair<int64_t,int64_t>> spans;
+    for (const auto& c:track->clips) {
+        auto a=std::max(start,c.timeline.begin), b=std::min(last,c.timeline.end-1);
+        if (a<=b && c.enabled && !c.audio.muted) spans.emplace_back(a,b);
+    }
+    if (spans.empty()) {refresh("所选对白轨与配乐没有重叠");return {};}
+    std::sort(spans.begin(),spans.end());
+    std::vector<std::pair<int64_t,int64_t>> merged;
+    for (auto [a,b]:spans) {
+        if (!merged.empty() && a<=merged.back().second+2*ramp) merged.back().second=std::max(merged.back().second,b);
+        else merged.emplace_back(a,b);
+    }
+    QVariantList envelope;
+    const auto origin=montaduo::ticksToProjectFrame(bed->sourceStart.pts,bed->sourceStart.timeBase,seq.frameRate);
+    auto add=[&](int64_t f,double db) {
+        auto key=montaduo::motionAt(bed->transform,origin+f-start);
+        key.frame=origin+f-start;key.gainDb=db;
+        if (!fx.keys.empty() && fx.keys.back().frame==key.frame) return;
+        fx.keys.push_back(key);
+        envelope<<QVariantMap{{"x",double(f-start)/std::max<int64_t>(1,last-start)},{"db",db}};
+    };
+    if (merged.front().first>start) add(start,0);
+    for (auto [a,b]:merged) {
+        if (a>start) add(std::max(start,a-ramp),0);
+        add(a,-reduction);add(b,-reduction);
+        if (b<last) add(std::min(last,b+ramp),0);
+    }
+    if (merged.back().second<last) add(last,0);
+    if (apply && !commitOps({montaduo::SetTransform{bed->clipId,fx}},"配乐避让",&seq)) return {};
+    return envelope;
 }
 
 bool Backend::setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut) {

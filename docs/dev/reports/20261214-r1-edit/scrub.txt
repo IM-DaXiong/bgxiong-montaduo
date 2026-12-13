@@ -1,0 +1,33 @@
+0 source open_ms=646
+4k first_ms=215
+4k n=100 errors=0 submit_ms=0.1898,0.2375 ready_ms=207.573,233.747
+proxy first_ms=16
+proxy n=100 errors=0 submit_ms=0.1434,0.3061 ready_ms=15.6406,16.8662
+1 source open_ms=630
+4k first_ms=233
+4k n=100 errors=0 submit_ms=0.1845,0.2134 ready_ms=215.435,234.723
+proxy first_ms=16
+proxy n=100 errors=0 submit_ms=0.1457,0.2446 ready_ms=15.7265,16.5391
+2 source open_ms=628
+4k first_ms=268
+4k n=100 errors=0 submit_ms=0.1879,0.2189 ready_ms=204.499,235.021
+proxy first_ms=16
+proxy n=100 errors=0 submit_ms=0.1441,0.2477 ready_ms=15.6437,16.9118
+0 timeline open_ms=3480
+1000clips first_ms=3465
+1000clips n=100 errors=0 submit_ms=0.0248,0.0303 ready_ms=62.1086,63.658
+1 timeline open_ms=3404
+1000clips first_ms=3378
+1000clips n=100 errors=0 submit_ms=0.0263,0.0348 ready_ms=61.9335,63.0903
+2 timeline open_ms=3459
+1000clips first_ms=3546
+1000clips n=100 errors=0 submit_ms=0.0254,0.0327 ready_ms=62.1077,63.4412
+0 timeline open_ms=3375
+1000clips first_ms=68
+1000clips n=100 errors=0 submit_ms=0.024,0.0301 ready_ms=62.4363,63.5993
+1 timeline open_ms=3392
+1000clips first_ms=65
+1000clips n=100 errors=0 submit_ms=0.024,0.0297 ready_ms=62.2883,63.7519
+2 timeline open_ms=3602
+1000clips first_ms=61
+1000clips n=100 errors=0 submit_ms=0.0241,0.0306 ready_ms=62.4995,77.6732

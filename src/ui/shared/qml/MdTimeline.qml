@@ -45,6 +45,160 @@ Rectangle {
         }
     }
     MdDialog {
+        id: roll
+        objectName:"rollDialog"
+        heading:"滚动修剪"
+        anchors.centerIn:parent
+        parent:Overlay.overlay
+        width:Math.min(780,root.width-16)
+        property var range:({})
+        property int offset:0
+        property int rendered:0
+        property bool valid:false
+        property bool busy:backend.trimState==="busy"
+        function showCut() {
+            if (busy) return
+            range=backend.rollLimits()
+            offset=0
+            valid=false
+            open()
+            if (range.clip) preview()
+        }
+        function preview() {
+            rendered=offset
+            valid=backend.rollAt(range.clip,range.revision,offset,true)
+        }
+        Timer {id:debounce;interval:125;onTriggered:if (roll.visible && !roll.busy) roll.preview()}
+        onBusyChanged:if (!busy && visible && rendered!==offset) debounce.restart()
+        onOffsetChanged:if (visible && range.clip) {valid=false;debounce.restart()}
+        contentItem:ColumnLayout {
+            Text {
+                Layout.fillWidth:true
+                color:backend.displaySkin.text
+                text:!roll.range.clip?"请选择有相邻片段的未锁定剪点":roll.busy?"正在读取剪点":
+                    !roll.valid || backend.trimState==="error"?"请检查素材、轨道关联与可用余量":
+                    "偏移 "+roll.offset+" 帧     可向前 "+roll.range.in+" 帧     向后 "+roll.range.out+" 帧"
+            }
+            RowLayout {
+                visible:!!roll.range.clip
+                Repeater {
+                    model:2
+                    ColumnLayout {
+                        required property int index
+                        Image {
+                            Layout.fillWidth:true
+                            Layout.preferredHeight:195
+                            fillMode:Image.PreserveAspectFit
+                            cache:false
+                            source:roll.valid && !roll.busy && backend.trimState!=="error" ?
+                                "image://monitor/cut/"+(parent.index?"right/":"left/")+backend.trimState:""
+                        }
+                        Text {
+                            color:backend.displaySkin.text
+                            text:(parent.index?"后段首帧 ":"前段尾帧 ")+((roll.range.cut||0)+roll.offset+parent.index-1)
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                visible:!!roll.range.clip
+                MdButton {text:"−1";enabled:roll.offset> -roll.range.in;onClicked:roll.offset--}
+                Slider {
+                    Layout.fillWidth:true
+                    from:-(roll.range.in||0);to:roll.range.out||0
+                    stepSize:1;value:roll.offset
+                    onMoved:roll.offset=Math.round(value)
+                }
+                MdButton {text:"+1";enabled:roll.offset<roll.range.out;onClicked:roll.offset++}
+                MdButton {text:"取消";onClicked:roll.close()}
+                MdButton {
+                    text:"应用"
+                    enabled:roll.valid && !roll.busy && roll.offset!==0 && roll.offset===roll.rendered && backend.trimState!=="error"
+                    onClicked:if (backend.rollAt(roll.range.clip,roll.range.revision,roll.offset,false)) roll.close()
+                }
+            }
+        }
+    }
+    MdDialog {
+        id: duck
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        heading:"配乐避让对白"
+        property var points:[]
+        property int rev:0
+        property string music:""
+        property string speech:""
+        function run(commit) {
+            points=backend.duckMusic(music,speech,Number(depth.text),Number(ramp.text),rev,commit)
+            graph.requestPaint()
+            if (commit && points.length) close()
+        }
+        onAboutToShow: {
+            rev=backend.revision
+            music=backend.selectedClipId
+            points=[]
+            speech=""
+        }
+        contentItem: ColumnLayout {
+            RowLayout {
+                MdButton {
+                    text:duck.speech || "选择对白轨"
+                    onClicked:dialogues.popup()
+                    MdMenu {
+                        id:dialogues
+                        Repeater {
+                            model:root.audioTracks
+                            MenuItem {
+                                required property var modelData
+                                text:modelData.trackId+" "+(modelData.name||"")
+                                enabled:!modelData.muted && !modelData.clips.some(c=>c.clipId===duck.music)
+                                onTriggered:{duck.speech=modelData.trackId;duck.points=[]}
+                            }
+                        }
+                    }
+                }
+                Text {text:"降低 dB";color:backend.displaySkin.text}
+                TextField {
+                    id:depth;text:"12";Layout.preferredWidth:48
+                    color:backend.displaySkin.text
+                    validator:IntValidator{bottom:1;top:48}
+                    onTextEdited:duck.points=[]
+                    background:Rectangle {color:backend.displaySkin.bgSunken;radius:4}
+                }
+                Text {text:"缓变帧";color:backend.displaySkin.text}
+                TextField {
+                    id:ramp;text:"6";Layout.preferredWidth:48
+                    color:backend.displaySkin.text
+                    validator:IntValidator{bottom:1;top:300}
+                    onTextEdited:duck.points=[]
+                    background:Rectangle {color:backend.displaySkin.bgSunken;radius:4}
+                }
+            }
+            Canvas {
+                id:graph
+                Layout.fillWidth:true;Layout.preferredHeight:90
+                visible:duck.points.length>0
+                onVisibleChanged:if (visible) requestPaint()
+                onPaint: {
+                    const ctx=getContext("2d")
+                    ctx.fillStyle=backend.displaySkin.bgSunken
+                    ctx.fillRect(0,0,width,height)
+                    ctx.strokeStyle=backend.displaySkin.accentFill
+                    ctx.lineWidth=2
+                    ctx.beginPath()
+                    for (const point of duck.points) ctx.lineTo(point.x*width,5-point.db/48*(height-10))
+                    ctx.stroke()
+                }
+            }
+            Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:backend.displaySkin.text;text:duck.points.length?"":backend.statusText}
+            RowLayout {
+                MdButton {text:"取消";onClicked:duck.close()}
+                MdButton {text:"预演包络";enabled:!!duck.speech && depth.acceptableInput && ramp.acceptableInput;onClicked:duck.run(false)}
+                MdButton {text:"应用";enabled:duck.points.length>0;onClicked:duck.run(true)}
+            }
+        }
+    }
+    MdDialog {
         id: voice
         objectName: "voiceDialog"
         parent: Overlay.overlay
@@ -768,6 +922,48 @@ Rectangle {
                                         gestureClip: clipRect.clipData
                                         originRow: trackRow
                                     }
+                                    Repeater {
+                                        model:clipRect.selected && clipRect.audioClip && !trackRow.modelData.locked && clipRect.width>32 ? 2 : 0
+                                        delegate:Rectangle {
+                                            required property int index
+                                            readonly property var dataAudio:clipRect.clipData.audio
+                                            readonly property int stored:index ? dataAudio.fadeOutFrames : dataAudio.fadeInFrames
+                                            property int proposed:0
+                                            readonly property real delta:(grip.pressed?proposed:stored)*root.pixelsPerFrame
+                                            width:10;height:10;radius:5
+                                            x:Math.max(0,Math.min(clipRect.width-width,index ? clipRect.width-width-delta : delta))
+                                            y: index ? clipRect.height-height-1 : 1
+                                            color:backend.displaySkin.accentInk
+                                            ToolTip.visible:grip.pressed || grip.containsMouse
+                                            ToolTip.text:(index?"淡出 ":"淡入 ")+(grip.pressed?proposed:stored)+" 帧"
+                                            MouseArea {
+                                                id:grip
+                                                anchors.fill:parent
+                                                cursorShape:Qt.SizeHorCursor
+                                                hoverEnabled:true
+                                                preventStealing:true
+                                                property real startX:0
+                                                property int startRev:0
+                                                onPressed:mouse=>{
+                                                    startRev=backend.revision
+                                                    startX=mapToItem(clipRect,mouse.x,0).x
+                                                    parent.proposed=parent.stored
+                                                }
+                                                onPositionChanged:mouse=>{
+                                                    if (!pressed) return
+                                                    let delta=(mapToItem(clipRect,mouse.x,0).x-startX)/root.pixelsPerFrame
+                                                    let t=clipRect.clipData.timeline
+                                                    parent.proposed=Math.max(0,Math.min(t.end-t.begin,Math.round(parent.stored+(parent.index?-delta:delta))))
+                                                }
+                                                onReleased:{
+                                                    if (startRev!==backend.revision || parent.stored===parent.proposed) return
+                                                    const a=parent.dataAudio
+                                                    backend.setMix(false,clipRect.clipData.clipId,a.gainDb,a.pan,a.muted,
+                                                        parent.index?a.fadeInFrames:parent.proposed,parent.index?parent.proposed:a.fadeOutFrames)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -889,6 +1085,8 @@ Rectangle {
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
+                                MenuItem {text:"滚动修剪双画面";enabled:!!backend.selectedClipId;onTriggered:roll.showCut()}
+                                MenuItem {text:"配乐避让对白";enabled:!!backend.selectedClipId;onTriggered:duck.open()}
                                 MenuItem {text:"录制旁白";onTriggered:voice.open()}
                                 MenuItem {text:"片尾叠化与交叉淡化";enabled:!!backend.selectedClipId;onTriggered:dissolve.open()}
                                 MenuItem {

@@ -177,7 +177,12 @@ public:
     Q_INVOKABLE bool trimSelected(int newBegin, int newEnd);
     Q_INVOKABLE bool slipSelected(int deltaFrames);
     Q_INVOKABLE bool slideSelected(int deltaFrames);
-    bool precisionEdit(const QString& mode,int delta);
+    bool precisionEdit(const QString& mode,int delta,bool preview=false);
+    Q_INVOKABLE QVariantMap rollLimits();
+    Q_INVOKABLE bool rollAt(const QString& clip,int revision,int delta,bool preview);
+    Q_PROPERTY(QString trimState READ trimState NOTIFY trimChanged)
+    QString trimState() const {return trimStatus_;}
+    QImage trimImage(bool right) const {return trimImages_[right];}
 
     Q_INVOKABLE bool moveSelected(int toBegin, const QString& toTrackId);
     Q_INVOKABLE bool insertFromMarks();
@@ -259,6 +264,7 @@ public:
     Q_INVOKABLE int visualFrame() const;
     Q_INVOKABLE bool setClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool setClipGain(double gainDb);
+    Q_INVOKABLE QVariantList duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int revision,bool apply);
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);
     Q_INVOKABLE bool setTrackLocked(const QString& trackId, bool locked);
@@ -311,6 +317,7 @@ signals:
     void selectionChanged();
     void framesChanged();
     void skinChanged();
+    void trimChanged();
     void voiceChanged();
     void processingClipChanged();
     void importingChanged();
@@ -447,6 +454,9 @@ private:
     QString selectedAssetId_;
     bool framesReady_{false};
     bool programBlank_{false};
+    QImage trimImages_[2];
+    QString trimStatus_;
+    int trimRequest_=0;
     QImage programFrame_;
     QImage sourceFrame_;
     QString programUrl_;
