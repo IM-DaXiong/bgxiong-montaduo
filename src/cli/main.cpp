@@ -86,9 +86,11 @@ int main(int argc, char** argv) {
             require(4, "export-snapshot <snapshot.json|-> <output.mp4>");
             const auto snapshot = Json::parse(slurp(argv[2]));
             const auto sequence = montaduo::sequenceFromJson(snapshot.at("sequence"));
-            std::unordered_map<montaduo::Id, std::filesystem::path> media;
+            montaduo::media::MediaInputs media;
             for (const auto& [id, file] : snapshot.at("media").items())
-                media.emplace(id, montaduo::pathFromUtf8(file.get<std::string>()));
+                if (file.is_string()) media[id]={montaduo::pathFromUtf8(file.get<std::string>())};
+                else media[id]={montaduo::pathFromUtf8(file.at("path").get<std::string>()),
+                                file.at("kind").get<std::string>(),file.at("hasAudio").get<bool>()};
             int64_t frames = 0;
             const auto count = [&](const auto& tracks) {
                 for (const auto& track : tracks)
@@ -99,7 +101,7 @@ int main(int argc, char** argv) {
             count(sequence.audioTracks);
             if (frames <= 0) return fail("empty_timeline", "The timeline is empty");
             montaduo::media::Engine engine;
-            engine.setMediaMap(std::move(media));
+            engine.setMediaInputs(std::move(media));
             if (!engine.ok() || !engine.buildGraph(sequence)) return fail("media_graph", engine.error());
             const auto destination = std::filesystem::absolute(montaduo::pathFromUtf8(argv[3]));
             const auto report = engine.exportRange(destination, 0, frames, static_cast<int>(sequence.frameRate.toDouble()));
@@ -249,8 +251,7 @@ int main(int argc, char** argv) {
         }
         if (cmd == "import-canvas") {
             require(4, "import-canvas <dir> <snapshot.json>");
-            const int n = store.importCanvas(Json::parse(slurp(argv[3])));
-            std::cout << Json({{"ok", true}, {"imported", n}}).dump() << "\n";
+            std::cout << store.importCanvasReport(Json::parse(slurp(argv[3]))).dump() << "\n";
             return 0;
         }
         if (cmd == "seed-index") {

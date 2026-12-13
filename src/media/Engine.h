@@ -10,6 +10,13 @@ namespace montaduo::media {
 
 std::filesystem::path defaultMltPrefix();
 
+struct MediaInput {
+    std::filesystem::path path;
+    std::string kind{"legacy"};
+    bool hasAudio{true};
+};
+using MediaInputs = std::unordered_map<std::string,MediaInput>;
+
 struct SeekSample {
     int64_t frame{0};
     double milliseconds{0};
@@ -73,7 +80,11 @@ public:
     bool ok() const { return ok_; }
     const std::string& error() const { return error_; }
 
-    void setMediaMap(std::unordered_map<std::string, std::filesystem::path> map) { media_ = std::move(map); }
+    void setMediaMap(std::unordered_map<std::string, std::filesystem::path> map) {
+        media_.clear();
+        for (auto& [id,path]:map) media_[id]=MediaInput{std::move(path)};
+    }
+    void setMediaInputs(MediaInputs inputs) { media_=std::move(inputs); }
     void setMinFrames(int64_t frames);
     bool buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio = {});
     bool grabFrame(int64_t frame, const std::filesystem::path& ppmPath);
@@ -106,7 +117,7 @@ private:
     bool ok_{false};
     std::string error_;
     std::filesystem::path prefix_;
-    std::unordered_map<std::string, std::filesystem::path> media_;
+    MediaInputs media_;
     int64_t minFrames_{0};
     bool completeGraph_{false};
     std::string graphLog_;

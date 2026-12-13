@@ -13,12 +13,13 @@ Rectangle {
     property string scope: "current"
     property string viewMode: "list"
     property var hits: []
+    property string mediaFilter: ""
     signal assetDragMoved(point scenePosition, string alias, int duration)
     signal assetDragFinished(point scenePosition, string assetId, string alias, int duration)
     signal assetDragCanceled()
 
     function refreshHits() {
-        try { hits = JSON.parse(backend.binJson(root.scope, query.text || "") || "[]") } catch (e) { hits = [] }
+        try { hits = JSON.parse(backend.binJson(root.scope, query.text || "") || "[]").filter(row => !root.mediaFilter || row.mediaKind === root.mediaFilter) } catch (e) { hits = [] }
     }
 
     component AssetDragArea: MouseArea {
@@ -134,6 +135,22 @@ Rectangle {
             Item { Layout.fillWidth: true }
         }
 
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 2
+            Repeater {
+                model: ["全部", "视频", "音频", "图片"]
+                MdButton {
+                    required property int index
+                    required property string modelData
+                    readonly property string kind: ["", "video", "audio", "image"][index]
+                    Layout.fillWidth: true
+                    text: modelData
+                    flat: root.mediaFilter !== kind
+                    onClicked: { root.mediaFilter = kind; root.refreshHits() }
+                }
+            }
+        }
         TextField {
             id: query
             objectName: "binSearch"

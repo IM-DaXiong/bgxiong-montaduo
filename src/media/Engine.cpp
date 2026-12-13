@@ -50,8 +50,65 @@
 #include <framework/mlt.h>
 #endif
 
+#ifdef MONTADUO_STILL_IMAGE
+#include <QImageReader>
+#include <QPainter>
+#endif
+
 namespace montaduo::media {
 namespace {
+#ifdef MONTADUO_STILL_IMAGE
+// The packaged MLT modules have no qimage producer. Decode once, then hand
+// each frame an independent buffer because downstream filters modify pixels.
+QImage loadStill(const std::filesystem::path& path) {
+    QImageReader reader(QString::fromStdString(montaduo::pathToUtf8(path)));
+    reader.setAutoTransform(true);
+    if (reader.supportsAnimation() && reader.imageCount()!=1) return {};
+    return reader.read();
+}
+
+mlt_producer stillProducer(mlt_profile profile,const std::filesystem::path& path) {
+    const auto image=loadStill(path);
+    if (image.isNull()) return nullptr;
+    auto* frame=new QImage(profile->width,profile->height,QImage::Format_RGBA8888);
+    if (frame->isNull()) {delete frame;return nullptr;}
+    frame->fill(Qt::transparent);
+    {
+        QPainter painter(frame);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        QRect rect(QPoint(),image.size().scaled(frame->size(),Qt::KeepAspectRatio));
+        rect.moveCenter(frame->rect().center());
+        painter.drawImage(rect,image);
+    }
+    auto* producer=mlt_producer_new(profile);
+    if (!producer) {delete frame;return nullptr;}
+    mlt_properties_set_data(MLT_PRODUCER_PROPERTIES(producer),"md_frame",frame,0,
+        [](void* ptr){delete static_cast<QImage*>(ptr);},nullptr);
+    producer->get_frame=[](mlt_producer self,mlt_frame_ptr out,int)->int {
+        auto* img=static_cast<const QImage*>(mlt_properties_get_data(MLT_PRODUCER_PROPERTIES(self),"md_frame",nullptr));
+        auto f=mlt_frame_init(MLT_PRODUCER_SERVICE(self));
+        if (!f) return 1;
+        const int bytes=static_cast<int>(img->sizeInBytes());
+        auto* pixels=static_cast<uint8_t*>(mlt_pool_alloc(bytes));
+        if (!pixels) {mlt_frame_close(f);return 1;}
+        std::memcpy(pixels,img->constBits(),bytes);
+        auto props=MLT_FRAME_PROPERTIES(f);
+        mlt_properties_set_int(props,"width",img->width());
+        mlt_properties_set_int(props,"height",img->height());
+        mlt_properties_set_int(props,"format",mlt_image_rgba);
+        mlt_properties_set_int(props,"progressive",1);
+        mlt_properties_set_int(props,"test_audio",1);
+        mlt_frame_set_image(f,pixels,bytes,mlt_pool_release);
+        mlt_frame_set_position(f,mlt_producer_position(self));
+        *out=f;
+        mlt_producer_prepare_next(self);
+        return 0;
+    };
+    auto* filter=mlt_factory_filter(profile,"imageconvert",nullptr);
+    if (filter) {mlt_producer_attach(producer,filter);mlt_filter_close(filter);}
+    return producer;
+}
+#endif
 
 double percentile(std::vector<double> values, double p) {
     if (values.empty()) return 0;
@@ -425,10 +482,14 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 log << " missing:" << clip.assetVersionId;
                 continue;
             }
-            const auto resource = posixPath(it->second);
+            const auto resource = posixPath(it->second.path);
             if (!hwAccel_.empty()) applyHwAccelEnvironment();
             // Normalize source dimensions, pixel formats and audio to the graph profile.
-            mlt_producer prod = mlt_factory_producer(profile, "loader-nogl", resource.c_str());
+            mlt_producer prod =
+#ifdef MONTADUO_STILL_IMAGE
+                it->second.kind=="image" ? stillProducer(profile,it->second.path) :
+#endif
+                mlt_factory_producer(profile, "loader-nogl", resource.c_str());
             if (prod && !hwAccel_.empty()) {
                 mlt_properties_set(MLT_PRODUCER_PROPERTIES(prod), "hwaccel", hwAccel_.c_str());
             }
@@ -437,7 +498,13 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 log << " fail:" << resource;
                 continue;
             }
-            const auto start = ticksToProjectFrame(clip.sourceStart.pts, clip.sourceStart.timeBase, sequence.frameRate);
+            const bool still=it->second.kind=="image";
+            auto* properties=MLT_PRODUCER_PROPERTIES(prod);
+            if (still || !it->second.hasAudio || (track.kind==TrackKind::Video && clip.linkGroupId))
+                mlt_properties_set_int(properties,"audio_index",-1);
+            if (track.kind==TrackKind::Audio)
+                mlt_properties_set_int(properties,"video_index",-1);
+            const auto start = still ? 0 : ticksToProjectFrame(clip.sourceStart.pts, clip.sourceStart.timeBase, sequence.frameRate);
             const auto end = start + clip.timeline.duration();
             if (start < 0 || end <= start || end - 1 > std::numeric_limits<mlt_position>::max()
                 || clip.timeline.begin < position) {
@@ -450,6 +517,11 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 mlt_playlist_blank(list, static_cast<mlt_position>(clip.timeline.begin - position - 1));
             const auto in = static_cast<mlt_position>(start);
             const auto out = static_cast<mlt_position>(end - 1);
+            if (still) {
+                mlt_properties_set_position(properties,"length",out+1);
+                mlt_properties_set(properties,"eof","pause");
+                mlt_producer_set_in_and_out(prod,0,out);
+            }
             const bool isVideo = track.kind == TrackKind::Video;
             const auto& tr = clip.transform;
             if (isVideo && (tr.scale != 1.0 || tr.rotationDeg != 0.0 || tr.x != 0.0 || tr.y != 0.0)) {
@@ -500,13 +572,17 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
         error_ = "MLT black background unavailable";
         return false;
     }
+    for (auto filterName: {"audioconvert","imageconvert"}) {
+        auto* filter=mlt_factory_filter(profile,filterName,nullptr);
+        if (filter) { mlt_producer_attach(background,filter); mlt_filter_close(filter); }
+    }
     if (mlt_multitrack_connect(multi, background, 0) != 0) ++failed;
     int index = 1;
     for (const auto& track : sequence.videoTracks) {
-        connectTrack(appendClips(track), index++, false);
+        if (!track.clips.empty()) connectTrack(appendClips(track), index++, false);
     }
     for (const auto& track : sequence.audioTracks) {
-        connectTrack(appendClips(track), index++, true);
+        if (!track.clips.empty()) connectTrack(appendClips(track), index++, true);
     }
     for (const auto& audio : extraAudio) {
         const auto resource = posixPath(audio);
@@ -671,6 +747,8 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "target", target.c_str());
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vcodec", "libx264");
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "acodec", "aac");
+    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer),"mlt_audio_format","f32le");
+    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer),"sample_fmt","fltp");
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "real_time", 0);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "terminate_on_pause", 1);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "width", profile->width);
@@ -702,7 +780,7 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         return report;
     }
     std::error_code fileError;
-    if (std::filesystem::file_size(output, fileError) == 0 || fileError) {
+    if (std::filesystem::file_size(output, fileError) < 1024 || fileError) {
         report.notes = "MLT did not write a complete output file";
         return report;
     }
@@ -765,6 +843,18 @@ bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uin
 
 bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                               int maxW, int maxH) {
+#ifdef MONTADUO_STILL_IMAGE
+    const auto suffix=QString::fromStdString(media.extension().string()).toLower();
+    if (suffix==".png" || suffix==".jpeg" || suffix==".jpg") {
+        auto image=loadStill(media);
+        if (image.isNull()) return false;
+        if (maxW>0 && maxH>0) image=image.scaled(maxW,maxH,Qt::KeepAspectRatio,Qt::SmoothTransformation);
+        image=image.convertToFormat(QImage::Format_RGB888);
+        width=image.width();height=image.height();rgb.resize(size_t(width)*height*3);
+        for (int y=0;y<height;++y) std::memcpy(rgb.data()+size_t(y)*width*3,image.constScanLine(y),width*3);
+        return true;
+    }
+#endif
     if (!ok_ || !profile_) return false;
     try {
     auto* profile = reinterpret_cast<mlt_profile>(profile_);
@@ -904,6 +994,7 @@ AuditionReport Engine::auditionToSpeakers(int64_t startFrame, int milliseconds) 
             }
         }
     }
+    if (pcm.empty() && tractor_) { report.notes="Source audio unavailable"; return report; }
     if (pcm.empty()) {
         // Device-path fallback: a short quiet tone so the speaker route can still be verified.
         const int samples = rate * milliseconds / 1000;
@@ -938,9 +1029,9 @@ AuditionReport Engine::auditionToSpeakers(int64_t startFrame, int milliseconds) 
         return report;
     }
     report.deviceOpened = true;
-    WAVEOUTCAPS caps{};
-    if (waveOutGetDevCaps(reinterpret_cast<UINT_PTR>(out), &caps, sizeof(caps)) == MMSYSERR_NOERROR ||
-        waveOutGetDevCaps(WAVE_MAPPER, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
+    WAVEOUTCAPSA caps{};
+    if (waveOutGetDevCapsA(reinterpret_cast<UINT_PTR>(out), &caps, sizeof(caps)) == MMSYSERR_NOERROR ||
+        waveOutGetDevCapsA(WAVE_MAPPER, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
         report.deviceName = caps.szPname;
     } else {
         report.deviceName = "WAVE_MAPPER";

@@ -141,7 +141,7 @@ Item {
                     height: 28
                     spacing: deckInfo.gap
                     MdButton {
-                        visible: root.program
+                        visible: root.program || backend.selectedMediaKind === "audio"
                         anchors.verticalCenter: parent.verticalCenter
                         objectName: "mdButton"
                         actionId: "preview.audition"
@@ -149,7 +149,7 @@ Item {
                         text: "试听"
                         pixelSize: 12
                         implicitHeight: 22
-                        onClicked: backend.invokeAction("preview.audition")
+                        onClicked: root.program ? backend.invokeAction("preview.audition") : backend.auditionSource()
                     }
                     Text {
                         id: deckClock

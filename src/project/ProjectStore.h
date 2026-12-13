@@ -13,6 +13,8 @@
 
 namespace montaduo::project {
 
+enum class MediaKind { Video, Audio, Image };
+void validateCanvas(const nlohmann::json& snapshot, bool live);
 struct AssetVersionRecord {
     Id assetVersionId;
     std::optional<Id> sourceNodeId;
@@ -36,8 +38,34 @@ struct AssetVersionRecord {
     std::optional<std::string> episodeId;
     std::optional<std::string> canvasId;
     std::string canvasKind;
+    std::optional<MediaKind> kind;
+    bool hasAudio{};
+    std::optional<int> sampleRate, channels;
+    int frames(const Rational& fps) const {
+        if (!kind) return durationTicks>0 && durationTicks<=INT32_MAX ? static_cast<int>(durationTicks) : 48;
+        try {
+            if (fps.num<=0 || fps.den<=0) return 0;
+            if (kind==MediaKind::Image) return static_cast<int>(std::clamp<int64_t>(mulDivRound(3,fps.num,fps.den),1,INT32_MAX));
+            const auto a=std::gcd(timeBase.num,fps.den), b=std::gcd(timeBase.den,fps.num);
+            const auto num=mulDivRound(timeBase.num/a,fps.num/b,1);
+            const auto den=mulDivRound(timeBase.den/b,fps.den/a,1);
+            const auto f=mulDivChecked(durationTicks,num,den,false);
+            return f<=0 || f>INT32_MAX ? 0 : static_cast<int>(f);
+        } catch (const std::exception&) {return 0;}
+    }
+    std::string kindName() const {
+        return !kind ? "legacy" : *kind == MediaKind::Audio ? "audio" : *kind == MediaKind::Image ? "image" : "video";
+    }
 };
 
+
+struct CanvasImportResult {
+    int added{}, unchanged{}, availabilityChanges{};
+    nlohmann::json issues = nlohmann::json::array();
+    void issue(const Id& id, const std::string& type, const std::string& code) {
+        issues.push_back({{"assetVersionId",id},{"mediaKind",type},{"code",code}});
+    }
+};
 
 struct LiveMediaBinding {
     std::string relativePath;
@@ -130,7 +158,7 @@ public:
     int collectMedia();
     int relinkByHash(const std::filesystem::path& searchRoot);
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false,
-                     const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr);
+                     const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr, CanvasImportResult* result = nullptr);
     nlohmann::json importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent = false,
                                       const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr);
     int seedIndex(int count, const std::string& prefix = "av-");
@@ -141,10 +169,12 @@ public:
 
 private:
     ProjectStore() = default;
+    std::optional<OperationError> validateEdits(const Sequence&,const Sequence&) const;
     void persistSequence(sqlite3* db, const Sequence& seq);
     Sequence readSequence(sqlite3* db, const Id& sequenceId) const;
     void saveUndoLocked(sqlite3* db, int64_t revisionBefore, const Sequence& before, const Id& requestId,
                         const nlohmann::json& extras = {});
+    std::optional<AssetVersionRecord> getAssetUnlocked(const Id& id) const;
     void upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& record);
     void indexAssetLocked(sqlite3* db, const AssetVersionRecord& record);
     mutable std::unique_ptr<std::recursive_mutex> mutex_{std::make_unique<std::recursive_mutex>()};

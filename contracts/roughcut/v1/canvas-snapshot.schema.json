@@ -2,40 +2,462 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "montaduo://contracts/roughcut/v1/canvas-snapshot.schema.json",
   "title": "CanvasImportSnapshot",
-  "description": "Import body. Story pages use sources.schema.json. A partial page must not set refreshCurrent.",
+  "description": "Canvas v1 and v2. A live v2 snapshot requires partial=false and no continuation. IDs must be unique across both arrays.",
   "type": "object",
   "additionalProperties": true,
-  "required": ["versions"],
+  "required": [
+    "versions"
+  ],
   "properties": {
-    "schemaVersion": { "type": "integer" },
-    "projectId": { "type": "string" },
-    "name": { "type": "string" },
-    "canvasKind": { "type": "string" },
-    "canvasId": { "type": "string" },
-    "episodeId": { "type": ["string", "null"] },
-    "snapshotId": { "type": "string" },
-    "partial": { "type": "boolean" },
-    "page": { "type": ["integer", "null"] },
-    "nextPageToken": { "type": ["string", "null"] },
+    "schemaVersion": {
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "projectId": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "canvasKind": {
+      "type": "string"
+    },
+    "canvasId": {
+      "type": "string"
+    },
+    "episodeId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "snapshotId": {
+      "type": "string"
+    },
+    "partial": {
+      "type": "boolean"
+    },
+    "page": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "nextPageToken": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "versions": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": true,
-        "required": ["assetVersionId"],
+        "required": [
+          "assetVersionId"
+        ],
         "properties": {
-          "assetVersionId": { "type": "string" },
-          "sourceNodeId": { "type": "string" },
-          "nodeId": { "type": "string" },
-          "alias": { "type": "string" },
-          "isCurrent": { "type": "boolean" },
-          "mediaPath": { "type": "string" },
-          "mediaRef": { "type": "string" },
-          "timeBase": { "type": ["object", "null"] },
-          "unavailableReason": { "type": ["string", "null"] }
+          "assetVersionId": {
+            "type": "string"
+          },
+          "sourceNodeId": {
+            "type": "string"
+          },
+          "nodeId": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "isCurrent": {
+            "type": "boolean"
+          },
+          "mediaPath": {
+            "type": "string"
+          },
+          "mediaRef": {
+            "type": "string"
+          },
+          "timeBase": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "unavailableReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       }
     },
-    "unavailable": { "type": "array" }
-  }
+    "unavailable": {
+      "type": "array"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "schemaVersion"
+        ],
+        "properties": {
+          "schemaVersion": {
+            "const": 2
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "schemaVersion",
+          "projectId",
+          "name",
+          "canvasKind",
+          "canvasId",
+          "episodeId",
+          "versions",
+          "unavailable"
+        ],
+        "properties": {
+          "schemaVersion": {
+            "const": 2
+          },
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "canvasKind": {
+            "enum": [
+              "segment",
+              "free"
+            ]
+          },
+          "canvasId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "assetVersionId",
+                "sourceNodeId",
+                "alias",
+                "mediaKind",
+                "isCurrent",
+                "mediaPath",
+                "durationPts",
+                "timeBase",
+                "width",
+                "height",
+                "hasAudio"
+              ],
+              "properties": {
+                "assetVersionId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "sourceNodeId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "mediaKind": {
+                  "enum": [
+                    "video",
+                    "audio",
+                    "image"
+                  ]
+                },
+                "isCurrent": {
+                  "type": "boolean"
+                },
+                "mediaPath": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "hasAudio": {
+                  "type": "boolean"
+                },
+                "audioSampleRate": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "audioChannels": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "mediaKind": {
+                        "const": "image"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "durationPts": {
+                        "type": "null"
+                      },
+                      "timeBase": {
+                        "type": "null"
+                      },
+                      "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "hasAudio": {
+                        "const": false
+                      },
+                      "audioSampleRate": false,
+                      "audioChannels": false
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "mediaKind": {
+                        "const": "audio"
+                      }
+                    }
+                  },
+                  "then": {
+                    "required": [
+                      "audioSampleRate",
+                      "audioChannels"
+                    ],
+                    "properties": {
+                      "durationPts": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "timeBase": {
+                        "type": "object",
+                        "required": [
+                          "num",
+                          "den"
+                        ],
+                        "properties": {
+                          "num": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9007199254740991
+                          },
+                          "den": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      "width": {
+                        "type": "null"
+                      },
+                      "height": {
+                        "type": "null"
+                      },
+                      "hasAudio": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "mediaKind": {
+                        "const": "video"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "durationPts": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "timeBase": {
+                        "type": "object",
+                        "required": [
+                          "num",
+                          "den"
+                        ],
+                        "properties": {
+                          "num": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9007199254740991
+                          },
+                          "den": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "unavailable": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "assetVersionId",
+                "sourceNodeId",
+                "alias",
+                "mediaKind",
+                "isCurrent",
+                "reason"
+              ],
+              "properties": {
+                "assetVersionId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "sourceNodeId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "mediaKind": {
+                  "enum": [
+                    "video",
+                    "audio",
+                    "image"
+                  ]
+                },
+                "isCurrent": {
+                  "type": "boolean"
+                },
+                "reason": {
+                  "enum": [
+                    "missing_media_path",
+                    "media_file_missing",
+                    "unsupported_media",
+                    "media_kind_mismatch",
+                    "probe_failed",
+                    "source_changed",
+                    "version_content_conflict"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "canvasKind": {
+              "const": "free"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "episodeId": {
+              "type": "null"
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "episodeId": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "schemaVersion"
+        ],
+        "properties": {
+          "schemaVersion": {
+            "const": 2
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "versions": {
+            "items": {
+              "properties": {
+                "available": {
+                  "const": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "versions": {
+            "items": {
+              "not": {
+                "required": [
+                  "mediaKind"
+                ]
+              }
+            }
+          },
+          "unavailable": {
+            "items": {
+              "not": {
+                "required": [
+                  "mediaKind"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

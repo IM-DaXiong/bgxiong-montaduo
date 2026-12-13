@@ -193,7 +193,7 @@ void Backend::refresh(const QString& status) {
 #ifdef MONTADUO_HAS_MEDIA
 struct Backend::ScrubGraph {
     montaduo::Sequence sequence;
-    std::unordered_map<std::string, std::filesystem::path> paths;
+    montaduo::media::MediaInputs paths;
     int64_t length = 0;
     std::vector<montaduo::HalfOpenRange> videoRanges;
     QImage black;
@@ -245,13 +245,13 @@ void Backend::rebuildEngine(bool deferProgram) {
         return;
     }
     auto seq = store.loadSequence(ids.front());
-    std::unordered_map<std::string, std::filesystem::path> map;
+    montaduo::media::MediaInputs map;
     auto add = [&](const montaduo::Track& track) {
         for (const auto& clip : track.clips) {
             if (map.contains(clip.assetVersionId)) continue;
             if (auto rec = store.getAsset(clip.assetVersionId)) {
                 if (rec->originalPath && !rec->originalPath->empty()) {
-                    map[clip.assetVersionId] = montaduo::pathFromUtf8(*rec->originalPath);
+                    map[clip.assetVersionId] = {montaduo::pathFromUtf8(*rec->originalPath),rec->kindName(),!rec->kind || rec->hasAudio};
                     if (sourceMedia_.empty() && track.kind == montaduo::TrackKind::Video)
                         sourceMedia_ = montaduo::pathFromUtf8(*rec->originalPath);
                 }
@@ -322,7 +322,7 @@ void Backend::rebuildEngine(bool deferProgram) {
 void Backend::ensureProgramGraph() {
     if (!programBuildPending_ || !scrubGraph_ || !media_) return;
     programBuildPending_ = false;
-    media_->setMediaMap(scrubGraph_->paths);
+    media_->setMediaInputs(scrubGraph_->paths);
     media_->setMinFrames(scrubGraph_->length);
     programGraphReady_ = media_->buildGraph(scrubGraph_->sequence);
 }
@@ -367,7 +367,7 @@ void Backend::buildPendingProgram() {
         auto prepared = std::make_shared<Prepared>();
         try {
             prepared->engine = std::make_unique<montaduo::media::Engine>();
-            prepared->engine->setMediaMap(graph->paths);
+            prepared->engine->setMediaInputs(graph->paths);
             prepared->engine->setMinFrames(graph->length);
             prepared->ready = prepared->engine->buildGraph(graph->sequence);
             int width = 0, height = 0;
@@ -427,7 +427,9 @@ void Backend::pullFrames() {
     programBlank_ = blank;
     if (!blank && programGraphReady_ && media_->getFrameRgb(playhead_, w, h, rgb))
         programFrame_ = rgbToImage(w, h, rgb);
-    if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb)) {
+    if (selectedMediaKind()=="audio") {
+        sourceFrame_=QImage(QUrl(assetThumbUrl(selectedAssetId_)).toLocalFile());
+    } else if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb)) {
         sourceFrame_ = rgbToImage(w, h, rgb);
     } else if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, playhead_, w, h, rgb)) {
         sourceFrame_ = rgbToImage(w, h, rgb);
@@ -733,7 +735,7 @@ void Backend::renderPendingScrub() {
         try {
             if (!graph->engine) {
                 graph->engine = std::make_unique<montaduo::media::Engine>();
-                graph->engine->setMediaMap(graph->paths);
+                graph->engine->setMediaInputs(graph->paths);
                 graph->engine->setMinFrames(graph->length);
                 graph->programReady = graph->engine->buildGraph(graph->sequence);
             }
@@ -773,6 +775,14 @@ void Backend::selectClip(const QString& clipId) {
 
 void Backend::selectAsset(const QString& assetVersionId) {
     selectedAssetId_ = assetVersionId;
+    if (session_) {
+        auto& store=session_->store();
+        if (auto asset=store.getAsset(assetVersionId.toStdString()); asset && asset->kind) {
+            sourcePlayhead_=markIn_=0;
+            markOut_=asset->frames({store.frameRateNum(),store.frameRateDen()});
+            emit marksChanged();
+        }
+    }
 #ifdef MONTADUO_HAS_MEDIA
     if (session_) {
         if (auto rec = session_->store().getAsset(assetVersionId.toStdString())) {
@@ -1077,8 +1087,10 @@ bool Backend::placeFromMarks(bool overwrite) {
         refresh("No source asset selected");
         return false;
     }
+    const auto asset=store.getAsset(assetId);
+    const bool audio=asset && asset->kind==montaduo::project::MediaKind::Audio;
     montaduo::Track* dest = nullptr;
-    for (auto& t : seq.videoTracks) {
+    for (auto& t : (audio ? seq.audioTracks : seq.videoTracks)) {
         if (!t.locked) {
             dest = &t;
             break;
@@ -1124,7 +1136,8 @@ bool Backend::replaceSelected() {
         return false;
     }
     const auto needed = target->timeline.duration();
-    if ((markOut_ - markIn_) < needed) {
+    const auto replacement=session_->store().getAsset(assetId);
+    if ((!replacement || replacement->kind!=montaduo::project::MediaKind::Image) && (markOut_ - markIn_) < needed) {
         refresh("Replacement source range is shorter than the clip; reselect In/Out");
         return false;
     }
@@ -1604,6 +1617,46 @@ void Backend::updateDisplaySkin() {
 
 QString Backend::lastAuditionJson() const { return lastAuditionJson_; }
 
+QString Backend::selectedMediaKind() const {
+    if (!session_ || selectedAssetId_.isEmpty()) return {};
+    auto asset=session_->store().getAsset(selectedAssetId_.toStdString());
+    return asset ? QString::fromStdString(asset->kindName()) : QString{};
+}
+
+bool Backend::auditionSource() {
+#ifdef MONTADUO_HAS_MEDIA
+    if (!session_ || selectedMediaKind()!="audio" || sourceMedia_.empty()) return false;
+    const auto id=selectedAssetId_.toStdString();
+    const auto path=sourceMedia_;
+    const int start=sourcePlayhead_, end=sourceDurationFrames();
+    if (start>=end) return false;
+    auto& store=session_->store();
+    montaduo::Sequence seq;
+    seq.frameRate={store.frameRateNum(),store.frameRateDen()};
+    montaduo::Track track;
+    track.kind=montaduo::TrackKind::Audio;
+    track.trackId="A1";
+    track.clips.push_back({"source",id,"A1",{0,end},sourceFromFrames(0,seq.frameRate),sourceFromFrames(end,seq.frameRate)});
+    seq.audioTracks.push_back(track);
+    refresh(QStringLiteral("正在试听…"));
+    auto* job=new QFutureWatcher<bool>(this);
+    connect(job,&QFutureWatcher<bool>::finished,this,[this,job,id]{
+        const auto ok=job->result();job->deleteLater();
+        if (selectedAssetId_.toStdString()==id) refresh(ok ? QStringLiteral("试听结束") : QStringLiteral("无法试听，请检查音频和输出设备"));
+    });
+    job->setFuture(QtConcurrent::run([seq,id,path,start] {
+        try {
+            montaduo::media::Engine engine;
+            engine.setMediaInputs({{id,{path,"audio",true}}});
+            return engine.ok() && engine.buildGraph(seq) && engine.auditionToSpeakers(start,400).deviceOpened;
+        } catch (const std::exception&) {return false;}
+    }));
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool Backend::auditionSpeakers(int milliseconds) {
 #ifdef MONTADUO_HAS_MEDIA
     ensureProgramGraph();
@@ -1659,11 +1712,6 @@ static montaduo::Track* pickTrack(montaduo::Sequence& seq, const QString& trackI
     return nullptr;
 }
 
-int assetDurationFrames(const montaduo::project::AssetVersionRecord& rec) {
-    if (rec.durationTicks > 0) return static_cast<int>(rec.durationTicks);
-    return 48;
-}
-
 QStringList urlsToPaths(const QVariant& urls) {
     QStringList paths;
     QVariantList list;
@@ -1705,10 +1753,15 @@ bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, c
         return false;
     }
     int dur = duration;
-    bool preferAudio = false;
+    bool preferAudio = false, linkAudio = true;
     if (auto rec = store.getAsset(id)) {
-        if (dur <= 0) dur = assetDurationFrames(*rec);
-        if (rec->originalPath) preferAudio = looksAudioPath(QString::fromStdString(*rec->originalPath));
+        if (dur <= 0) dur = rec->frames({session_->store().frameRateNum(),session_->store().frameRateDen()});
+        preferAudio=rec->kind ? rec->kind==montaduo::project::MediaKind::Audio :
+            rec->originalPath && looksAudioPath(QString::fromStdString(*rec->originalPath));
+        linkAudio=!rec->kind || rec->hasAudio;
+        if (rec->kind && (dur<=0 || !rec->originalPath || !QFileInfo::exists(QString::fromStdString(*rec->originalPath)))) {
+            refresh(QStringLiteral("素材不可用或不足一帧"));return false;
+        }
     }
     if (dur <= 0) dur = 48;
     auto* dest = pickTrack(seq, trackId, preferAudio);
@@ -1729,7 +1782,7 @@ bool Backend::insertAssetAt(const QString& assetId, int atFrame, int duration, c
     std::vector<montaduo::Command> ops;
     const bool isVideo = !preferAudio && dest->kind != montaduo::TrackKind::Audio;
     std::optional<std::string> link;
-    if (isVideo) {
+    if (isVideo && linkAudio) {
         auto* audioDest = pickTrack(seq, {}, true);
         if (audioDest && audioDest->kind == montaduo::TrackKind::Audio && !audioDest->locked
             && !montaduo::hasCollision(*audioDest, timeline)) {
@@ -2311,7 +2364,7 @@ int Backend::sourceDurationFrames() const
 {
     if (session_ && !selectedAssetId_.isEmpty()) {
         if (auto rec = session_->store().getAsset(selectedAssetId_.toStdString())) {
-            const int d = assetDurationFrames(*rec);
+            const int d = rec->frames({session_->store().frameRateNum(),session_->store().frameRateDen()});
             if (d > 0) return d;
         }
     }
@@ -2494,7 +2547,7 @@ bool Backend::writeAssetThumb(const montaduo::project::AssetVersionRecord& rec) 
         if (looksAudioPath(mediaPath)) {
             std::vector<float> peaks;
             const int buckets = kBinThumbW;
-            int64_t endFr = assetDurationFrames(rec);
+            int64_t endFr = rec.frames({session_->store().frameRateNum(),session_->store().frameRateDen()});
                             if (endFr <= 1) endFr = 24 * 60 * 10;
                             if (media_->getMediaAudioPeaks(fsPath, 0, endFr, buckets, peaks) && !peaks.empty()) {
                 img.fill(QColor("#1a1d22"));
@@ -2632,12 +2685,15 @@ QString Backend::binJson(const QString& scope, const QString& text) const {
         if (hit.shotIndex) o.insert("shotIndex", *hit.shotIndex);
         if (auto rec = session_->store().getAsset(hit.assetVersionId)) {
             o.insert("isCurrent", rec->isCurrent);
+            o.insert("mediaKind",QString::fromStdString(rec->kindName()));
+            o.insert("hasAudio",rec->kind ? QJsonValue(rec->hasAudio) : QJsonValue(QJsonValue::Null));
+            o.insert("available",rec->originalPath && QFileInfo::exists(QString::fromStdString(*rec->originalPath)));
             o.insert("versionLabel", rec->isCurrent ? QStringLiteral("当前") : QStringLiteral("历史"));
             if (rec->originalPath) o.insert("path", QString::fromStdString(*rec->originalPath));
             if (rec->keywords) o.insert("keywords", QString::fromStdString(*rec->keywords));
             if (rec->mood) o.insert("mood", QString::fromStdString(*rec->mood));
             if (rec->intent) o.insert("intent", QString::fromStdString(*rec->intent));
-            o.insert("durationFrames", assetDurationFrames(*rec));
+            o.insert("durationFrames", rec->frames({session_->store().frameRateNum(),session_->store().frameRateDen()}));
             const auto thumb = cachedThumbUrl(*rec);
             if (!thumb.isEmpty()) o.insert("thumbUrl", thumb);
         }
@@ -2686,12 +2742,20 @@ bool Backend::arrangeByShot() {
     }
     montaduo::project::SearchQuery q;
     q.scope = "current";
-    q.limit = 200;
-    auto hits = store.search(q);
-    if (hits.empty()) {
-        q.scope = "all";
-        hits = store.search(q);
-    }
+    q.limit = -1;
+    auto candidates=[&] {
+        auto rows=store.search(q);
+        std::erase_if(rows,[&](const auto& hit) {
+            const auto r=store.getAsset(hit.assetVersionId);
+            return !r || !r->originalPath || !QFileInfo::exists(QString::fromStdString(*r->originalPath))
+                || (r->kind ? r->kind!=montaduo::project::MediaKind::Video : !looksVideoPath(QString::fromStdString(*r->originalPath)))
+                || r->frames(seq.frameRate)<=0;
+        });
+        if (rows.size()>200) rows.resize(200);
+        return rows;
+    };
+    auto hits=candidates();
+    if (hits.empty()) {q.scope="all";hits=candidates();}
     if (hits.empty()) {
         refresh("Bin has no assets to lay by shot");
         return false;
@@ -2713,18 +2777,13 @@ bool Backend::arrangeByShot() {
     int laidVideo = 0;
     for (const auto& hit : hits) {
         auto rec = store.getAsset(hit.assetVersionId);
-        const int dur = rec ? assetDurationFrames(*rec) : 48;
-        const bool audioOnly = rec && rec->originalPath && looksAudioPath(QString::fromStdString(*rec->originalPath));
+        const int dur = rec ? rec->frames({session_->store().frameRateNum(),session_->store().frameRateDen()}) : 48;
         montaduo::HalfOpenRange timeline{at, at + dur};
         const auto srcStart = sourceFromFrames(0, seq.frameRate);
         const auto srcEnd = sourceFromFrames(dur, seq.frameRate);
-        if (audioOnly) {
-            if (audioDest && audioDest->kind == montaduo::TrackKind::Audio && !audioDest->locked)
-                ops.emplace_back(montaduo::InsertClip{audioDest->trackId, newClipId("shot-a") + "-" + std::to_string(i++),
-                                                      hit.assetVersionId, timeline, srcStart, srcEnd, std::nullopt});
-        } else {
+        {
             std::optional<std::string> link;
-            if (audioDest && audioDest->kind == montaduo::TrackKind::Audio && !audioDest->locked)
+            if (rec && (!rec->kind || rec->hasAudio) && audioDest && audioDest->kind == montaduo::TrackKind::Audio && !audioDest->locked)
                 link = "lnk-shot-" + std::to_string(i);
             ops.emplace_back(montaduo::InsertClip{dest->trackId, newClipId("shot") + "-" + std::to_string(i++),
                                                   hit.assetVersionId, timeline, srcStart, srcEnd, link});
@@ -2735,7 +2794,7 @@ bool Backend::arrangeByShot() {
         }
         at += dur;
     }
-    if (!commitOps(std::move(ops), "Arrange by shot")) return false;
+    if (!laidVideo || !commitOps(std::move(ops), "Arrange by shot")) return false;
     playhead_ = 0;
     emit playheadChanged();
     refresh(QStringLiteral("Laid %1 shot(s) on the main video track").arg(laidVideo));
@@ -2953,6 +3012,7 @@ QJsonObject retainHostMedia(const QJsonObject& snapshot, const QString& mediaRoo
 }
 
 struct LiveImportResult {
+    montaduo::project::CanvasImportResult report;
     int count{0};
     montaduo::canvas_sync::LiveMediaMap map;
     montaduo::canvas_sync::RetainStats stats;
@@ -2984,7 +3044,7 @@ LiveImportResult importLiveCanvasCached(const CanvasSession& session, const QJso
     }
     const auto bytes = QJsonDocument(retained.snapshot).toJson(QJsonDocument::Compact);
     out.count = session->store().importCanvas(
-        nlohmann::json::parse(bytes.constBegin(), bytes.constEnd()), true, &live);
+        nlohmann::json::parse(bytes.constBegin(), bytes.constEnd()), true, &live, &out.report);
     return out;
 }
 
@@ -3061,9 +3121,18 @@ void Backend::resetSyncDiagCounters() {
 void Backend::syncCanvas() {
     if (canvasBusy() || !canvasLinked() || !pendingCanvas_.isEmpty() || pendingSwitch_.purpose != SwitchPurpose::None) return;
     canvasRequest_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto capPath=QDir(canvasBridge_).filePath(canvasRequest_ + ".cap.json");
+    QSaveFile cap(capPath);
+    const auto bytes=QJsonDocument(QJsonObject{{"requestId",canvasRequest_},{"canvasSchemaVersions",QJsonArray{1,2}}}).toJson(QJsonDocument::Compact);
+    if (!cap.open(QIODevice::WriteOnly) || cap.write(bytes)!=bytes.size() || !cap.commit()) {
+        canvasRequest_.clear();
+        refresh(QStringLiteral("无法请求画布素材，请重试"));
+        return;
+    }
     QSaveFile request(QDir(canvasBridge_).filePath("request"));
     const auto id = canvasRequest_.toLatin1();
     if (!request.open(QIODevice::WriteOnly) || request.write(id) != id.size() || !request.commit()) {
+        QFile::remove(capPath);
         canvasRequest_.clear();
         refresh(QStringLiteral("请从比格熊打开剪辑台后同步"));
         return;
@@ -3079,6 +3148,7 @@ void Backend::readCanvasReply() {
     const bool ready = reply.open(QIODevice::ReadOnly);
     if (!ready && ++canvasPollCount_ < 300) return;
     canvasPoll_.stop();
+    QFile::remove(QDir(canvasBridge_).filePath(canvasRequest_ + ".cap.json"));
     canvasRequest_.clear();
     emit canvasWorkflowChanged();
     if (!ready) {
@@ -3087,6 +3157,10 @@ void Backend::readCanvasReply() {
     }
     const auto response = QJsonDocument::fromJson(reply.readAll()).object();
     reply.remove();
+    if (response.contains("error") || !response.contains("canvas")) {
+        refresh(response.value("error").toString(QStringLiteral("画布响应无效，请重新同步")));
+        return;
+    }
     if (response.value("canvas").isNull()) {
         refresh(QStringLiteral("请先在比格熊打开画布，再点同步画布"));
         return;
@@ -3095,9 +3169,17 @@ void Backend::readCanvasReply() {
     else refresh(response.value("error").toString(QStringLiteral("无法读取画布素材")));
 }
 
+static bool validCanvasDocument(const QJsonObject& snapshot, bool live) {
+    try {
+        const auto raw=QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
+        montaduo::project::validateCanvas(nlohmann::json::parse(raw.constBegin(),raw.constEnd()),live);
+        return true;
+    } catch (const std::exception&) { return false; }
+}
+
 void Backend::acceptCanvasSnapshot(const QJsonObject& snapshot) {
     const auto id = snapshot.value("projectId").toString();
-    if (!isCanvasProjectId(id) || !snapshot.value("versions").isArray() || snapshot.value("schemaVersion").toInt() != 1) {
+    if (!isCanvasProjectId(id) || !validCanvasDocument(snapshot,true)) {
         refresh(QStringLiteral("画布素材清单无效"));
         return;
     }
@@ -3145,7 +3227,7 @@ void Backend::switchToPendingCanvas() {
         bool activatedNew{false};
     };
     auto* job = new QFutureWatcher<Result>(this);
-    connect(job, &QFutureWatcher<Result>::finished, this, [this, job, same, id, name, jobSerial] {
+    connect(job, &QFutureWatcher<Result>::finished, this, [this, job, same, id, name, jobSerial, legacy=snapshot.value("schemaVersion").toInt()==1] {
         const auto result = job->result();
         job->deleteLater();
         if (jobSerial != syncJobExpected_) {
@@ -3185,7 +3267,7 @@ void Backend::switchToPendingCanvas() {
             rebuildEngine();
         }
         if (selectPreview) emit selectionChanged();
-        refresh(result.status);
+        refresh(legacy ? result.status + QStringLiteral(" · 当前比格熊版本仅支持同步视频") : result.status);
     });
     const QString applied = appliedContentFingerprint_;
     job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, same]() -> Result {
@@ -3287,10 +3369,17 @@ void Backend::switchToPendingCanvas() {
             result.fingerprint = imported.fingerprint.isEmpty() ? result.fingerprint : imported.fingerprint;
             result.branch = Result::Branch::Full;
             fillAvailability(next);
+            const auto failures=imported.report.issues.size();
+            result.count=imported.count;
             result.status = result.count == 0
-                ? QStringLiteral("当前画布没有视频")
-                : QStringLiteral("已同步 %1 个版本，%2 条当前视频可用").arg(result.count).arg(result.availableCurrent);
+                ? QStringLiteral("当前画布没有可用素材")
+                : QStringLiteral("已同步 %1 个版本，%2 条当前素材可用").arg(result.count).arg(result.availableCurrent);
 
+            if (failures) {
+                result.status=QStringLiteral("已同步 %1 个版本，%2 项未更新，请检查来源素材").arg(result.count).arg(failures);
+                result.fingerprint.clear();
+                return result;
+            }
             // Publish clean seed from this candidate only when it was freshly created for this switch
             // (no prior dirty timeline). For same-session updates, seed from an isolated copy of the
             // authoritative save baseline + live import — skip if that would be too expensive; try
@@ -3475,7 +3564,7 @@ bool Backend::openHostCanvas(const QString& path)
     const auto snapshot = QJsonDocument::fromJson(source.readAll()).object();
     const auto id = snapshot.value("projectId").toString();
     const auto kind = snapshot.value("canvasKind").toString();
-    if (snapshot.value("schemaVersion").toInt() != 1 || !isCanvasProjectId(id)
+    if (!validCanvasDocument(snapshot,false) || !isCanvasProjectId(id)
         || (kind != "segment" && kind != "free") || snapshot.value("versions").toArray().isEmpty()) {
         refresh(QStringLiteral("画布素材清单无效"));
         return false;
@@ -3665,7 +3754,8 @@ bool Backend::exportMediaPrompt()
                 if (!clip.enabled || media.contains(clip.assetVersionId)) continue;
                 const auto record = store.getAsset(clip.assetVersionId);
                 if (!record) continue;
-                if (record->originalPath) media[clip.assetVersionId] = *record->originalPath;
+                if (record->originalPath) media[clip.assetVersionId] = {
+                    {"path",*record->originalPath},{"kind",record->kindName()},{"hasAudio",!record->kind || record->hasAudio}};
             }
         }
     };

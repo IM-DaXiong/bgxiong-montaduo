@@ -228,6 +228,10 @@ SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool compu
         row.append(prompt.isString() || prompt.isNull() ? prompt : QJsonValue(QJsonValue::Null));
         row.append(nullIfEmpty(normalized));
         row.append(identityJson(identity));
+        if (snapshot.value("schemaVersion").toInt()==2) {
+            for (auto key:{"mediaKind","durationPts","timeBase","width","height","hasAudio","audioSampleRate","audioChannels"})
+                row.append(item.value(key));
+        }
         rows.push_back(Row{assetVersionId, row, identity});
     }
 
@@ -239,7 +243,8 @@ SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool compu
     for (const auto& row : rows) versionRows.append(row.payload);
 
     QJsonArray document;
-    document.append(1);
+    document.append(snapshot.value("schemaVersion").toInt(1));
+    if (snapshot.value("schemaVersion").toInt()==2) document.append(snapshot.value("unavailable"));
     document.append(signature.projectId);
     document.append(signature.canvasKind);
     document.append(signature.canvasId);
@@ -310,6 +315,7 @@ RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const 
                 result.error = QStringLiteral("无法写入媒体缓存");
                 return result;
             }
+            QCryptographicHash staged(QCryptographicHash::Sha256);
             qint64 written = 0;
             const auto expected = source.size();
             while (!source.atEnd()) {
@@ -318,9 +324,15 @@ RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const 
                     result.error = QStringLiteral("媒体复制中断");
                     return result;
                 }
+                staged.addData(chunk);
                 written += chunk.size();
             }
-            if (written != expected || !copy.commit()) {
+            if (written!=expected || QString::fromLatin1(staged.result().toHex())!=sourceSha || sha256HexFile(original)!=sourceSha) {
+                copy.cancelWriting();
+                ++result.stats.missing;
+                continue;
+            }
+            if (!copy.commit()) {
                 result.error = QStringLiteral("媒体复制校验失败");
                 return result;
             }

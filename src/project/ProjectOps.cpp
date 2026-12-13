@@ -133,7 +133,7 @@ int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
         std::string lower = ext;
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (lower != ".mp4" && lower != ".mov" && lower != ".mkv" && lower != ".wav" && lower != ".mp3" && lower != ".aac" &&
-            lower != ".m4a" && lower != ".png" && lower != ".jpg")
+            lower != ".m4a" && lower != ".png" && lower != ".jpg" && lower != ".jpeg")
             continue;
         const auto sha = sha256File(entry.path());
         if (!sha.empty()) byHash[sha] = entry.path();
@@ -165,8 +165,81 @@ int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
     return static_cast<int>(updates.size());
 }
 
+void validateCanvas(const nlohmann::json& s, bool live) {
+    using Json = nlohmann::json;
+    auto require=[](bool ok){ if (!ok) throw std::runtime_error("invalid_canvas_snapshot"); };
+    auto text=[&](const Json& v){
+        require(v.is_string());
+        auto value=v.get<std::string>();
+        require(value.find_first_not_of(" \t\r\n")!=std::string::npos && value.find('\0')==std::string::npos);
+        return value;
+    };
+    auto positive=[&](const Json& v, int64_t limit=9007199254740991LL){
+        require(v.is_number_integer() && v>0 && v<=limit);
+    };
+    require(s.is_object() && s.at("versions").is_array());
+    if (s.contains("schemaVersion")) require(s.at("schemaVersion").is_number_integer());
+    else require(!live);
+    const int version=s.value("schemaVersion",1);
+    require(version==1 || version==2);
+    if (version==1) {
+        for (auto key:{"versions","unavailable"}) if (s.contains(key))
+            for (const auto& v:s.at(key)) require(!v.contains("mediaKind"));
+        return;
+    }
+    const auto project=text(s.at("projectId"));
+    require(project.size()==64 && project.find_first_not_of("0123456789abcdef")==std::string::npos);
+    text(s.at("name")); text(s.at("canvasId"));
+    if (s.at("canvasKind")=="segment") text(s.at("episodeId"));
+    else require(s.at("canvasKind")=="free" && s.at("episodeId").is_null());
+    if (live) require(s.at("partial")==false && (!s.contains("page") || s.at("page")==0)
+        && (!s.contains("nextPageToken") || s.at("nextPageToken").is_null() || s.at("nextPageToken")==""));
+    std::unordered_set<std::string> ids,current;
+    for (const std::string group:{"versions","unavailable"}) {
+        require(s.at(group).is_array());
+        for (const auto& row:s.at(group)) {
+            auto id=text(row.at("assetVersionId"));
+            require(id.size()<=128 && id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")==std::string::npos && ids.insert(id).second);
+            auto node=text(row.at("sourceNodeId"));
+            require(row.at("alias").is_string() && row.at("isCurrent").is_boolean());
+            if (row.at("isCurrent")==true) require(current.insert(node).second);
+            const auto kind=text(row.at("mediaKind"));
+            require(kind=="audio" || kind=="video" || kind=="image");
+            for (auto key:{"canvasKind","canvasId","episodeId"})
+                if (row.contains(key)) require(row.at(key)==s.at(key));
+            if (group=="unavailable") { text(row.at("reason")); continue; }
+            require(!row.contains("available") || row.at("available")==true);
+            const auto path=text(row.at("mediaPath"));
+            require(path.rfind("\\\\",0)!=0 && path.rfind("//",0)!=0 && path.find("://")==std::string::npos
+                && montaduo::pathFromUtf8(path).is_absolute());
+            require(row.at("hasAudio").is_boolean());
+            if (kind=="image") require(row.at("durationPts").is_null() && row.at("timeBase").is_null() && row.at("hasAudio")==false);
+            else {
+                positive(row.at("durationPts"));
+                const auto& tb=row.at("timeBase");
+                require(tb.is_object() && tb.size()==2);
+                positive(tb.at("num")); positive(tb.at("den"));
+            }
+            if (kind=="audio") require(row.at("width").is_null() && row.at("height").is_null() && row.at("hasAudio")==true);
+            else {positive(row.at("width"),INT_MAX);positive(row.at("height"),INT_MAX);}
+            for (auto key:{"audioSampleRate","audioChannels"}) {
+                if (kind=="image") require(!row.contains(key));
+                if (kind=="audio" || row.contains(key)) positive(row.at(key),INT_MAX);
+            }
+        }
+    }
+}
+
 int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurrent,
-                                 const std::unordered_map<std::string, LiveMediaBinding>* liveMedia) {
+                                 const std::unordered_map<std::string, LiveMediaBinding>* liveMedia, CanvasImportResult* result) {
+    validateCanvas(snapshot, liveMedia != nullptr);
+    const bool mixed=snapshot.value("schemaVersion",1)==2;
+    CanvasImportResult stats;
+    std::unordered_set<Id> protectedNodes;
+    if (mixed) for (const auto& row:snapshot.at("unavailable")) {
+        if (row.at("isCurrent")==true) protectedNodes.insert(row.at("sourceNodeId").get<Id>());
+        stats.issue(row.at("assetVersionId"),row.at("mediaKind"),row.at("reason"));
+    }
     if (!snapshot.is_object() || !snapshot.contains("versions") || !snapshot["versions"].is_array()) {
         throw std::runtime_error("canvas snapshot must contain a versions array");
     }
@@ -211,18 +284,79 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 rec.mediaObjectId = "media-" + rec.assetVersionId;
             }
         }
+        if (mixed) {
+            auto type=item.at("mediaKind").get<std::string>();
+            rec.kind=type=="audio" ? MediaKind::Audio : type=="image" ? MediaKind::Image : MediaKind::Video;
+            rec.hasAudio=item.at("hasAudio").get<bool>();
+            if (rec.kind!=MediaKind::Image) {
+                rec.durationTicks=item.at("durationPts").get<int64_t>();
+                rec.timeBase=Rational::reduced(item.at("timeBase").at("num").get<int64_t>(),item.at("timeBase").at("den").get<int64_t>());
+            }
+            if (rec.kind!=MediaKind::Audio) {rec.width=item.at("width").get<int>();rec.height=item.at("height").get<int>();}
+            if (item.contains("audioSampleRate")) rec.sampleRate=item.at("audioSampleRate").get<int>();
+            if (item.contains("audioChannels")) rec.channels=item.at("audioChannels").get<int>();
+            if (!rec.originalPath || (liveMedia && (!liveMedia->count(rec.assetVersionId) || !liveMedia->at(rec.assetVersionId).available))) {
+                stats.issue(rec.assetVersionId,type,"media_file_missing");
+                if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
+                continue;
+            }
+            const auto path=montaduo::pathFromUtf8(*rec.originalPath);
+            std::ifstream file(path,std::ios::binary);
+            char header[16]{};
+            file.read(header,sizeof(header));
+            const std::string_view h(header,sizeof(header));
+            const bool picture=h.starts_with("\x89PNG\r\n\x1a\n") || h.starts_with("\xff\xd8\xff");
+            const bool audio=(h.starts_with("RIFF") && h.substr(8,4)=="WAVE") || h.starts_with("ID3")
+                || (static_cast<unsigned char>(header[0])==255 && (header[1]&0xe0)==0xe0 && !picture);
+            const bool video=h.substr(4,4)=="ftyp" || h.starts_with("\x1a\x45\xdf\xa3") || h.substr(8,4)=="AVI ";
+            if (!file || !(picture || audio || video) || picture!=(type=="image") || audio!=(type=="audio")) {
+                stats.issue(rec.assetVersionId,type,!(picture||audio||video) ? "probe_failed" : "media_kind_mismatch");
+                if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
+                continue;
+            }
+            rec.sha256=sha256File(path);
+            if (rec.sha256->empty() || (liveMedia && *rec.sha256!=liveMedia->at(rec.assetVersionId).sha256)) {
+                stats.issue(rec.assetVersionId,type,"source_changed");
+                if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
+                continue;
+            }
+        }
         records.push_back(std::move(rec));
     }
-    std::vector<std::optional<AssetVersionRecord>> previousRows;
-    previousRows.reserve(records.size());
-    for (const auto& record : records) previousRows.push_back(getAsset(record.assetVersionId));
-
+    int accepted=0;
     {
         std::lock_guard lock(*mutex_);
         Transaction tx(db_.get());
+        std::vector<std::optional<AssetVersionRecord>> previousRows;
+        std::unordered_set<Id> skip;
+        for (const auto& r:records) {
+            previousRows.push_back(getAssetUnlocked(r.assetVersionId));
+            const auto& old=previousRows.back();
+            if (mixed) {
+                auto owner=prepare(db_.get(),"SELECT 1 FROM source_node WHERE source_node_id=? AND NOT (source_kind IS ? AND canvas_id IS ? AND episode_id IS ?)");
+                bindText(owner.get(),1,*r.sourceNodeId);bindText(owner.get(),2,r.canvasKind);
+                bindTextOrNull(owner.get(),3,r.canvasId);bindTextOrNull(owner.get(),4,r.episodeId);
+                if (sqlite3_step(owner.get())==SQLITE_ROW || (old && old->sourceNodeId!=r.sourceNodeId))
+                    throw std::runtime_error("canvas_scope_conflict");
+            }
+            if (old && (mixed || old->kind) &&
+                    ((!mixed && old->kind!=MediaKind::Video) || (mixed && ((old->kind && old->kind!=r.kind) || old->sha256!=r.sha256)))) {
+                stats.issue(r.assetVersionId,r.kindName(),"version_content_conflict");
+                skip.insert(r.assetVersionId);
+                if (r.isCurrent && r.sourceNodeId) protectedNodes.insert(*r.sourceNodeId);
+            }
+        }
         for (size_t i = 0; i < records.size(); ++i) {
             auto& record = records[i];
             const auto& previous = previousRows[i];
+            if (skip.count(record.assetVersionId)) {record.isCurrent=false;continue;}
+            if (record.sourceNodeId && protectedNodes.count(*record.sourceNodeId))
+                record.isCurrent=previous && previous->isCurrent;
+            ++accepted;
+            if (previous) {
+                ++stats.unchanged;
+                if (record.isCurrent!=previous->isCurrent) ++stats.availabilityChanges;
+            } else ++stats.added;
             const LiveMediaBinding* live = nullptr;
             if (liveMedia) {
                 const auto it = liveMedia->find(record.assetVersionId);
@@ -230,8 +364,17 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
             }
             if (previous) {
                 record.alias = previous->alias;
-                record.durationTicks = previous->durationTicks;
-                record.timeBase = previous->timeBase;
+                if (!mixed) {
+                    record.durationTicks = previous->durationTicks;
+                    record.timeBase = previous->timeBase;
+                    record.width=previous->width; record.height=previous->height;
+                    if (previous->kind) {
+                        auto keep=prepare(db_.get(),"UPDATE asset_version SET is_current=? WHERE asset_version_id=?");
+                        bindInt64(keep.get(),1,record.isCurrent);bindText(keep.get(),2,record.assetVersionId);
+                        check(sqlite3_step(keep.get()),db_.get(),"legacy current");
+                        continue;
+                    }
+                }
             }
             if (live) {
                 if (live->available && !live->relativePath.empty()) {
@@ -268,7 +411,8 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 if (record.isCurrent) active.insert(record.assetVersionId);
             }
             auto current = prepare(db_.get(),
-                "SELECT a.asset_version_id FROM asset_version a JOIN source_node s ON a.source_node_id=s.source_node_id "
+                "SELECT a.asset_version_id,a.source_node_id,i.kind FROM asset_version a JOIN source_node s ON a.source_node_id=s.source_node_id "
+                "LEFT JOIN asset_media_info i ON i.asset_version_id=a.asset_version_id "
                 "WHERE a.is_current=1 AND s.source_kind=? AND s.canvas_id=? AND s.episode_id IS ?");
             bindText(current.get(), 1, snapshot.at("canvasKind").get<std::string>());
             bindText(current.get(), 2, snapshot.at("canvasId").get<std::string>());
@@ -278,9 +422,12 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
             std::vector<Id> removed;
             while (sqlite3_step(current.get()) == SQLITE_ROW) {
                 auto id = columnText(current.get(), 0);
+                if (protectedNodes.count(columnText(current.get(),1))) continue;
+                if (!mixed && sqlite3_column_type(current.get(),2)!=SQLITE_NULL && columnText(current.get(),2)!="video") continue;
                 if (!active.contains(id)) removed.push_back(std::move(id));
             }
             auto demote = prepare(db_.get(), "UPDATE asset_version SET is_current=0 WHERE asset_version_id=?");
+            stats.availabilityChanges+=static_cast<int>(removed.size());
             for (const auto& id : removed) {
                 bindText(demote.get(), 1, id);
                 check(sqlite3_step(demote.get()), db_.get(), "update current canvas media");
@@ -289,12 +436,14 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         }
         tx.commit();
     }
-    return static_cast<int>(records.size());
+    if (result) *result=std::move(stats);
+    return accepted;
 }
 
 
 nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent,
                                           const std::unordered_map<std::string, LiveMediaBinding>* liveMedia) {
+    validateCanvas(snapshot,liveMedia!=nullptr);
     nlohmann::json unavailable = nlohmann::json::array();
     int missingMedia = 0;
     if (snapshot.contains("versions") && snapshot["versions"].is_array()) {
@@ -320,8 +469,10 @@ nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, 
     if (snapshot.contains("unavailable") && snapshot["unavailable"].is_array()) {
         for (const auto& u : snapshot["unavailable"]) unavailable.push_back(u);
     }
-    const int imported = importCanvas(snapshot, refreshCurrent, liveMedia);
-    return {{"ok", true}, {"imported", imported}, {"unavailable", unavailable}, {"missingMedia", missingMedia}};
+    CanvasImportResult stats;
+    const int imported = importCanvas(snapshot, refreshCurrent, liveMedia,&stats);
+    return {{"ok", true}, {"imported", imported}, {"unavailable", unavailable}, {"missingMedia", missingMedia},
+        {"added",stats.added},{"unchanged",stats.unchanged},{"availabilityChanges",stats.availabilityChanges},{"issues",stats.issues}};
 }
 
 int ProjectStore::seedIndex(int count, const std::string& prefix) {

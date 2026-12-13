@@ -255,7 +255,7 @@ std::string ProjectStore::readCanvasProjectName(const std::filesystem::path& dir
     DbPtr db(raw);
     check(rc, db.get(), "open canvas project");
     auto stmt = prepare(db.get(),
-        "SELECT name FROM project WHERE schema_version = ? AND EXISTS (SELECT 1 FROM asset_version)");
+        "SELECT name FROM project WHERE schema_version BETWEEN 1 AND ? AND EXISTS (SELECT 1 FROM asset_version)");
     bindInt64(stmt.get(), 1, kSchemaVersion);
     const auto row = sqlite3_step(stmt.get());
     check(row, db.get(), "read canvas project");
@@ -411,9 +411,35 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
     check(sqlite3_step(upd.get()), db, "update sequence");
 }
 
+std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before,const Sequence& after) const {
+    for (const auto* tracks : {&after.videoTracks, &after.audioTracks}) {
+        for (const auto& track : *tracks) for (const auto& clip : track.clips) {
+            const auto* old=findClip(before,clip.clipId);
+            if (old && *old==clip) continue;
+            const auto asset=getAssetUnlocked(clip.assetVersionId);
+            if (!asset || !asset->kind) continue;
+            const bool audio=track.kind==TrackKind::Audio;
+            if ((asset->kind==MediaKind::Audio && !audio) ||
+                (asset->kind==MediaKind::Image && (audio || clip.linkGroupId || (old && old->linkGroupId))) ||
+                (asset->kind==MediaKind::Video && audio && !asset->hasAudio))
+                return OperationError{-1,"media_kind_mismatch","素材与轨道不匹配，请检查轨道或解除音画关联"};
+            if (asset->kind==MediaKind::Image) continue;
+            const auto limit=asset->frames(after.frameRate);
+            try {
+                const auto start=ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,after.frameRate);
+                const auto end=ticksToProjectFrame(clip.sourceEnd.pts,clip.sourceEnd.timeBase,after.frameRate);
+                if (start>=0 && end>start && end<=limit && clip.timeline.duration()<=limit-start) continue;
+            } catch (const std::exception&) {}
+            return OperationError{-1,"source_range","素材时长不足，请缩短片段"};
+        }
+    }
+    return std::nullopt;
+}
+
 PreviewResult ProjectStore::preview(const EditBatch& batch) const {
     PreviewResult result;
-    const auto seq = loadSequence(batch.sequenceId);
+    std::lock_guard lock(*mutex_);
+    const auto seq = readSequence(db_.get(),batch.sequenceId);
     result.unchangedRevision = seq.revision;
     if (batch.projectId != projectId_) {
         result.error = OperationError{-1, "project_mismatch", "batch targets a different project"};
@@ -431,6 +457,7 @@ PreviewResult ProjectStore::preview(const EditBatch& batch) const {
         result.error = applied.error;
         return result;
     }
+    if ((result.error=validateEdits(seq,applied.sequence))) return result;
     result.ok = true;
     result.changes = applied.changes;
     return result;
@@ -497,6 +524,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         return result;
     }
 
+    if ((result.error=validateEdits(before,applied.sequence))) return result;
     waitRoughCutBarrier("MONTADUO_ROUGHCUT_COMMIT_BARRIER");
     Transaction tx(db_.get());
     if (batch.runId) {
@@ -856,14 +884,18 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
                         "INSERT INTO asset_version(asset_version_id,source_node_id,alias,is_current,duration_ticks,time_base_num,"
                         "time_base_den,width,height,media_object_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(asset_version_id) DO UPDATE SET alias=excluded.alias, is_current=excluded.is_current, "
-                        "duration_ticks=excluded.duration_ticks, media_object_id=excluded.media_object_id");
+                        "duration_ticks=excluded.duration_ticks, time_base_num=excluded.time_base_num, time_base_den=excluded.time_base_den, width=excluded.width, height=excluded.height, media_object_id=excluded.media_object_id");
     bindText(stmt.get(), 1, record.assetVersionId);
     bindTextOrNull(stmt.get(), 2, record.sourceNodeId);
     bindText(stmt.get(), 3, record.alias);
     bindInt64(stmt.get(), 4, record.isCurrent ? 1 : 0);
+    if (record.kind == MediaKind::Image) {
+        for (int i=5; i<=7; ++i) sqlite3_bind_null(stmt.get(), i);
+    } else {
     bindInt64(stmt.get(), 5, record.durationTicks);
     bindInt64(stmt.get(), 6, record.timeBase.num);
     bindInt64(stmt.get(), 7, record.timeBase.den);
+    }
     if (record.width) bindInt64(stmt.get(), 8, *record.width);
     else sqlite3_bind_null(stmt.get(), 8);
     if (record.height) bindInt64(stmt.get(), 9, *record.height);
@@ -871,6 +903,15 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
     bindTextOrNull(stmt.get(), 10, record.mediaObjectId);
     bindText(stmt.get(), 11, nowIso());
     check(sqlite3_step(stmt.get()), db, "asset_version");
+    if (record.kind) {
+        auto info = prepare(db, "INSERT OR REPLACE INTO asset_media_info VALUES(?,?,?,?,?)");
+        bindText(info.get(), 1, record.assetVersionId);
+        bindText(info.get(), 2, record.kindName());
+        bindInt64(info.get(), 3, record.hasAudio);
+        if (record.sampleRate) bindInt64(info.get(), 4, *record.sampleRate);
+        if (record.channels) bindInt64(info.get(), 5, *record.channels);
+        check(sqlite3_step(info.get()), db, "asset_media_info");
+    }
     if (record.keywords || record.mood || record.characters || record.intent || record.prompt) {
         auto intent = prepare(db,
                               "INSERT OR REPLACE INTO intent(intent_id,asset_version_id,revision,author_kind,author,created_at,keywords,mood,"
@@ -899,10 +940,15 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
 
 std::optional<AssetVersionRecord> ProjectStore::getAsset(const Id& assetVersionId) const {
     std::lock_guard lock(*mutex_);
+    return getAssetUnlocked(assetVersionId);
+}
+
+std::optional<AssetVersionRecord> ProjectStore::getAssetUnlocked(const Id& assetVersionId) const {
     auto stmt = prepare(db_.get(),
                         "SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,"
-                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path "
+                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,i.kind,i.has_audio,i.sample_rate,i.channels "
                         "FROM asset_version a LEFT JOIN media_object m ON m.media_object_id=a.media_object_id "
+                        "LEFT JOIN asset_media_info i ON i.asset_version_id=a.asset_version_id "
                         "WHERE a.asset_version_id=?");
     bindText(stmt.get(), 1, assetVersionId);
     if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
@@ -913,7 +959,14 @@ std::optional<AssetVersionRecord> ProjectStore::getAsset(const Id& assetVersionI
     r.isCurrent = sqlite3_column_int(stmt.get(), 3) != 0;
     if (sqlite3_column_type(stmt.get(), 4) != SQLITE_NULL) r.mediaObjectId = columnText(stmt.get(), 4);
     r.durationTicks = sqlite3_column_int64(stmt.get(), 5);
-    r.timeBase = Rational::reduced(sqlite3_column_int64(stmt.get(), 6), sqlite3_column_int64(stmt.get(), 7));
+    if (sqlite3_column_type(stmt.get(), 14) != SQLITE_NULL) {
+        const auto type = columnText(stmt.get(), 14);
+        r.kind = type == "audio" ? MediaKind::Audio : type == "image" ? MediaKind::Image : MediaKind::Video;
+        r.hasAudio = sqlite3_column_int(stmt.get(), 15) != 0;
+        if (sqlite3_column_type(stmt.get(),16)!=SQLITE_NULL) r.sampleRate=sqlite3_column_int(stmt.get(),16);
+        if (sqlite3_column_type(stmt.get(),17)!=SQLITE_NULL) r.channels=sqlite3_column_int(stmt.get(),17);
+    }
+    if (r.kind != MediaKind::Image) r.timeBase = Rational::reduced(sqlite3_column_int64(stmt.get(), 6), sqlite3_column_int64(stmt.get(), 7));
     if (sqlite3_column_type(stmt.get(), 8) != SQLITE_NULL) r.width = sqlite3_column_int(stmt.get(), 8);
     if (sqlite3_column_type(stmt.get(), 9) != SQLITE_NULL) r.height = sqlite3_column_int(stmt.get(), 9);
     if (sqlite3_column_type(stmt.get(), 10) != SQLITE_NULL) r.sha256 = columnText(stmt.get(), 10);

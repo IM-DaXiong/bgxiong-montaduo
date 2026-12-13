@@ -37,6 +37,7 @@ class Backend : public QObject {
     Q_PROPERTY(int shuttleRate READ shuttleRate NOTIFY playingChanged)
     Q_PROPERTY(QString activeMonitor READ activeMonitor NOTIFY activeMonitorChanged)
     Q_PROPERTY(QString selectedClipId READ selectedClipId NOTIFY selectionChanged)
+    Q_PROPERTY(QString selectedMediaKind READ selectedMediaKind NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedAssetId READ selectedAssetId NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedClipJson READ selectedClipJson NOTIFY selectionChanged)
     Q_PROPERTY(bool framesReady READ framesReady NOTIFY framesChanged)
@@ -77,6 +78,7 @@ public:
     int shuttleRate() const { return shuttleRate_; }
     QString activeMonitor() const { return activeMonitor_; }
     QString selectedClipId() const { return selectedClipId_; }
+    QString selectedMediaKind() const;
     QString selectedAssetId() const { return selectedAssetId_; }
     QString selectedClipJson() const;
     bool framesReady() const { return framesReady_; }
@@ -189,6 +191,7 @@ public:
     Q_INVOKABLE bool applySkinFile(const QString& path);
     Q_INVOKABLE bool reloadSkin();
     Q_INVOKABLE QString lastAuditionJson() const;
+    Q_INVOKABLE bool auditionSource();
     Q_INVOKABLE bool auditionSpeakers(int milliseconds = 180);
     bool agentRunActive() const;
     QString agentRunId() const;

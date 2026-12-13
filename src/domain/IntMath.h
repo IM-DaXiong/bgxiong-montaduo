@@ -24,7 +24,7 @@ inline uint64_t abs64(int64_t v) {
 }
 
 // Portable (a * b) / den with half-away-from-zero rounding.
-inline int64_t mulDivRound(int64_t a, int64_t b, int64_t den) {
+inline int64_t mulDivChecked(int64_t a, int64_t b, int64_t den, bool round) {
     if (den == 0) throw std::invalid_argument("division by zero");
     const bool negative = (a < 0) ^ (b < 0) ^ (den < 0);
     uint64_t ua = abs64(a);
@@ -36,7 +36,7 @@ inline int64_t mulDivRound(int64_t a, int64_t b, int64_t den) {
 #if defined(_MSC_VER)
     unsigned long long hi = 0;
     const unsigned long long lo = _umul128(ua, ub, &hi);
-    const unsigned long long add = ud / 2;
+    const unsigned long long add = round ? ud / 2 : 0;
     const unsigned long long lo2 = lo + add;
     const unsigned long long hi2 = hi + (lo2 < lo ? 1ull : 0ull);
     if (hi2 >= ud) throw std::overflow_error("mulDivRound overflow");
@@ -47,13 +47,17 @@ inline int64_t mulDivRound(int64_t a, int64_t b, int64_t den) {
     const int64_t signedQ = static_cast<int64_t>(q);
     return negative ? -signedQ : signedQ;
 #else
-    const unsigned __int128 prod = static_cast<unsigned __int128>(ua) * ub + (ud / 2);
+    const unsigned __int128 prod = static_cast<unsigned __int128>(ua) * ub + (round ? ud / 2 : 0);
     const unsigned __int128 q = prod / ud;
     if (q > static_cast<unsigned __int128>(std::numeric_limits<int64_t>::max()))
         throw std::overflow_error("mulDivRound overflow");
     const int64_t signedQ = static_cast<int64_t>(q);
     return negative ? -signedQ : signedQ;
 #endif
+}
+
+inline int64_t mulDivRound(int64_t a, int64_t b, int64_t den) {
+    return mulDivChecked(a,b,den,true);
 }
 
 }  // namespace montaduo

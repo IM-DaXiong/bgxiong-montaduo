@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 2,
+  "projectId": "eed5cc96c55fc7e603db75e72a5efc8c82b2a848eac755f68c4568563e6033e8",
+  "name": "隔离剪辑样例",
+  "canvasKind": "segment",
+  "canvasId": "canvas-qa",
+  "episodeId": "ep-01",
+  "partial": false,
+  "versions": [
+    {
+      "assetVersionId": "0cab1c9617404faf2b24e221e189ca5945813e14d3f766345b09ca13bbe28ffc",
+      "sourceNodeId": "node-video",
+      "alias": "video",
+      "mediaKind": "video",
+      "isCurrent": true,
+      "mediaPath": "C:\\隔离测试\\带声对照.mp4",
+      "durationPts": 120,
+      "timeBase": {
+        "num": 1,
+        "den": 24
+      },
+      "width": 1920,
+      "height": 1080,
+      "hasAudio": true
+    },
+    {
+      "assetVersionId": "6ed8919ce20490a5e3ad8630a4fab69475297abd07db73918dd5f36fcfaeb11b",
+      "sourceNodeId": "node-audio",
+      "alias": "audio",
+      "mediaKind": "audio",
+      "isCurrent": true,
+      "mediaPath": "C:\\隔离测试\\配音.wav",
+      "durationPts": 120000,
+      "timeBase": {
+        "num": 1,
+        "den": 48000
+      },
+      "width": null,
+      "height": null,
+      "hasAudio": true,
+      "audioSampleRate": 48000,
+      "audioChannels": 1
+    },
+    {
+      "assetVersionId": "6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
+      "sourceNodeId": "node-image",
+      "alias": "image",
+      "mediaKind": "image",
+      "isCurrent": true,
+      "mediaPath": "C:\\隔离测试\\透明叠画.png",
+      "durationPts": null,
+      "timeBase": null,
+      "width": 1024,
+      "height": 768,
+      "hasAudio": false
+    }
+  ],
+  "unavailable": [
+    {
+      "assetVersionId": "ffa63583dfa6706b87d284b86b0d693a161e4840aad2c5cf6b5d27c3b9621f7d",
+      "sourceNodeId": "node-missing",
+      "alias": "missing",
+      "mediaKind": "audio",
+      "isCurrent": true,
+      "reason": "media_file_missing"
+    }
+  ]
+}
