@@ -26,6 +26,9 @@ def main():
     canvas_seg = fixtures / "canvas" / "segment-canvas.json"
     canvas_free = fixtures / "canvas" / "free-canvas.json"
     media = fixtures / "media" / "p0_1080p24_longgop.mp4"
+    if not media.exists():
+        # This case tests byte-preserving collect/relink, independent of GOP.
+        media = here.parents[2] / "prototype/media/lake.mp4"
     with tempfile.TemporaryDirectory(prefix="montaduo-p2-") as raw:
         root = Path(raw)
         proj = root / "proj"

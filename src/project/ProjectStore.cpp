@@ -272,9 +272,22 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         // SQLite produces a consistent standalone copy, including committed WAL data.
         auto backup = prepare(store.db_.get(), "VACUUM INTO ?");
         const auto suffix = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-        bindText(backup.get(), 1, pathToUtf8(directory / ("pre-v4-" + suffix + ".montaduo")));
+        const auto safePath=pathToUtf8(directory / ("pre-v4-" + suffix + ".montaduo"));
+        bindText(backup.get(),1,safePath);
         check(sqlite3_step(backup.get()), store.db_.get(), "backup before schema migration");
         backup.reset();
+        {
+            sqlite3* raw=nullptr;
+            const int opened=sqlite3_open_v2(safePath.c_str(),&raw,SQLITE_OPEN_READONLY,nullptr);
+            DbPtr copy(raw);
+            if (opened!=SQLITE_OK) throw std::runtime_error("无法重开升级备份，请检查磁盘和目录权限");
+            auto integrity=prepare(raw,"PRAGMA quick_check");
+            auto identity=prepare(raw,"SELECT project_id,schema_version FROM project LIMIT 1");
+            if (sqlite3_step(integrity.get())!=SQLITE_ROW || columnText(integrity.get(),0)!="ok" ||
+                sqlite3_step(identity.get())!=SQLITE_ROW || columnText(identity.get(),0)!=store.projectId_ ||
+                sqlite3_column_int(identity.get(),1)!=version)
+                throw std::runtime_error("升级备份校验未通过，原工程未升级");
+        }
         Transaction migrateTx(store.db_.get());
         // Re-apply additive IF NOT EXISTS statements for the current schema.
         check(sqlite3_exec(store.db_.get(), std::string(kSchemaSql).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
@@ -293,12 +306,14 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         auto bump2 = prepare(store.db_.get(), "UPDATE schema_version SET version=?");
         bindInt64(bump2.get(), 1, kSchemaVersion);
         check(sqlite3_step(bump2.get()), store.db_.get(), "bump schema_version");
+        ensureBin(store.db_.get());
+        loadHistory(store.db_.get(), store.undo_, store.redo_);
         migrateTx.commit();
     } else {
         montaduo::application::ensureRoughCutSchema(store.db_.get());
+        ensureBin(store.db_.get());
+        loadHistory(store.db_.get(), store.undo_, store.redo_);
     }
-    ensureBin(store.db_.get());
-    loadHistory(store.db_.get(), store.undo_, store.redo_);
     return store;
 }
 
@@ -520,6 +535,13 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
     bindText(upd.get(), 7, seq.colorSpace);
     bindText(upd.get(), 8, seq.sequenceId);
     check(sqlite3_step(upd.get()), db, "update sequence");
+    // The transport and subtitle readers use the project clock. Change both
+    // clocks in the same transaction, including when undo restores a snapshot.
+    auto clock=prepare(db,"UPDATE project SET frame_rate_num=?1,frame_rate_den=?2 "
+                          "WHERE (frame_rate_num<>?1 OR frame_rate_den<>?2) AND (SELECT COUNT(*) FROM sequence)=1");
+    bindInt64(clock.get(),1,seq.frameRate.num);
+    bindInt64(clock.get(),2,seq.frameRate.den);
+    check(sqlite3_step(clock.get()),db,"update project clock");
 }
 
 std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before,const Sequence& after) const {
@@ -631,7 +653,8 @@ void ProjectStore::saveRateCopy(const std::filesystem::path& destination,Rationa
         {
             auto checkCopy=ProjectStore::open(stage);
             auto checkSeq=checkCopy.loadSequence(checkCopy.sequenceIds().front());
-            if (checkSeq.revision!=expectedRevision+1 || checkSeq.frameRate!=rate.reduced())
+            if (checkSeq.revision!=expectedRevision+1 || checkSeq.frameRate!=rate.reduced() ||
+                checkCopy.frameRateNum()!=checkSeq.frameRate.num || checkCopy.frameRateDen()!=checkSeq.frameRate.den)
                 throw std::runtime_error("副本重开校验未通过");
         }
         if (fs::exists(destination)) throw std::runtime_error("目标已存在，请另选目录");

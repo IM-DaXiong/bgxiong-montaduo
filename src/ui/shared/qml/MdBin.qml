@@ -305,6 +305,7 @@ Rectangle {
         // List view
         ListView {
             id: listView
+            cacheBuffer:0
             objectName: "binList"
             visible: root.viewMode !== "card"
             Layout.fillWidth: true
@@ -338,8 +339,18 @@ Rectangle {
                             id: thumb
                             readonly property string key: row.assetId
                             source: modelData.thumbUrl || ""
-                            Component.onCompleted: backend.requestThumb(key,true)
-                            Component.onDestruction: if (backend) backend.requestThumb(key,false)
+                            readonly property string wanted: listView.visible && row.y+row.height>listView.contentY &&
+                                row.y<listView.contentY+listView.height ? key : ""
+                            property string requested:""
+                            function updateDemand() {
+                                if (wanted===requested || !backend) return
+                                if (requested) backend.requestThumb(requested,false)
+                                requested=wanted
+                                if (requested) backend.requestThumb(requested,true)
+                            }
+                            Component.onCompleted:updateDemand()
+                            onWantedChanged:updateDemand()
+                            Component.onDestruction:if (backend && requested) backend.requestThumb(requested,false)
                             Connections {
                                 target: backend
                                 function onThumbReady(id,url) { if (id===thumb.key) thumb.source=url }
@@ -408,6 +419,7 @@ Rectangle {
         // Card view
         GridView {
             id: cardView
+            cacheBuffer:0
             objectName: "binCards"
             visible: root.viewMode === "card"
             Layout.fillWidth: true
@@ -448,8 +460,18 @@ Rectangle {
                             id: thumb
                             readonly property string key: card.assetId
                             source: modelData.thumbUrl || ""
-                            Component.onCompleted: backend.requestThumb(key,true)
-                            Component.onDestruction: if (backend) backend.requestThumb(key,false)
+                            readonly property string wanted: cardView.visible && card.y+card.height>cardView.contentY &&
+                                card.y<cardView.contentY+cardView.height ? key : ""
+                            property string requested:""
+                            function updateDemand() {
+                                if (wanted===requested || !backend) return
+                                if (requested) backend.requestThumb(requested,false)
+                                requested=wanted
+                                if (requested) backend.requestThumb(requested,true)
+                            }
+                            Component.onCompleted:updateDemand()
+                            onWantedChanged:updateDemand()
+                            Component.onDestruction:if (backend && requested) backend.requestThumb(requested,false)
                             Connections {
                                 target: backend
                                 function onThumbReady(id,url) { if (id===thumb.key) thumb.source=url }

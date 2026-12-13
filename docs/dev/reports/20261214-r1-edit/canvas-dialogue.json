@@ -1,0 +1,18 @@
+{
+  "name": "dialogue",
+  "seconds": 180,
+  "frames": 4320,
+  "size": [
+    960,
+    540
+  ],
+  "elapsed": 60.438,
+  "cli": "bb9c656b5cfaf1346303e99171b21a4d63f337f8eda6d74353be6cceb89c786d",
+  "sha256": "38a46e56baae984d07c1de8ea16c9ac99ec9ac49ff5e6d8483b69962d23fe6be",
+  "audioDuration": "180.010667",
+  "streams": 2,
+  "entry": "canvas-snapshot",
+  "app": "a8f678dd6429f69b3d79aee65cc05f3d5b77bf4b979d654a079bed71bc7635ac",
+  "versions": 3,
+  "packageVerified": true
+}

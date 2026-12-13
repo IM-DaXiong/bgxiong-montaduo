@@ -9,14 +9,18 @@ from test_p1_resilience import run, batch, write_json, lock_op
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     project = root / "project"
-    original = root / "对白.wav"
+    pool = root / "模拟共享盘" / ("素材目录"*10) / ("拍摄备份"*10)
+    pool.mkdir(parents=True)
+    original = pool / "对白.wav"
     with wave.open(str(original), "wb") as w:
         w.setparams((1,2,48000,0,"NONE",""))
         w.writeframes(b"\x00\x01"*4800)
     data = original.read_bytes()
     run(["create",str(project),"history","History"])
     run(["import-asset",str(project),"av","dialogue",str(original),json.dumps({"isCurrent":True})])
-    original.unlink()
+    (root/"模拟共享盘").rename(root/"已断开")
+    assert not original.exists()
+    assert run(["open",str(project)])[1]["ok"]
     folder = root / "重连候选"
     folder.mkdir()
     (folder / original.name).write_bytes(data[:-1]+b"\x02")

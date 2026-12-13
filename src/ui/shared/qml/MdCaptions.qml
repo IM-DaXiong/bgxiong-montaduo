@@ -11,6 +11,18 @@ MdDialog {
     property int selected: -1
     property int baseRevision: -1
     property string notice: ""
+    onAboutToHide:if (backend.recognizing) backend.cancelRecognition()
+    Connections {
+        target:backend
+        function onCaptionDraft(cues,message) {
+            if (!dlg.visible) return
+            dlg.notice=message
+            if (!cues) return
+            let start=dlg.rows.length
+            dlg.rows=dlg.rows.concat(JSON.parse(cues))
+            dlg.jump(start)
+        }
+    }
     readonly property var cue: rows[selected]
     readonly property color ink: backend.displaySkin.text
     function editCue(i) {
@@ -230,9 +242,18 @@ MdDialog {
         }
         RowLayout {
             LabelText { Layout.fillWidth:true; elide:Text.ElideRight; text:dlg.warning || dlg.notice }
+            MdButton {
+                text:backend.recognizing?"停止等待":"识别所选片段"
+                enabled:backend.recognizing || !!lang.text.trim()
+                onClicked:{
+                    if (backend.recognizing) {backend.cancelRecognition();dlg.notice="已停止等待，服务端任务可能仍在运行";return}
+                    dlg.notice=backend.recognizeClip(lang.text.trim())?"正在转写":backend.statusText
+                }
+            }
             MdButton { text:"取消"; onClicked:dlg.close() }
             MdButton {
                 text:"确定"
+                enabled:!backend.recognizing
                 onClicked: {
                     if (backend.saveCaptions(JSON.stringify(dlg.rows),dlg.baseRevision)) dlg.close()
                     else dlg.notice=backend.statusText

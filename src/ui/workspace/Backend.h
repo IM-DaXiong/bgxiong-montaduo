@@ -26,6 +26,7 @@
 
 class Backend : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool recognizing READ recognizing NOTIFY recognizingChanged)
     Q_PROPERTY(QString voiceState READ voiceState NOTIFY voiceChanged)
     Q_PROPERTY(bool processingClip READ processingClip NOTIFY processingClipChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
@@ -82,7 +83,7 @@ class Backend : public QObject {
     Q_PROPERTY(qint64 agentRunRevision READ agentRunRevision NOTIFY agentRunChanged)
 public:
     explicit Backend(QObject* parent = nullptr);
-    ~Backend() override { releaseInput(); if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
+    ~Backend() override { cancelRecognition(); releaseInput(); if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
     QString voiceState() const {return voiceLabel_;}
     Q_INVOKABLE QStringList voiceDevices() const;
     Q_INVOKABLE bool beginVoice(const QString& name,int count,int delay,bool retake);
@@ -187,6 +188,9 @@ public:
     QImage trimImage(bool right) const {return trimImages_[right];}
 
     Q_INVOKABLE bool moveSelected(int toBegin, const QString& toTrackId);
+    Q_INVOKABLE QVariantMap previewRangeEdit(const QString& action);
+    Q_INVOKABLE bool applyRangeEdit();
+    Q_INVOKABLE void cancelRangeEdit() {rangeOps_.clear();}
     Q_INVOKABLE bool insertFromMarks();
     Q_INVOKABLE bool insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId = {});
     Q_INVOKABLE bool overwriteFromMarks();
@@ -247,6 +251,9 @@ public:
     Q_INVOKABLE QString agentHandoffText() const;
     Q_INVOKABLE QString captionData() const;
     Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision);
+    bool recognizing() const {return bool(recognition_);}
+    Q_INVOKABLE bool recognizeClip(const QString& language);
+    Q_INVOKABLE void cancelRecognition() {if (recognition_) recognition_->store(true);}
     Q_INVOKABLE QString importCaptions(const QString& path = {});
     Q_INVOKABLE bool exportCaptions(const QString& json,const QString& format,const QString& path = {});
     Q_INVOKABLE bool exportProjectPrompt();
@@ -320,6 +327,8 @@ signals:
     void framesChanged();
     void skinChanged();
     void trimChanged();
+    void recognizingChanged();
+    void captionDraft(QString cues,QString notice);
     void voiceChanged();
     void processingClipChanged();
     void importingChanged();
@@ -354,8 +363,10 @@ private:
                                            bool atPlayhead = false) const;
     montaduo::SourceTime sourceAtFrame(const montaduo::SourceTime& start, int64_t frames, const montaduo::Rational& rate) const;
     montaduo::SourceTime sourceFromFrames(int64_t frames, const montaduo::Rational& rate) const;
-    bool placeFromMarks(bool overwrite,bool push=false);
-    bool extractTimeline(bool gap);
+    bool placeFromMarks(bool overwrite,bool push=false,bool preview=false);
+    bool extractTimeline(bool gap,bool preview=false);
+    std::vector<montaduo::Command> rangeOps_;
+    int64_t rangeRevision_=-1;
     std::string newClipId(const std::string& prefix) const;
     void readCanvasReply();
     void acceptCanvasSnapshot(const QJsonObject& snapshot);
@@ -392,6 +403,7 @@ private:
     QTemporaryDir canvasScratch_;
     std::shared_ptr<montaduo::application::Session> session_;
     AgentRunMonitor agentMonitor_;
+    std::shared_ptr<std::atomic_bool> recognition_;
     void releaseInput();
     void voiceTick();
     bool pumpVoice();

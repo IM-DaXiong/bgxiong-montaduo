@@ -45,6 +45,39 @@ Rectangle {
         }
     }
     MdDialog {
+        id: rangeDraft
+        objectName:"rangeDraft"
+        parent:Overlay.overlay
+        anchors.centerIn:parent
+        property var report:({})
+        function present(action,label) {
+            report=backend.previewRangeEdit(action)
+            if (report.range) {heading=label+"  "+report.range+" · "+report.frames+" 帧";open()}
+        }
+        onClosed:backend.cancelRangeEdit()
+        contentItem: ColumnLayout {
+            ListView {
+                Layout.preferredHeight:Math.min(265,count*26)
+                Layout.fillWidth:true
+                model:rangeDraft.report.changes||[]
+                clip:true
+                ScrollBar.vertical:ScrollBar {}
+                delegate:Text {
+                    required property string modelData
+                    text:modelData
+                    textFormat:Text.PlainText
+                    height:26
+                    color:backend.displaySkin.text
+                }
+            }
+            RowLayout {
+                Layout.alignment:Qt.AlignRight
+                MdButton {text:"取消";onClicked:rangeDraft.close()}
+                MdButton {text:"应用";onClicked:{backend.applyRangeEdit();rangeDraft.close()}}
+            }
+        }
+    }
+    MdDialog {
         id: roll
         objectName:"rollDialog"
         heading:"滚动修剪"
@@ -1124,9 +1157,9 @@ Rectangle {
                                 MenuItem { text: "解组   Ctrl+Shift+G"; onTriggered: backend.invokeAction("edit.ungroup") }
                                 MenuItem { text: "重新关联   Ctrl+Shift+U"; onTriggered: backend.invokeAction("edit.relink") }
 
-                                MenuItem { text: "推移插入   Shift+E"; onTriggered: backend.invokeAction("edit.push") }
-                                MenuItem { text: "提取选区   Ctrl+Shift+X"; onTriggered: backend.invokeAction("edit.extract") }
-                                MenuItem { text: "删除空隙   Alt+G"; onTriggered: backend.invokeAction("edit.closeGap") }
+                                MenuItem { text: "推移插入   Shift+E"; onTriggered: rangeDraft.present("push","推移插入") }
+                                MenuItem { text: "提取选区   Ctrl+Shift+X"; onTriggered: rangeDraft.present("extract","提取选区") }
+                                MenuItem { text: "删除空隙   Alt+G"; onTriggered: rangeDraft.present("gap","删除空隙") }
                             }
                         }
                         MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 Ctrl+B"; onClicked: backend.invokeAction("edit.split") }

@@ -1,4 +1,5 @@
 #include "Backend.h"
+#include "CaptionAsr.h"
 #include <QDir>
 #include <QUuid>
 #include <QSettings>
@@ -2041,6 +2042,44 @@ int main(int argc, char* argv[]) {
         if (clips.isEmpty() || clips.first().toObject()["timeline"].toObject()["end"].toInt()!=241) return 192;
         return 0;
     }
+    if (arguments.contains("--self-test-asr-offline")) {
+        QTemporaryDir tmp;
+        if (!tmp.isValid()) return 297;
+        qputenv("BGXIONG_BRIDGE_REGISTRY_DIR",tmp.path().toUtf8());
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!backend.createProject(tmp.filePath("test"),"asr","Test",320,180,24,1) ||
+            !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 298;
+        backend.selectClip(QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["videoTracks"].toArray()
+            .first().toObject()["clips"].toArray().first().toObject()["clipId"].toString());
+        QString status;
+        QObject::connect(&backend,&Backend::captionDraft,&app,[&](QString,QString text){status=text;});
+        auto wait=[&]{
+            QElapsedTimer t;t.start();
+            while (backend.recognizing() && t.elapsed()<20000) {app.processEvents();QThread::msleep(10);}
+        };
+        auto rev=backend.revision();
+        if (!backend.recognizeClip("zh")) return 299;
+        backend.cancelRecognition();wait();
+        if (!status.isEmpty() || !backend.recognizeClip("zh")) return 300;
+        wait();
+        std::cout<<status.toStdString()<<std::endl;
+        if (backend.recognizing() || !status.contains("比格熊") || backend.revision()!=rev || backend.captionData()!="[]") return 301;
+        return 0;
+    }
+    if (arguments.contains("--self-test-asr")) {
+        const auto at=arguments.indexOf("--self-test-asr");
+        if (arguments.size()!=at+4) return 292;
+        QTemporaryDir tmp;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"asr","Test",320,180,24,1)) return 293;
+        std::atomic_bool cancel{false};
+        auto err=montaduo::captions::run(arguments.at(at+1),{arguments.at(at+2)},"ffmpeg",arguments.last(),1.,2.,"en",tmp,cancel);
+        if (!err.isEmpty()) {std::cout<<err.toStdString();return 294;}
+        auto cues=QJsonDocument::fromJson(backend.importCaptions(tmp.filePath("output/clip.wav.srt")).toUtf8()).array();
+        if (cues.size()!=1 || cues.first().toObject()["end"].toInt()!=36 || backend.captionData()!="[]") return 295;
+        std::cout<<"PASS isolated ASR RPC, two-second extraction and unsaved draft"<<std::endl;
+        return 0;
+    }
     if (arguments.contains("--self-test-rate-copy")) {
         QTemporaryDir tmp;
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
@@ -2063,7 +2102,12 @@ int main(int argc, char* argv[]) {
         if (seq.frameRate.num!=30 || seq.videoTracks.front().clips[0].timeline.end!=60 ||
             seq.audioTracks.front().clips[1].timeline.begin!=60 || seq.markers.at(0).frame!=60 ||
             seq.captions.at(0).end!=60 || source.currentRevision()!=rev || copy.currentRevision()!=rev+1) return 289;
-        if (!copy.undo("","old").ok || read().frameRate.num!=24 || !copy.redo("","new").ok || read().frameRate.num!=30) return 290;
+        if (source.frameRateNum()!=24 || copy.frameRateNum()!=30 || !copy.undo("","old").ok ||
+            read().frameRate.num!=24 || copy.frameRateNum()!=24 || !copy.redo("","new").ok ||
+            read().frameRate.num!=30 || copy.frameRateNum()!=30) return 290;
+        source.saveRateCopy(dir/"ntsc",{30000,1001},rev);
+        auto ntsc=Store::open(dir/"ntsc");
+        if (ntsc.frameRateNum()!=30000 || ntsc.frameRateDen()!=1001) return 296;
         std::cout<<"PASS 24->30, linked cut, caption, marker, undo/redo, stale copy and original"<<std::endl;
         return 0;
     }
@@ -2379,6 +2423,14 @@ int main(int argc, char* argv[]) {
         backend.setPlayhead(89);
         if (!backend.markProgram(true) || backend.programIn()!=60 || backend.programOut()!=90
             || backend.markIn()!=10 || backend.markOut()!=20) return 145;
+        const auto stable=backend.revision();
+        auto draft=backend.previewRangeEdit("extract");
+        if (draft["frames"].toInt()!=30 || draft["changes"].toStringList().isEmpty() ||
+            backend.revision()!=stable) return 302;
+        backend.cancelRangeEdit();
+        if (backend.applyRangeEdit() || backend.previewRangeEdit("push").isEmpty() ||
+            backend.revision()!=stable) return 303;
+        backend.cancelRangeEdit();
         backend.monitorOptions(true,2,0,true);
         backend.togglePlay();
         wait(1500);

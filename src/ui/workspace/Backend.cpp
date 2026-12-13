@@ -1,4 +1,5 @@
 #include "Backend.h"
+#include "CaptionAsr.h"
 #include "CanvasSyncCache.h"
 #include <nlohmann/json.hpp>
 #include "application/ProgramUpdate.h"
@@ -561,8 +562,10 @@ static bool isCanvasProjectId(const QString& id) {
 }
 
 void Backend::activateProject(std::shared_ptr<montaduo::application::Session> next) {
+    cancelRecognition();
     endVoice(false);
     priorVoice_.clear();
+    cancelRangeEdit();
     cancelProcessing();
     QString clipId;
     QString assetId;
@@ -1811,7 +1814,57 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
     return commitOps(std::move(ops), "Move", &seq);
 }
 
-bool Backend::extractTimeline(bool gap) {
+QVariantMap Backend::previewRangeEdit(const QString& action) {
+    cancelRangeEdit();
+    if (!session_ || (action!="push" && action!="extract" && action!="gap")) return {};
+    pause();
+    if (!(action=="push"?placeFromMarks(false,true,true):extractTimeline(action=="gap",true))) return {};
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    montaduo::EditBatch batch;
+    batch.sequenceId=seq.sequenceId;
+    batch.projectId=session_->projectId();
+    batch.expectedRevision=rangeRevision_;
+    batch.requestId=newClipId("range-preview");
+    batch.operations=rangeOps_;
+    const auto result=store.preview(batch);
+    if (!result.ok || seq.revision!=rangeRevision_) {
+        cancelRangeEdit();
+        refresh("无法应用，请检查锁轨、源余量和工程修订");
+        return {};
+    }
+    auto draft=montaduo::applyBatch(seq,rangeOps_);
+    if (!draft.ok) {cancelRangeEdit();return {};}
+    auto span=[](const auto& range) {return QString("[%1, %2)").arg(range.begin).arg(range.end);};
+    const auto& op=std::get<montaduo::SpliceRange>(rangeOps_.front());
+    QStringList lines;
+    for (const auto* group:{&seq.videoTracks,&seq.audioTracks}) for (const auto& track:*group) {
+        const auto label=QString::fromStdString(track.trackId)+"   ";
+        const auto* after=montaduo::findTrack(draft.sequence,track.trackId);
+        for (const auto& clip:track.clips) {
+            auto* changed=montaduo::findClip(draft.sequence,clip.clipId);
+            if (changed && changed->timeline==clip.timeline) continue;
+            lines<<label+span(clip.timeline)+"  →  "+(changed?span(changed->timeline):"移除");
+        }
+        for (const auto& clip:after->clips) if (!montaduo::findClip(seq,clip.clipId))
+            lines<<label+"新增  "+span(clip.timeline);
+    }
+    return {{"range",span(op.timeline)},{"frames",int(op.timeline.duration())},{"changes",lines}};
+}
+
+bool Backend::applyRangeEdit() {
+    if (!session_ || rangeOps_.empty()) return false;
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    if (seq.revision!=rangeRevision_) {cancelRangeEdit();refresh("工程已变更，请重新预演");return false;}
+    const auto range=std::get<montaduo::SpliceRange>(rangeOps_.front());
+    auto ops=std::move(rangeOps_);cancelRangeEdit();
+    if (!commitOps(std::move(ops),range.openSpace?"推移插入":range.gapsOnly?"删除空隙":"提取选区",&seq)) return false;
+    if (!range.openSpace) {clearProgramMarks();setPlayhead(int(range.timeline.begin));}
+    return true;
+}
+
+bool Backend::extractTimeline(bool gap,bool preview) {
     if (!session_) return false;
     auto seq=session_->store().loadSequence(session_->store().sequenceIds().front());
     montaduo::HalfOpenRange range{programIn_,programOut_};
@@ -1826,6 +1879,11 @@ bool Backend::extractTimeline(bool gap) {
         if (range.end==INT32_MAX) { refresh(QStringLiteral("后方没有片段")); return false; }
     } else if (range.end<=range.begin) { refresh(QStringLiteral("请先在时间线设置入出点")); return false; }
     pause();
+    if (preview) {
+        rangeOps_={montaduo::SpliceRange{range,{},newClipId("cut"),false,gap}};
+        rangeRevision_=seq.revision;
+        return true;
+    }
     if (!commitOps({montaduo::SpliceRange{range,{},newClipId("cut"),false,gap}},
                    gap?QStringLiteral("删除空隙"):QStringLiteral("提取选区"),&seq)) return false;
     clearProgramMarks();
@@ -1833,7 +1891,7 @@ bool Backend::extractTimeline(bool gap) {
     return true;
 }
 
-bool Backend::placeFromMarks(bool overwrite,bool push) {
+bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
     if (variable_ && pts_.empty()) {
         refresh(QStringLiteral("等待素材画面索引完成后重试"));
         return false;
@@ -1889,6 +1947,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push) {
         }
         ops.emplace_back(montaduo::InsertClip{dest->trackId,clipId,assetId,timeline,srcStart,srcEnd,group});
         pause();
+        if (preview) {rangeOps_=std::move(ops);rangeRevision_=seq.revision;return true;}
         return commitOps(std::move(ops),QStringLiteral("推移插入"),&seq);
     }
     if (!overwrite && asset && asset->kind == montaduo::project::MediaKind::Video && asset->hasAudio) {
@@ -5364,6 +5423,72 @@ bool Backend::saveCaptions(const QString& json,int expectedRevision) {
         std::stable_sort(cues.begin(),cues.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
         return commitOps({montaduo::SetCaptions{std::move(cues)}},"编辑字幕");
     } catch (...) { refresh("请检查字幕文字、时间和样式");return false; }
+}
+
+bool Backend::recognizeClip(const QString& language) {
+    if (!session_ || recognition_ || language.trimmed().isEmpty()) return false;
+    auto owner=session_;
+    auto& store=owner->store();
+    const auto seq=store.loadSequence(store.sequenceIds().front());
+    const auto* selected=montaduo::findClip(seq,selectedClipId_.toStdString());
+    if (!selected) {refresh("请先在时间线上选择一段带声素材");return false;}
+    auto rec=store.getAsset(selected->assetVersionId);
+    if (!rec || !rec->originalPath || !rec->hasAudio) {refresh("请选择已连接且有声音的片段");return false;}
+    auto service=qEnvironmentVariable("MONTADUO_ANY2TEXT");
+    if (service.isEmpty()) {
+        auto name=QStringLiteral("bgxiong-any2text");
+#ifdef Q_OS_WIN
+        name+=".exe";
+#endif
+        for (const auto& relative:QStringList{name,"../"+name,"../any2text/"+name}) {
+            const auto info=QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(relative));
+            if (info.isFile()) {service=info.absoluteFilePath();break;}
+        }
+    }
+    auto ff=QStandardPaths::findExecutable("ffmpeg");
+    if (ff.isEmpty() || !QFileInfo(service).isAbsolute() || !QFileInfo(service).isExecutable()) {
+        refresh("请安装 Any2Text 和 FFmpeg，或导入已有字幕");return false;
+    }
+    const auto clip=*selected;
+    const auto rev=seq.revision;
+    const auto fps=seq.frameRate;
+    auto stage=std::make_shared<QTemporaryDir>();
+    auto token=recognition_=std::make_shared<std::atomic_bool>(false);
+    emit recognizingChanged();
+    auto* job=new QFutureWatcher<QString>(this);
+    connect(job,&QFutureWatcher<QString>::finished,this,[=,this] {
+        const auto error=job->result();job->deleteLater();
+        recognition_.reset();emit recognizingChanged();
+        if (*token || owner!=session_) return;
+        if (!error.isEmpty()) {emit captionDraft({},error);return;}
+        if (revision()!=rev) {emit captionDraft({},"工程有新编辑，请重新选择片段");return;}
+        const auto data=importCaptions(stage->filePath("output/clip.wav.srt"));
+        if (data.isEmpty()) {emit captionDraft({},statusText());return;}
+        QJsonArray draft;
+        for (auto item:QJsonDocument::fromJson(data.toUtf8()).array()) {
+            auto cue=item.toObject();
+            const auto a=clip.timeline.begin+cue["begin"].toInteger();
+            const auto b=std::min<int64_t>(clip.timeline.end,clip.timeline.begin+cue["end"].toInteger());
+            if (a>=b) continue;
+            cue["begin"]=qint64(a);cue["end"]=qint64(b);cue["language"]=language;
+            draft.append(cue);
+        }
+        if (draft.isEmpty()) {emit captionDraft({},"没有与片段相交的字幕");return;}
+        emit captionDraft(QString::fromUtf8(QJsonDocument(draft).toJson(QJsonDocument::Compact)),"");
+    });
+    job->setFuture(QtConcurrent::run([=]()->QString {
+        try {
+            if (rec->sha256 && montaduo::project::sha256File(montaduo::pathFromUtf8(*rec->originalPath))!=*rec->sha256)
+                return "素材已改变，请重新链接";
+            const auto& s=clip.sourceStart;
+            const auto& e=clip.sourceEnd;
+            double start=double(s.pts)*s.timeBase.num/s.timeBase.den;
+            double end=double(e.pts)*e.timeBase.num/e.timeBase.den;
+            return montaduo::captions::run(service,{"--mcp"},ff,QString::fromStdString(*rec->originalPath),
+                start,std::min(end-start,double(clip.timeline.duration())*fps.den/fps.num),language,*stage,*token);
+        } catch (...) {return "读取素材失败，请检查原件";}
+    }));
+    return true;
 }
 
 QString Backend::importCaptions(const QString& path) {

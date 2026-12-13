@@ -1,0 +1,18 @@
+{
+  "name": "portrait",
+  "seconds": 60,
+  "frames": 1440,
+  "size": [
+    540,
+    960
+  ],
+  "elapsed": 25.672,
+  "cli": "bb9c656b5cfaf1346303e99171b21a4d63f337f8eda6d74353be6cceb89c786d",
+  "sha256": "5c2ee55ea692fd2ba45a78de13f74dcef2669e9ac616c9e5aaca1e0a1743b227",
+  "audioDuration": "60.010667",
+  "streams": 2,
+  "entry": "canvas-snapshot",
+  "app": "a8f678dd6429f69b3d79aee65cc05f3d5b77bf4b979d654a079bed71bc7635ac",
+  "versions": 3,
+  "packageVerified": true
+}
