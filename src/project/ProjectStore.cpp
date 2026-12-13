@@ -85,6 +85,13 @@ static void ensureBin(sqlite3* db) {
         CREATE INDEX IF NOT EXISTS ix_generation_asset ON generation(asset_version_id);
         CREATE INDEX IF NOT EXISTS ix_token_asset ON short_token(asset_version_id);
         CREATE INDEX IF NOT EXISTS ix_clip_asset ON clip(asset_version_id);
+        CREATE TABLE IF NOT EXISTS track_state (
+           track_id TEXT PRIMARY KEY REFERENCES track(track_id) ON DELETE CASCADE,
+           name TEXT NOT NULL,hidden INTEGER NOT NULL,solo INTEGER NOT NULL,target INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS clip_group (
+           clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, group_id TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS bin_state (
             id TEXT PRIMARY KEY REFERENCES asset_version(asset_version_id) ON DELETE CASCADE,
             folder TEXT NOT NULL DEFAULT '', favorite INTEGER NOT NULL DEFAULT 0,
@@ -336,7 +343,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     seq.revision = sqlite3_column_int64(rev.get(), 0);
 
     auto tracks = prepare(db,
-                          "SELECT track_id,kind,track_index,locked,muted,gain_db FROM track WHERE sequence_id=? "
+                          "SELECT track_id,kind,track_index,locked,muted,gain_db,name,hidden,solo,target FROM track LEFT JOIN track_state USING(track_id) WHERE sequence_id=? "
                           "ORDER BY kind, track_index");
     bindText(tracks.get(), 1, sequenceId);
     while (sqlite3_step(tracks.get()) == SQLITE_ROW) {
@@ -346,11 +353,15 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
         t.index = sqlite3_column_int(tracks.get(), 2);
         t.locked = sqlite3_column_int(tracks.get(), 3) != 0;
         t.muted = sqlite3_column_int(tracks.get(), 4) != 0;
+        t.name=columnText(tracks.get(),6);
+        t.hidden=sqlite3_column_int(tracks.get(),7)!=0;
+        t.solo=sqlite3_column_int(tracks.get(),8)!=0;
+        t.target=sqlite3_column_int(tracks.get(),9)!=0;
         t.gainDb = sqlite3_column_double(tracks.get(), 5);
         auto clips = prepare(db,
                              "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
                              "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
-                             "clip_muted,link_group_id,enabled,picture_only FROM clip WHERE track_id=? ORDER BY timeline_begin");
+                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
         bindText(clips.get(), 1, t.trackId);
         while (sqlite3_step(clips.get()) == SQLITE_ROW) {
             Clip c;
@@ -372,6 +383,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
             c.audio.muted = sqlite3_column_int(clips.get(), 15) != 0;
             if (sqlite3_column_type(clips.get(), 16) != SQLITE_NULL) c.linkGroupId = columnText(clips.get(), 16);
             c.pictureOnly = sqlite3_column_int(clips.get(), 18) != 0;
+            if (sqlite3_column_type(clips.get(),19)!=SQLITE_NULL) c.groupId=columnText(clips.get(),19);
             c.enabled = sqlite3_column_int(clips.get(), 17) != 0;
             t.clips.push_back(std::move(c));
         }
@@ -395,6 +407,8 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
                            "INSERT INTO clip(clip_id,track_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,"
                            "source_end_pts,source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,"
                            "fade_in,fade_out,clip_muted,link_group_id,enabled,picture_only) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    auto trackState=prepare(db,"INSERT INTO track_state(track_id,name,hidden,solo,target) VALUES(?,?,?,?,?)");
+    auto group=prepare(db,"INSERT INTO clip_group(clip_id,group_id) VALUES(?,?)");
     auto writeTrack = [&](const Track& t) {
         sqlite3_reset(insTrack.get());
         sqlite3_clear_bindings(insTrack.get());
@@ -406,6 +420,13 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
         bindInt64(insTrack.get(), 6, t.muted ? 1 : 0);
         bindDouble(insTrack.get(), 7, t.gainDb);
         check(sqlite3_step(insTrack.get()), db, "insert track");
+        sqlite3_reset(trackState.get());
+        bindText(trackState.get(),1,t.trackId);
+        bindText(trackState.get(),2,t.name);
+        bindInt64(trackState.get(),3,t.hidden);
+        bindInt64(trackState.get(),4,t.solo);
+        bindInt64(trackState.get(),5,t.target);
+        check(sqlite3_step(trackState.get()),db,"track state");
         for (const auto& c : t.clips) {
             sqlite3_reset(insClip.get());
             sqlite3_clear_bindings(insClip.get());
@@ -430,6 +451,12 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
             bindInt64(insClip.get(), 20, c.pictureOnly ? 1 : 0);
             bindInt64(insClip.get(), 19, c.enabled ? 1 : 0);
             check(sqlite3_step(insClip.get()), db, "insert clip");
+            if (c.groupId) {
+                sqlite3_reset(group.get());
+                bindText(group.get(),1,c.clipId);
+                bindText(group.get(),2,*c.groupId);
+                check(sqlite3_step(group.get()),db,"insert clip group");
+            }
         }
     };
     for (const auto& t : seq.videoTracks) writeTrack(t);

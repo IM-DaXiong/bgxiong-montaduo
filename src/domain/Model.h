@@ -38,6 +38,7 @@ struct Clip {
     std::optional<Id> linkGroupId;
     bool enabled{true};
     bool pictureOnly{false};
+    std::optional<Id> groupId;
     friend bool operator==(const Clip&, const Clip&) = default;
 };
 
@@ -49,6 +50,8 @@ struct Track {
     bool muted{false};
     double gainDb{0.0};
     std::vector<Clip> clips;
+    std::string name;
+    bool hidden{},solo{},target{};
     friend bool operator==(const Track&, const Track&) = default;
 };
 

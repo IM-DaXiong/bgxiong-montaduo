@@ -18,6 +18,55 @@ Rectangle {
     property bool snapEnabled: Boolean(backend.layoutValue("timelineSnap", true))
     property int snapGuideFrame: -1
     property var pendingClipEdit: null
+    property var editingTrack: ({})
+    MdDialog {
+        id: trackSettings
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        heading: "轨道 · " + (root.editingTrack.trackId || "")
+        property var row: root.editingTrack
+        function change(op,val) {
+            const id = row.trackId
+            close()
+            backend.editTrack(id,op,String(val))
+        }
+        onOpened: { trackName.text = row.name || row.trackId; saveName.forceActiveFocus() }
+        contentItem: ColumnLayout {
+            spacing: 10
+            RowLayout {
+                TextField {
+                    id: trackName
+                    Layout.fillWidth: true
+                    color: backend.displaySkin.text
+                    background: Rectangle { radius: 4; color: backend.displaySkin.bgSunken }
+                }
+                MdButton { id: saveName; text: "重命名"; onClicked: trackSettings.change("rename",trackName.text) }
+            }
+            RowLayout {
+                MdButton { text: trackSettings.row.target?"取消目标":"设为目标"; onClicked: trackSettings.change("target",trackSettings.row.target?0:1) }
+                MdButton { text: trackSettings.row.solo?"取消独听":"独听"; onClicked: trackSettings.change("solo",trackSettings.row.solo?0:1) }
+                MdButton { visible: trackSettings.row.kind==="video"; text: trackSettings.row.hidden?"显示":"隐藏"; onClicked: trackSettings.change("hidden",trackSettings.row.hidden?0:1) }
+                MdButton { text: trackSettings.row.locked?"解锁":"锁定"; onClicked: { backend.setTrackLocked(trackSettings.row.trackId,!trackSettings.row.locked); trackSettings.close() } }
+            }
+            RowLayout {
+                MdButton { text: "上移"; onClicked: trackSettings.change("up","") }
+                MdButton { text: "下移"; onClicked: trackSettings.change("down","") }
+                MdButton { text: "添加同类轨"; onClicked: { backend.invokeAction(trackSettings.row.kind==="video"?"track.addVideo":"track.addAudio"); trackSettings.close() } }
+                MdButton { text: "删除轨道"; enabled: !trackSettings.row.locked; onClicked: deleteTrack.open() }
+            }
+        }
+    }
+    MdDialog {
+        id: deleteTrack
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        heading: "删除 " + (root.editingTrack.trackId||"") + " 及其中 " + (root.editingTrack.clips||[]).length + " 个片段？"
+        contentItem: RowLayout {
+            Item { Layout.fillWidth: true }
+            MdButton { text: "取消"; onClicked: deleteTrack.close() }
+            MdButton { text: "确定"; onClicked: { deleteTrack.close(); trackSettings.change("remove",root.editingTrack.clips.length) } }
+        }
+    }
     property bool dropFeedbackPresented: false
     readonly property var allTracks: videoTracks.concat(audioTracks)
     readonly property var snapEdges: {
@@ -185,7 +234,7 @@ Rectangle {
             }
             const edit = root.pendingClipEdit
             if (edit.projectId === backend.projectId && edit.revision === backend.revision) {
-                backend.selectClip(edit.clipId)
+                if (backend.selectedClipId !== edit.clipId) backend.selectClip(edit.clipId)
                 if (edit.edge === "move") backend.moveSelected(edit.begin, edit.trackId)
                 else backend.trimSelected(edit.begin, edit.end)
             }
@@ -242,7 +291,10 @@ Rectangle {
             pressFrame = root.frameAt(pressPoint.x)
             hasMoved = false
             dragLabel = backend.assetAlias(gestureClip.assetVersionId)
-            backend.selectClip(gestureClip.clipId)
+            if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier) || !backend.selectedClips.includes(gestureClip.clipId))
+                backend.chooseClip(gestureClip.clipId, !!(mouse.modifiers & Qt.ControlModifier), !!(mouse.modifiers & Qt.ShiftModifier))
+            else if (backend.selectedClipId !== gestureClip.clipId)
+                backend.focusSelectedClip(gestureClip.clipId)
             backend.activateMonitor("program")
         }
         onPositionChanged: function(mouse) {
@@ -313,6 +365,9 @@ Rectangle {
                             anchors.fill: parent
                             hoverEnabled: true
                             property bool grabbing: false
+                            property point start
+                            property bool boxed: false
+                            preventStealing: true
                             readonly property bool nearPlayhead: Math.abs(
                                 mapToItem(body, mouseX, mouseY).x - root.xOf(backend.playhead)) <= 5
                             cursorShape: grabbing ? Qt.ClosedHandCursor : (nearPlayhead ? Qt.OpenHandCursor : Qt.ArrowCursor)
@@ -320,19 +375,45 @@ Rectangle {
                                 backend.scrubMonitor(true, root.frameAt(mapToItem(body, mouse.x, mouse.y).x), dragging)
                             }
                             onPressed: function(mouse) {
+                                boxed = false
+                                start = mapToItem(body,mouse.x,mouse.y)
                                 grabbing = nearPlayhead
                                 if (grabbing) { backend.activateMonitor("program"); seek(mouse, true) }
                             }
-                            onPositionChanged: function(mouse) { if (pressed && grabbing) seek(mouse, true) }
+                            onPositionChanged: function(mouse) {
+                                if (!pressed) return
+                                if (grabbing) { seek(mouse,true); return }
+                                const p = mapToItem(body,mouse.x,mouse.y)
+                                if (!boxed && Math.abs(start.x-p.x)+Math.abs(start.y-p.y)<5) return
+                                boxed = true
+                                marquee.x = Math.min(start.x,p.x)
+                                marquee.y = Math.min(start.y,p.y)
+                                marquee.width = Math.abs(start.x-p.x)
+                                marquee.height = Math.abs(start.y-p.y)
+                                marquee.visible = true
+                            }
                             onReleased: function(mouse) {
+                                if (boxed) {
+                                    marquee.visible = false
+                                    const ids = []
+                                    const bottom = Math.min(body.height,marquee.y+marquee.height)
+                                    for (let y=Math.max(0,marquee.y);y<=bottom;y+=2) {
+                                        const row = root.rowAt(y)
+                                        if (row && !ids.includes(row.modelData.trackId)) ids.push(row.modelData.trackId)
+                                    }
+                                    if (ids.length) backend.selectRange(ids,root.frameAt(marquee.x),root.frameAt(marquee.x+marquee.width)+1,!!(mouse.modifiers & Qt.ControlModifier))
+                                }
                                 if (grabbing) seek(mouse, false)
                                 grabbing = false
                             }
                             onCanceled: {
+                                marquee.visible=false
                                 if (grabbing) backend.scrubMonitor(true, backend.playhead)
                                 grabbing = false
                             }
                             onClicked: function(mouse) {
+                                if (boxed) return
+                                backend.selectClip("")
                                 backend.activateMonitor("program")
                                 seek(mouse, false)
                             }
@@ -352,11 +433,11 @@ Rectangle {
                                     y: 3
                                     width: Math.max(8, (clipRect.clipData.timeline.end - clipRect.clipData.timeline.begin) * root.pixelsPerFrame)
                                     height: trackRow.height - 6
-                                    readonly property bool selected: backend.selectedClipId === clipRect.clipData.clipId
+                                    readonly property bool selected: backend.selectedClips.includes(clipRect.clipData.clipId) || backend.selectedClipId === clipRect.clipData.clipId
                                     readonly property bool audioClip: trackRow.modelData.kind === "audio"
                                     color: selected ? backend.displaySkin.clipSelected : (audioClip ? backend.displaySkin.clipAudio : backend.displaySkin.clipVideo)
                                     border.color: backend.displaySkin.clipBorder
-                                    border.width: backend.selectedClipId === clipRect.clipData.clipId ? 1 : 0
+                                    border.width: selected ? 1 : 0
                                     readonly property int previewWidth: width <= 96 ? 96 : width <= 192 ? 192 : width <= 384 ? 384 : 768
                                     Image {
                                         id: clipPreview
@@ -425,14 +506,16 @@ Rectangle {
                             x: 6
                             color: backend.displaySkin.text
                             font.pixelSize: 11
-                            text: trackRow.modelData.trackId + (trackRow.modelData.muted ? " M" : "") + (trackRow.modelData.locked ? " L" : "")
+                            width: parent.width - 9
+                            elide: Text.ElideRight
+                            text: (trackRow.modelData.target?"▶":"") + (trackRow.modelData.solo?"S ":"") + (trackRow.modelData.hidden?"◌ ":"") + (trackRow.modelData.muted?"M ":"") + (trackRow.modelData.locked?"L ":"") + (trackRow.modelData.name || trackRow.modelData.trackId)
                         }
                         MouseArea {
                             anchors.fill: parent
                             acceptedButtons: Qt.RightButton | Qt.LeftButton
                             onClicked: function(mouse) {
                                 const track = trackRow.modelData
-                                if (mouse.button === Qt.RightButton) backend.setTrackLocked(track.trackId, !track.locked)
+                                if (mouse.button === Qt.RightButton) { root.editingTrack=track; trackSettings.open() }
                                 else backend.setTrackMuted(track.trackId, !track.muted)
                             }
                         }
@@ -531,6 +614,15 @@ Rectangle {
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
+                                MenuItem { text: "全选   Ctrl+A"; onTriggered: backend.invokeAction("edit.selectAll") }
+                                MenuItem { text: "复制   Ctrl+C"; onTriggered: backend.invokeAction("edit.copy") }
+                                MenuItem { text: "剪切   Ctrl+X"; onTriggered: backend.invokeAction("edit.cut") }
+                                MenuItem { text: "粘贴到播放头   Ctrl+V"; onTriggered: backend.invokeAction("edit.paste") }
+                                MenuItem { text: "复制副本   Ctrl+D"; onTriggered: backend.invokeAction("edit.duplicate") }
+                                MenuItem { text: "编组   Ctrl+G"; onTriggered: backend.invokeAction("edit.group") }
+                                MenuItem { text: "解组   Ctrl+Shift+G"; onTriggered: backend.invokeAction("edit.ungroup") }
+                                MenuItem { text: "重新关联   Ctrl+Shift+U"; onTriggered: backend.invokeAction("edit.relink") }
+
                                 MenuItem { text: "推移插入   Shift+E"; onTriggered: backend.invokeAction("edit.push") }
                                 MenuItem { text: "提取选区   Ctrl+Shift+X"; onTriggered: backend.invokeAction("edit.extract") }
                                 MenuItem { text: "删除空隙   Alt+G"; onTriggered: backend.invokeAction("edit.closeGap") }
@@ -601,6 +693,14 @@ Rectangle {
 
         Item {
             id: body
+            Rectangle {
+                id: marquee
+                visible: false
+                z: 200
+                color: backend.displaySkin.accentFill
+                opacity: 0.32
+                border.color: backend.displaySkin.accentInk
+            }
             width: parent.width
             height: Math.max(0, parent.height - timelineHead.height)
             clip: true

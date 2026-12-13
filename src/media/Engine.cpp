@@ -631,6 +631,9 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
     int failed = 0;
     mlt_position playtime = 0;
 
+    bool solo=false;
+    for (const auto* list:{&sequence.videoTracks,&sequence.audioTracks})
+        for (const auto& row:*list) solo|=row.solo;
     auto connectTrack = [&](mlt_playlist list, int index, bool audioOnly) {
         auto* producer = MLT_PLAYLIST_PRODUCER(list);
         playtime = std::max(playtime, mlt_producer_get_playtime(producer));
@@ -751,7 +754,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 }
             }
             const double gain = clip.audio.gainDb + track.gainDb;
-            const bool muted = clip.audio.muted || track.muted;
+            const bool muted = clip.audio.muted || track.muted || (solo && !track.solo);
             if (muted || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
                 auto vol = mlt_filter_new();
                 if (!vol) ++failed;
@@ -794,7 +797,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
     if (mlt_multitrack_connect(multi, background, 0) != 0) ++failed;
     int index = 1;
     for (const auto& track : sequence.videoTracks) {
-        if (!track.clips.empty()) connectTrack(appendClips(track), index++, false);
+        if (!track.clips.empty()) connectTrack(appendClips(track), index++, track.hidden);
     }
     for (const auto& track : sequence.audioTracks) {
         if (!track.clips.empty()) connectTrack(appendClips(track), index++, true);

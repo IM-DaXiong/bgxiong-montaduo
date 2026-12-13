@@ -46,6 +46,7 @@ class Backend : public QObject {
     Q_PROPERTY(int markOut READ markOut NOTIFY marksChanged)
     Q_PROPERTY(int shuttleRate READ shuttleRate NOTIFY playingChanged)
     Q_PROPERTY(QString activeMonitor READ activeMonitor NOTIFY activeMonitorChanged)
+    Q_PROPERTY(QStringList selectedClips READ selectedClips NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedClipId READ selectedClipId NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedMediaKind READ selectedMediaKind NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedAssetId READ selectedAssetId NOTIFY selectionChanged)
@@ -138,6 +139,12 @@ public:
     Q_INVOKABLE void pressJ();
     Q_INVOKABLE void pressK();
     Q_INVOKABLE void pressL();
+    QStringList selectedClips() const { return selectedClips_; }
+    Q_INVOKABLE void focusSelectedClip(const QString& id) {
+        if (selectedClips_.contains(id)) { selectedClipId_=id; emit selectionChanged(); }
+    }
+    Q_INVOKABLE void chooseClip(const QString& id,bool toggle,bool extend);
+    Q_INVOKABLE void selectRange(const QStringList& tracks,int begin,int end,bool additive);
     Q_INVOKABLE void selectClip(const QString& clipId);
     Q_INVOKABLE void selectAsset(const QString& assetVersionId);
     Q_INVOKABLE bool setMarkIn();
@@ -216,6 +223,7 @@ public:
     Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height);
     Q_INVOKABLE bool setClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool setClipGain(double gainDb);
+    Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);
     Q_INVOKABLE bool setTrackLocked(const QString& trackId, bool locked);
     Q_INVOKABLE bool setTrackMuted(const QString& trackId, bool muted);
     Q_INVOKABLE bool seedTestTimeline();
@@ -379,6 +387,9 @@ private:
     int markOut_{0};
     int shuttleRate_{0};
     QString activeMonitor_{"program"};
+    bool selectionEdit(const QString& action,int begin=0,const QString& track={});
+    QStringList selectedClips_;
+    std::vector<montaduo::Clip> clipboard_;
     QString selectedClipId_;
     QString selectedAssetId_;
     bool framesReady_{false};

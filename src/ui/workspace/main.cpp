@@ -2129,6 +2129,23 @@ int main(int argc, char* argv[]) {
         backend.pause();
         backend.clearProgramMarks();
         if (backend.programOut()!=0 || backend.markOut()!=20) return 148;
+        if (!backend.invokeAction("edit.selectAll") || backend.selectedClips().size()<2
+            || !backend.invokeAction("edit.group") || !backend.invokeAction("edit.copy")) return 149;
+        const auto previous=backend.selectedClips();
+        backend.setPlayhead(480);
+        if (!backend.invokeAction("edit.paste") || backend.selectedClips().size()!=previous.size()
+            || previous.contains(backend.selectedClips().first())) return 150;
+        auto copies=backend.selectedClips();
+        backend.chooseClip(copies.first(),false,false);
+        if (backend.selectedClips().size()!=copies.size() || !backend.invokeAction("edit.ungroup")
+            || !backend.invokeAction("edit.cut") || !backend.undo() || !backend.redo()) return 151;
+        backend.selectClip({});
+        if (!backend.editTrack("V1","rename","主镜头") || !backend.editTrack("V1","hidden","1")
+            || !backend.editTrack("A1","solo","1") || !backend.editTrack("A1","target","1")) return 170;
+        const auto trackState=backend.sequenceJson();
+        if (!trackState.contains("主镜头") || !trackState.contains("\"solo\":true")
+            || !trackState.contains("\"hidden\":true") || !trackState.contains("\"target\":true")) return 171;
+        if (!backend.editTrack("V1","hidden","0") || !backend.editTrack("A1","solo","0")) return 172;
         backend.setPlayhead(235);
         backend.togglePlay();
         wait(650);

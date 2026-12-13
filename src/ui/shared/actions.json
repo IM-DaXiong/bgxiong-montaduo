@@ -134,6 +134,54 @@
       "command": "rippleDeleteSelected"
     },
     {
+      "id": "edit.selectAll",
+      "label": "全选",
+      "sequences": ["Ctrl+A"],
+      "command": "selection.selectAll"
+    },
+    {
+      "id": "edit.copy",
+      "label": "复制",
+      "sequences": ["Ctrl+C"],
+      "command": "selection.copy"
+    },
+    {
+      "id": "edit.cut",
+      "label": "剪切",
+      "sequences": ["Ctrl+X"],
+      "command": "selection.cut"
+    },
+    {
+      "id": "edit.paste",
+      "label": "粘贴到播放头",
+      "sequences": ["Ctrl+V"],
+      "command": "selection.paste"
+    },
+    {
+      "id": "edit.duplicate",
+      "label": "复制副本",
+      "sequences": ["Ctrl+D"],
+      "command": "selection.duplicate"
+    },
+    {
+      "id": "edit.group",
+      "label": "编组",
+      "sequences": ["Ctrl+G"],
+      "command": "selection.group"
+    },
+    {
+      "id": "edit.ungroup",
+      "label": "解组",
+      "sequences": ["Ctrl+Shift+G"],
+      "command": "selection.ungroup"
+    },
+    {
+      "id": "edit.relink",
+      "label": "重新关联",
+      "sequences": ["Ctrl+Shift+U"],
+      "command": "selection.relink"
+    },
+    {
       "id": "edit.push",
       "label": "推移插入",
       "sequences": ["Shift+E"],

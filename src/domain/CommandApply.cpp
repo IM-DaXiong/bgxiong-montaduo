@@ -443,6 +443,44 @@ ApplyOutcome applyGain(Sequence seq, const SetTrackGain& cmd, int index) {
     return o;
 }
 
+ApplyOutcome editTrack(Sequence seq,const EditTrack& cmd,int index) {
+    ApplyOutcome result;
+    auto* track=requireTrack(seq,cmd.trackId,result.error,index);
+    if (!track) return fail(std::move(seq),result.error);
+    auto& list=track->kind==TrackKind::Video?seq.videoTracks:seq.audioTracks;
+    const auto pos=track-list.data();
+    const auto& action=cmd.action;
+    const bool flag=cmd.value=="1";
+    if (action=="rename" && cmd.value.size()<=256) track->name=cmd.value;
+    else if (action=="remove" || action=="up" || action=="down") {
+        if (!ensureUnlocked(*track,result.error,index)) return fail(std::move(seq),result.error);
+        if (action=="remove") {
+            if (list.size()<2 || cmd.value!=std::to_string(track->clips.size()))
+                return fail(std::move(seq),{index,"track_changed","保留最后一条同类轨道，或重新确认删除数量"});
+            for (const auto& c:track->clips) if (c.linkGroupId)
+                return fail(std::move(seq),{index,"linked_track","请先解除音画关联"});
+            list.erase(list.begin()+pos);
+        } else {
+            const int direction=(action=="up")== (track->kind==TrackKind::Video)?1:-1;
+            const auto other=pos+direction;
+            if (other<0 || other>=int(list.size()) || list[other].locked)
+                return fail(std::move(seq),{index,"track_order","相邻轨道不存在或已锁定"});
+            std::swap(list[pos],list[other]);
+        }
+        for (int i=0;i<int(list.size());++i) list[i].index=i;
+    } else if (cmd.value!="0" && cmd.value!="1") return fail(std::move(seq),{index,"invalid_track_value",action});
+    else if (action=="target") {
+        if (flag) for (auto& t:list) t.target=false;
+        track->target=flag;
+    } else if (action=="solo") track->solo=flag;
+    else if (action=="hidden" && track->kind==TrackKind::Video) track->hidden=flag;
+    else return fail(std::move(seq),{index,"invalid_track_action",action});
+    pushChange(result,action,{},std::nullopt,std::nullopt,cmd.trackId);
+    result.ok=true;
+    result.sequence=std::move(seq);
+    return result;
+}
+
 ApplyOutcome applyAddTrack(Sequence seq, const AddTrack& cmd, int index) {
     ApplyOutcome o;
     o.sequence = std::move(seq);
@@ -509,7 +547,24 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
     return std::visit(
         [&](const auto& cmd) -> ApplyOutcome {
             using T = std::decay_t<decltype(cmd)>;
-            if constexpr (std::is_same_v<T, SpliceRange>) return splice(std::move(sequence),cmd,index);
+            if constexpr (std::is_same_v<T, EditTrack>) return editTrack(std::move(sequence),cmd,index);
+            else if constexpr (std::is_same_v<T, SetClipMembership>) {
+                ApplyOutcome o;
+                Track* track=nullptr;
+                auto* clip=requireClip(sequence,cmd.clipId,o.error,index,&track);
+                if (!clip || !ensureUnlocked(*track,o.error,index)) return fail(std::move(sequence),o.error);
+                if ((cmd.groupId && !isStableId(*cmd.groupId)) || (cmd.linkGroupId && !isStableId(*cmd.linkGroupId))
+                    || (cmd.pictureOnly && track->kind==TrackKind::Audio))
+                    return fail(std::move(sequence),{index,"invalid_group","invalid group or audio routing"});
+                clip->groupId=cmd.groupId;
+                clip->linkGroupId=cmd.linkGroupId;
+                clip->pictureOnly=cmd.pictureOnly;
+                clip->enabled=cmd.enabled;
+                pushChange(o,"setClipMembership",clip->clipId,clip->timeline,clip->timeline,track->trackId);
+                o.sequence=std::move(sequence);
+                o.ok=true;
+                return o;
+            } else if constexpr (std::is_same_v<T, SpliceRange>) return splice(std::move(sequence),cmd,index);
             else if constexpr (std::is_same_v<T, InsertClip>) return applyInsert(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, OverwriteClip>) return applyOverwrite(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, ReplaceClip>) return applyReplace(std::move(sequence), cmd, index);

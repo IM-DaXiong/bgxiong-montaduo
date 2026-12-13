@@ -31,6 +31,7 @@ inline nlohmann::json toJson(const Clip& c) {
                         {"transform", toJson(c.transform)},
                         {"audio", toJson(c.audio)},
                         {"enabled", c.enabled}};
+    if (c.groupId) j["groupId"]=*c.groupId;
     if (c.pictureOnly) j["pictureOnly"] = true;
     if (c.linkGroupId) j["linkGroupId"] = *c.linkGroupId;
     return j;
@@ -41,6 +42,7 @@ inline nlohmann::json toJson(const Track& t) {
     return {{"trackId", t.trackId},
             {"kind", t.kind == TrackKind::Video ? "video" : "audio"},
             {"index", t.index},
+            {"name",t.name},{"hidden",t.hidden},{"solo",t.solo},{"target",t.target},
             {"locked", t.locked},
             {"muted", t.muted},
             {"gainDb", t.gainDb},

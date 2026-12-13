@@ -20,6 +20,10 @@ Sequence sequenceFromJson(const nlohmann::json& document)
             track.kind = kind;
             track.trackId = row.at("trackId").template get<std::string>();
             track.index = row.at("index");
+            track.name=row.value("name",std::string{});
+            track.hidden=row.value("hidden",false);
+            track.solo=row.value("solo",false);
+            track.target=row.value("target",false);
             track.locked = row.at("locked");
             track.muted = row.at("muted");
             track.gainDb = row.at("gainDb");
@@ -35,6 +39,7 @@ Sequence sequenceFromJson(const nlohmann::json& document)
                 clip.sourceEnd = sourceTimeFromJson(item.at("sourceEnd"));
                 clip.transform = {image.at("scale"), image.at("rotationDeg"), image.at("x"), image.at("y")};
                 clip.audio = {audio.at("gainDb"), audio.at("fadeInFrames"), audio.at("fadeOutFrames"), audio.at("muted")};
+                if (item.contains("groupId")) clip.groupId=item.at("groupId").template get<Id>();
                 clip.pictureOnly = item.value("pictureOnly", false);
                 clip.enabled = item.at("enabled");
                 if (item.contains("linkGroupId")) clip.linkGroupId = item.at("linkGroupId").template get<std::string>();
@@ -65,6 +70,10 @@ std::optional<Id> optId(const nlohmann::json& j, const char* key) {
 
 Command commandFromJson(const nlohmann::json& j) {
     const auto op = j.at("op").get<std::string>();
+    if (op=="editTrack") return EditTrack{j.at("trackId").get<Id>(),j.at("action").get<std::string>(),j.at("value").get<std::string>()};
+    if (op=="setClipMembership")
+        return SetClipMembership{j.at("clipId").get<Id>(),optId(j,"groupId"),optId(j,"linkGroupId"),
+                                 j.at("pictureOnly").get<bool>(),j.at("enabled").get<bool>()};
     if (op=="openSpace" || op=="extractRange" || op=="closeGap")
         return SpliceRange{rg(j,"timeline"), j.at("tracks").get<std::vector<Id>>(),
                            j.at("splitPrefix").get<Id>(), op=="openSpace", op=="closeGap"};
@@ -133,7 +142,15 @@ nlohmann::json commandToJson(const Command& command) {
     return std::visit(
         [](const auto& cmd) -> nlohmann::json {
             using T = std::decay_t<decltype(cmd)>;
-            if constexpr (std::is_same_v<T, SpliceRange>) {
+            if constexpr (std::is_same_v<T, EditTrack>) {
+                return {{"op","editTrack"},{"trackId",cmd.trackId},{"action",cmd.action},{"value",cmd.value}};
+            } else if constexpr (std::is_same_v<T, SetClipMembership>) {
+                nlohmann::json j={{"op","setClipMembership"},{"clipId",cmd.clipId},
+                                  {"pictureOnly",cmd.pictureOnly},{"enabled",cmd.enabled}};
+                if (cmd.groupId) j["groupId"]=*cmd.groupId;
+                if (cmd.linkGroupId) j["linkGroupId"]=*cmd.linkGroupId;
+                return j;
+            } else if constexpr (std::is_same_v<T, SpliceRange>) {
                 return {{"op",cmd.openSpace?"openSpace":cmd.gapsOnly?"closeGap":"extractRange"},
                         {"timeline",toJson(cmd.timeline)},{"tracks",cmd.tracks},{"splitPrefix",cmd.splitPrefix}};
             } else if constexpr (std::is_same_v<T, InsertClip>) {

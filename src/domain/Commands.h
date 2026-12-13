@@ -107,7 +107,20 @@ struct SpliceRange {
     bool gapsOnly{};
 };
 
-using Command = std::variant<SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
+struct SetClipMembership {
+    Id clipId;
+    std::optional<Id> groupId, linkGroupId;
+    bool pictureOnly{};
+    bool enabled{true};
+};
+
+struct EditTrack {
+    Id trackId;
+    std::string action;
+    std::string value;
+};
+
+using Command = std::variant<EditTrack,SetClipMembership, SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
                              RippleDeleteClip, SetTransform, SetAudioParams, SetTrackLock, SetTrackMute, SetTrackGain,
                              AddTrack, UnlinkClip>;
 

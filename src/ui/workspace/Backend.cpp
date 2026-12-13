@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdlib>
 #include <fstream>
 #include <vector>
@@ -300,7 +301,7 @@ void Backend::rebuildEngine(bool deferProgram) {
     auto& ranges = scrubGraph_->videoRanges;
     for (const auto& track : scrubGraph_->sequence.videoTracks) {
         for (const auto& clip : track.clips) {
-            if (clip.enabled) ranges.push_back(clip.timeline);
+            if (!track.hidden && clip.enabled) ranges.push_back(clip.timeline);
         }
     }
     std::sort(ranges.begin(), ranges.end(),
@@ -560,6 +561,9 @@ void Backend::activateProject(std::shared_ptr<montaduo::application::Session> ne
     marked_ = false;
     monitor_[0].loop = 0;
     playhead_ = sourcePlayhead_ = markIn_ = markOut_ = 0;
+    clipboard_.clear();
+    selectedClips_.clear();
+    if (!clipId.isEmpty()) selectedClips_.append(clipId);
     selectedClipId_ = clipId;
     selectedAssetId_ = assetId;
     activateMonitor(QStringLiteral("program"));
@@ -974,8 +978,142 @@ void Backend::activateMonitor(const QString& which) {
 }
 
 void Backend::selectClip(const QString& clipId) {
-    selectedClipId_ = clipId;
+    selectedClipId_=clipId;
+    selectedClips_.clear();
+    if (!clipId.isEmpty()) selectedClips_<<clipId;
     emit selectionChanged();
+}
+
+void Backend::chooseClip(const QString& id,bool toggle,bool extend) {
+    if (!session_ || id.isEmpty()) return;
+    auto& store=session_->store();
+    const auto seq=store.loadSequence(store.sequenceIds().front());
+    auto* hit=montaduo::findClip(seq,id.toStdString());
+    if (!hit) return;
+    const auto* anchor=selectedClips_.empty()?nullptr:montaduo::findClip(seq,selectedClips_.first().toStdString());
+    if (extend && anchor) {
+        selectRange({QString::fromStdString(hit->trackId),QString::fromStdString(anchor->trackId)},
+                    int(std::min(anchor->timeline.begin,hit->timeline.begin)),
+                    int(std::max(anchor->timeline.end,hit->timeline.end)),true);
+        selectedClipId_=id;
+    } else {
+        bool remove=toggle && selectedClips_.contains(id);
+        if (!toggle) selectedClips_.clear();
+        for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (const auto& t:*tracks)
+            for (const auto& c:t.clips) {
+                if (c.clipId!=hit->clipId && (!hit->groupId || c.groupId!=hit->groupId)) continue;
+                const auto key=QString::fromStdString(c.clipId);
+                selectedClips_.removeAll(key);
+                if (!remove) selectedClips_<<key;
+            }
+        selectedClipId_=remove?selectedClips_.value(0):id;
+    }
+    emit selectionChanged();
+}
+
+void Backend::selectRange(const QStringList& tracks,int begin,int end,bool additive) {
+    if (!session_) return;
+    auto& store=session_->store();
+    const auto seq=store.loadSequence(store.sequenceIds().front());
+    if (!additive) selectedClips_.clear();
+    for (const auto* rows:{&seq.videoTracks,&seq.audioTracks}) for (const auto& t:*rows) {
+        if (!tracks.empty() && !tracks.contains(QString::fromStdString(t.trackId))) continue;
+        for (const auto& c:t.clips) if (c.timeline.end>begin && c.timeline.begin<end) {
+            const auto key=QString::fromStdString(c.clipId);
+            if (!selectedClips_.contains(key)) selectedClips_<<key;
+        }
+    }
+    selectedClipId_=selectedClips_.value(0);
+    emit selectionChanged();
+}
+
+bool Backend::selectionEdit(const QString& action,int begin,const QString& track) {
+    if (!session_) return false;
+    if (action=="selectAll") {selectRange({},0,INT_MAX,false);return true;}
+    auto& store=session_->store();
+    const auto seq=store.loadSequence(store.sequenceIds().front());
+    const bool paste=action=="paste", move=action=="move";
+    std::vector<montaduo::Clip> clips;
+    std::unordered_set<std::string> chosen,groups,links;
+    if (paste) clips=clipboard_;
+    else {
+        for (const auto& key:selectedClips_)
+            if (const auto* c=montaduo::findClip(seq,key.toStdString())) chosen.insert(c->clipId);
+        bool changed=true;
+        while (changed) {
+            changed=false;
+            for (const auto* rows:{&seq.videoTracks,&seq.audioTracks}) for (const auto& t:*rows)
+                for (const auto& c:t.clips) {
+                    if (!chosen.contains(c.clipId) && !(c.groupId && groups.contains(*c.groupId))
+                        && !(c.linkGroupId && links.contains(*c.linkGroupId))) continue;
+                    changed|=chosen.insert(c.clipId).second;
+                    if (c.groupId) changed|=groups.insert(*c.groupId).second;
+                    if (c.linkGroupId) changed|=links.insert(*c.linkGroupId).second;
+                }
+        }
+        for (const auto* rows:{&seq.videoTracks,&seq.audioTracks}) for (const auto& t:*rows)
+            for (const auto& c:t.clips) if (chosen.contains(c.clipId)) clips.push_back(c);
+    }
+    if (clips.empty()) {refresh(paste?QStringLiteral("请先复制片段"):QStringLiteral("请先选择片段"));return false;}
+    if (action=="copy") {clipboard_=clips;refresh(QStringLiteral("已复制 %1 个片段").arg(clips.size()));return true;}
+    std::vector<montaduo::Command> ops;
+    QStringList next;
+    if (action=="cut" || action=="delete" || move)
+        for (const auto& c:clips) ops.emplace_back(montaduo::DeleteClip{c.clipId});
+    if (action=="group" || action=="ungroup" || action=="relink") {
+        if (action=="group" && clips.size()<2) return false;
+        if (action=="relink" && (clips.size()!=2 || clips.front().assetVersionId!=clips.back().assetVersionId
+            || clips.front().timeline!=clips.back().timeline || clips.front().sourceStart!=clips.back().sourceStart
+            || clips.front().sourceEnd!=clips.back().sourceEnd
+            || findTrack(seq,clips.front().trackId)->kind==findTrack(seq,clips.back().trackId)->kind)) {
+            refresh(QStringLiteral("请选择来自同一版本、源区间和位置一致的画面和声音"));
+            return false;
+        }
+        for (auto c:clips) {
+            if (action=="group") c.groupId=newClipId("group");
+            if (action=="ungroup") c.groupId.reset();
+            if (action=="relink") {c.linkGroupId=newClipId("link");c.pictureOnly=false;}
+            ops.emplace_back(montaduo::SetClipMembership{c.clipId,c.groupId,c.linkGroupId,c.pictureOnly,c.enabled});
+            next<<QString::fromStdString(c.clipId);
+        }
+    }
+    if (paste || move || action=="duplicate") {
+        int64_t first=INT64_MAX,last=0;
+        for (const auto& c:clips) {first=std::min(first,c.timeline.begin);last=std::max(last,c.timeline.end);}
+        const auto* anchor=montaduo::findClip(seq,selectedClipId_.toStdString());
+        if (move && !anchor) return false;
+        const auto shift=move ? begin-anchor->timeline.begin : (paste ? playhead_:last)-first;
+        if (first+shift<0 || last+shift>INT_MAX) {refresh(QStringLiteral("移动超出时间线范围"));return false;}
+        const auto prefix=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        std::unordered_map<std::string,std::string> groupKeys,linkKeys;
+        int serial=0;
+        for (auto c:clips) {
+            if (!move) {
+                c.clipId=prefix+"-"+std::to_string(++serial);
+                if (c.groupId) c.groupId=groupKeys.try_emplace(*c.groupId,c.clipId+"-g").first->second;
+                if (c.linkGroupId) c.linkGroupId=linkKeys.try_emplace(*c.linkGroupId,c.clipId+"-l").first->second;
+            } else if (!track.isEmpty() && c.trackId==anchor->trackId) {
+                const auto* dest=findTrack(seq,track.toStdString());
+                if (!dest || dest->kind!=findTrack(seq,c.trackId)->kind) return false;
+                c.trackId=dest->trackId;
+            }
+            c.timeline.begin+=shift;
+            c.timeline.end+=shift;
+            ops.emplace_back(montaduo::InsertClip{c.trackId,c.clipId,c.assetVersionId,c.timeline,c.sourceStart,c.sourceEnd,c.linkGroupId});
+            if (c.transform!=montaduo::Transform{}) ops.emplace_back(montaduo::SetTransform{c.clipId,c.transform});
+            if (c.audio!=montaduo::AudioParams{}) ops.emplace_back(montaduo::SetAudioParams{c.clipId,c.audio});
+            ops.emplace_back(montaduo::SetClipMembership{c.clipId,c.groupId,c.linkGroupId,c.pictureOnly,c.enabled});
+            next<<QString::fromStdString(c.clipId);
+        }
+    }
+    if (ops.empty()) return false;
+    pause();
+    if (!commitOps(std::move(ops),action,&seq)) return false;
+    if (action=="cut") clipboard_=clips;
+    selectedClips_=next;
+    if (!next.contains(selectedClipId_)) selectedClipId_=next.value(0);
+    emit selectionChanged();
+    return true;
 }
 
 void Backend::selectAsset(const QString& assetVersionId) {
@@ -1184,6 +1322,7 @@ bool Backend::splitAtPlayhead() {
 }
 
 bool Backend::deleteSelected() {
+    if (selectedClips_.size()>1) return selectionEdit("delete");
     if (!session_) return false;
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
@@ -1196,6 +1335,7 @@ bool Backend::deleteSelected() {
     for (const auto& c : linkGroupCopies(seq, *target)) ops.emplace_back(montaduo::DeleteClip{c.clipId});
     const bool ok = commitOps(std::move(ops), "Delete");
     if (ok && selectedClipId_.toStdString() == id) {
+        selectedClips_.clear();
         selectedClipId_.clear();
         emit selectionChanged();
     }
@@ -1327,6 +1467,7 @@ bool Backend::slideSelected(int deltaFrames) {
 }
 
 bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
+    if (selectedClips_.size()>1) return selectionEdit("move",toBegin,toTrackId);
     if (!session_) return false;
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
     const auto* target = resolveTargetClip(seq);
@@ -1393,10 +1534,8 @@ bool Backend::placeFromMarks(bool overwrite,bool push) {
     const bool audio=asset && asset->kind==montaduo::project::MediaKind::Audio;
     montaduo::Track* dest = nullptr;
     for (auto& t : (audio ? seq.audioTracks : seq.videoTracks)) {
-        if (!t.locked) {
-            dest = &t;
-            break;
-        }
+        if (t.target) { dest=t.locked?nullptr:&t; break; }
+        if (!dest && !t.locked) dest=&t;
     }
     if (!dest) {
         refresh(audio ? QStringLiteral("没有可用的音轨") : QStringLiteral("没有可用的视频轨"));
@@ -1413,12 +1552,13 @@ bool Backend::placeFromMarks(bool overwrite,bool push) {
     if (dur <= 0 || dur > INT_MAX - playhead_) return false;
     montaduo::HalfOpenRange timeline{playhead_, playhead_ + dur};
     const auto clipId = newClipId(overwrite ? "ow" : "ins");
+    const auto audioTarget=std::find_if(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& t){return t.target;});
     if (push) {
         std::vector<montaduo::Command> ops{montaduo::SpliceRange{timeline,{},newClipId("push"),true}};
         std::optional<montaduo::Id> group;
         if (asset && asset->kind==montaduo::project::MediaKind::Video && asset->hasAudio) {
-            const auto it=std::find_if(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& t){return !t.locked;});
-            if (it==seq.audioTracks.end()) { refresh(QStringLiteral("请解锁或添加音轨")); return false; }
+            const auto it=audioTarget!=seq.audioTracks.end()?audioTarget:std::find_if(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& t){return !t.locked;});
+            if (it==seq.audioTracks.end() || it->locked) { refresh(QStringLiteral("请解锁或添加音轨")); return false; }
             group=newClipId("link");
             ops.emplace_back(montaduo::InsertClip{it->trackId,newClipId("ins-a"),assetId,timeline,srcStart,srcEnd,group});
         }
@@ -1428,6 +1568,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push) {
     }
     if (!overwrite && asset && asset->kind == montaduo::project::MediaKind::Video && asset->hasAudio) {
         for (const auto& track : seq.audioTracks) {
+            if (audioTarget!=seq.audioTracks.end() && !track.target) continue;
             if (track.locked || montaduo::hasCollision(track, timeline)) continue;
             const auto group = newClipId("link");
             return commitOps({montaduo::InsertClip{dest->trackId,clipId,assetId,timeline,srcStart,srcEnd,group},
@@ -1504,6 +1645,10 @@ bool Backend::setClipGain(double gainDb) {
     auto audio = target->audio;
     audio.gainDb = gainDb;
     return commitOps({montaduo::SetAudioParams{target->clipId, audio}}, "Gain");
+}
+
+bool Backend::editTrack(const QString& id,const QString& op,const QString& value) {
+    return commitOps({montaduo::EditTrack{id.toStdString(),op.toStdString(),value.trimmed().toStdString()}},QStringLiteral("轨道"));
 }
 
 bool Backend::setTrackLocked(const QString& trackId, bool locked) {
@@ -1651,6 +1796,7 @@ bool Backend::invokeAction(const QString& actionId) {
     if (command == "redo") return redo();
     if (command == "deleteSelected") return deleteSelected();
     if (command == "rippleDeleteSelected") return rippleDeleteSelected();
+    if (command.startsWith("selection.")) return selectionEdit(command.mid(10));
     if (command == "pushFromMarks") return placeFromMarks(false,true);
     if (command == "extractTimeline") return extractTimeline(false);
     if (command == "closeGap") return extractTimeline(true);
@@ -2014,8 +2160,10 @@ static montaduo::Track* pickTrack(montaduo::Sequence& seq, const QString& trackI
         for (auto& t : seq.audioTracks) if (t.trackId == id) return &t;
         return nullptr;
     }
+    for (auto& t:(preferAudio?seq.audioTracks:seq.videoTracks)) if (t.target) return t.locked?nullptr:&t;
     if (preferAudio) {
         for (auto& t : seq.audioTracks) if (!t.locked) return &t;
+        return nullptr;
     }
     for (auto& t : seq.videoTracks) if (!t.locked) return &t;
     for (auto& t : seq.audioTracks) if (!t.locked) return &t;
