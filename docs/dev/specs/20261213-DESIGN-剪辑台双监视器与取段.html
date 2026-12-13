@@ -1,0 +1,51 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>剪辑台 · 审核演示</title>
+<style>
+*{box-sizing:border-box}body{background:#0e1014;color:#f3f5fa;font:14px/1.55 "Microsoft YaHei",sans-serif;margin:0;padding:clamp(10px,2vw,26px)}main{max-width:1260px;margin:auto}header,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:14px}a,output,.key{color:#80e6ca}small,p{color:#bac5d3}button,select{font:inherit;color:inherit;background:#2c3442;border:1px solid #465266;border-radius:6px;padding:6px 10px;cursor:pointer}button:hover,button[aria-pressed=true]{border-color:#80e6ca;color:#80e6ca}button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible{outline:2px solid #ffc868}h1{font-size:20px;margin:0}h2{font-size:16px;margin:0 0 9px}section,article{background:#191e27;border:1px solid #313948;border-radius:10px;padding:14px;margin-bottom:12px;min-width:0}.dual{display:grid;grid-template-columns:1fr 1fr;gap:12px}.screen{height:132px;display:grid;place-content:center;text-align:center;background:linear-gradient(120deg,#121a24,#263653);border-radius:6px}.screen strong{font:32px Consolas}.seek{width:100%;margin:10px 0}input{accent-color:#71dabb}.vol{width:84px}.tools{margin-top:8px}.clock{font:14px Consolas; margin-left:auto}.track{display:flex;background:#0e1219;border-radius:5px;align-items:center;padding:6px;gap:8px}.clip{flex:1;color:#b5d2ff;border-left:3px solid #92bdff;padding:6px 10px;background:#274574}.flow{display:flex;align-items:stretch;gap:8px;margin-bottom:10px}.flow div{background:#232c3b;border-radius:5px;flex:1;padding:10px}.flow i{align-self:center;color:#71dabb;font-size:19px}.flow .new{border:1px dashed #71dabb}p{margin:6px 0}#notice{display:block;min-height:24px;margin-top:6px}summary{cursor:pointer} @media(max-width:850px){.dual{grid-template-columns:1fr;gap:0}.flow{flex-direction:column}.flow i{transform:rotate(90deg)}.clock{margin-left:0}.screen{height:100px}}@media(max-width:420px){button{padding:5px 7px}.vol{width:68px}.row{gap:5px}}
+</style>
+<main><header><h1>剪辑台　<small>交互演示 · R1 草案</small></h1><a href="../plans/20261213-PLAN-剪辑台日常剪辑能力与整体升级.md">返回审核计划</a></header>
+<p>MD-01　2026-12-13　D1 / D2 / D4 · 示例仅演示帧号与操作状态，不输出声音或写入工程。</p>
+<div class="dual" id="monitors"></div>
+<section><div class="row"><h2>剪辑时间线 · 24 fps</h2><button id="add">加入主轨</button><button id="undo" disabled>撤销</button><button id="offline">模拟离线</button><button id="retry" hidden>重新关联</button></div>
+<div class="track"><b>V1</b><span class="clip" id="clip">空轨</span></div><output id="notice" aria-live="polite">试播原素材的选区，再加入主轨。</output></section>
+<section><h2>MD-02　媒体、时钟和输出 · R1 目标架构</h2><p>实线底色为已有职责，虚线为拟补齐的处理。箭头为数据流向。</p>
+<div class="flow"><div>本地导入 / 画布桥<br>来源版本 ID</div><i>→</i><div class="new">异步探测 / 校验<br>原始 PTS、时基、声道</div><i>→</i><div>工程库 · 版本与引用<br>独立于宿主数据库</div><i>→</i><div class="new">原素材监视器<br>源帧、选区、监听</div></div>
+<div class="flow"><div>界面 / CLI / MCP<br>用户显式编辑</div><i>→</i><div class="new">区间换算与预演<br>越界或冲突则拒绝</div><i>→</i><div>会话事务<br>一次提交一个修订</div><i>→</i><div>时间线 · MLT<br>冻结版本与工程帧</div></div>
+<div class="flow"><div>时间线合成 / 混音</div><i>→</i><div class="new">工程总线<br>片段及轨道静音生效</div><i>→</i><div class="new">分支 A · 本机监听 → 设备样本时钟 → 画面<br>分支 B · 独立导出 → 只读快照 → 校验 → 提升</div></div>
+<p>来源探测失败 → 原位重连。预演失败 → 保留旧修订。任一监视器开始播放 → 停止另一端并清旧缓冲。监听设置不会传入分支 B。</p></section>
+<section><h2>MD-03　状态与恢复 · R1</h2><p>选材 → 探测中 → 就绪 → 播放 → 到尾停帧 / 循环回起点。拖动 → 暂停出声 → 松手精确定位 → 恢复拖前状态。切源使旧回调失效。</p><p>导出设置（范围、规格、字幕、目标） → 预检缺项时定位素材 → 修复重试 → 显示进度 → 取消并保留原件 / 回读合格再完成。关闭或切换脏画布 → 保存 / 放弃 / 取消，失败留在原工程。</p></section>
+<script>
+const $=id=>document.getElementById(id), msg=t=>$('notice').textContent=t;
+let active=null,online=true,mark=60,out=89;
+const items=[{label:'原素材',fps:30,n:300,pos:60,mode:2},{label:'时间线',fps:24,n:0,pos:0,mode:0}];
+function pause(){if(active){active.play.textContent='播放';active=null}}
+function range(m){return m.mode===2?[mark,out]:[0,m.n-1]}
+function draw(m){
+ m.seek.max=Math.max(0,m.n-1);m.seek.value=m.pos;
+ m.num.textContent=!online?'离线':!m.n?'—':'# '+m.pos;
+ m.clock.textContent=m.n?(m.pos/m.fps).toFixed(3)+' / '+(m.n/m.fps).toFixed(3)+' s':'空轨';
+ m.loop.textContent=['循环关','整段循环','选区循环'][m.mode];m.loop.setAttribute('aria-pressed',m.mode!==0);
+ m.mute.textContent=m.silent?'取消静音':'静音';m.mute.setAttribute('aria-pressed',!!m.silent);
+ m.pct.textContent=(m.silent?0:m.volume.value)+'%';
+ for(const e of m.box.querySelectorAll('button,input'))e.disabled=!online||!m.n;
+ $('add').disabled=!online||items[1].n>0;
+ if(m===items[0])m.marks.textContent='I '+mark+' – O '+out+' · '+(out-mark+1)+' 帧'
+}
+function start(m){pause();const [a,b]=range(m);if(m.pos<a||m.pos>b||m.ended&&m.pos===b)m.pos=a;active=m;m.ended=false;m.t=performance.now();m.origin=m.pos;m.play.textContent='暂停';draw(m)}
+function tick(now){if(active){const m=active,[a,b]=range(m);let x=m.origin+Math.floor(Math.max(0,now-m.t)*m.fps/1000);if(x>b){if(m.mode)x=a+(x-a)%(b-a+1);else{x=b;m.ended=true;pause()}}m.pos=x;draw(m)}requestAnimationFrame(tick)}
+for(const [i,m] of items.entries()){
+ m.box=document.createElement('article');$('monitors').appendChild(m.box);
+ m.box.innerHTML='<h2>'+m.label+' · '+m.fps+' fps</h2><div class="screen"><strong class="num"></strong><span class="marks key"></span></div><input class="seek" type="range" min="0" aria-label="'+m.label+'位置"><div class="row"><button class="play">播放</button><button class="loop"></button><span class="clock"></span></div><div class="row tools"><button class="mute"></button><input type="range" class="vol volume" aria-label="'+m.label+'监听音量" value="75"><output class="pct"></output></div>';
+ for(const k of ['num','seek','play','loop','clock','mute','volume','pct','marks'])m[k]=m.box.querySelector('.'+k);
+ if(!i)for(const k of ['I','O','清除']){const b=document.createElement('button');b.textContent=k;m.box.querySelector('.tools').appendChild(b);b.onclick=()=>{pause();if(k==='清除'){mark=0;out=m.n-1;m.mode=0}else if(k==='I'&&m.pos<=out)mark=m.pos;else if(k==='O'&&m.pos>=mark)out=m.pos;else return msg('出点不能早于入点，请先清除标记。');draw(m);msg('选区已更新。')}}
+ m.play.onclick=()=>active===m?pause():start(m);
+ m.loop.onclick=()=>{pause();m.mode=(m.mode+1)%(i?2:3);draw(m)};
+ m.seek.onpointerdown=()=>{m.resume=active===m;pause()};
+ m.seek.oninput=()=>{pause();m.ended=false;m.pos=+m.seek.value;draw(m)};
+ m.seek.onchange=()=>{if(m.resume)start(m);m.resume=false};m.seek.onpointerup=m.seek.onpointercancel=()=>setTimeout(m.seek.onchange,0);
+ m.volume.oninput=()=>{m.silent=+m.volume.value===0;if(!m.silent)m.last=+m.volume.value;draw(m)};
+ m.mute.onclick=()=>{m.silent=!m.silent;if(!m.silent&&!+m.volume.value)m.volume.value=m.last||75;draw(m)};draw(m)
+}
+$('add').onclick=()=>{pause();const m=items[1];m.n=Math.ceil((out-mark+1)*24/30);m.pos=0;$('clip').textContent='源 ['+mark+', '+(out+1)+') → 工程 [0, '+m.n+')';$('undo').disabled=false;draw(m);msg('已加入一段，播放时间线检查取段。')};
+$('undo').onclick=()=>{pause();items[1].n=items[1].pos=0;draw(items[1]);$('clip').textContent='空轨';$('undo').disabled=true;msg('已撤销。')};
+$('offline').onclick=$('retry').onclick=()=>{pause();online=!online;$('retry').hidden=online;$('offline').hidden=!online;items.forEach(draw);msg(online?'已重新关联，选区未变。':'素材离线，请重新关联。')};requestAnimationFrame(tick)
+</script></main></html>
