@@ -85,8 +85,12 @@ static void ensureBin(sqlite3* db) {
         CREATE INDEX IF NOT EXISTS ix_generation_asset ON generation(asset_version_id);
         CREATE INDEX IF NOT EXISTS ix_token_asset ON short_token(asset_version_id);
         CREATE INDEX IF NOT EXISTS ix_clip_asset ON clip(asset_version_id);
+        CREATE TABLE IF NOT EXISTS sequence_markers (
+            sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, markers TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sequence_captions (
             sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, cues TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS clip_visual (
+            clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, params TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS clip_balance (
            clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE,pan REAL NOT NULL
         );
@@ -349,6 +353,10 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     auto rev = prepare(db, "SELECT MAX(revision) FROM revision");
     check(sqlite3_step(rev.get()), db, "revision");
     seq.revision = sqlite3_column_int64(rev.get(), 0);
+    auto marks=prepare(db,"SELECT markers FROM sequence_markers WHERE sequence_id=?");
+    bindText(marks.get(),1,sequenceId);
+    if (sqlite3_step(marks.get())==SQLITE_ROW)
+        seq.markers=nlohmann::json::parse(columnText(marks.get(),0)).get<std::vector<Marker>>();
     auto captions=prepare(db,"SELECT cues FROM sequence_captions WHERE sequence_id=?");
     bindText(captions.get(),1,sequenceId);
     if (sqlite3_step(captions.get())==SQLITE_ROW)
@@ -374,7 +382,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
         auto clips = prepare(db,
                              "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
                              "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
-                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
+                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
         bindText(clips.get(), 1, t.trackId);
         while (sqlite3_step(clips.get()) == SQLITE_ROW) {
             Clip c;
@@ -390,6 +398,8 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
             c.transform.rotationDeg = sqlite3_column_double(clips.get(), 9);
             c.transform.x = sqlite3_column_double(clips.get(), 10);
             c.transform.y = sqlite3_column_double(clips.get(), 11);
+            if (sqlite3_column_type(clips.get(),21)!=SQLITE_NULL)
+                c.transform=nlohmann::json::parse(columnText(clips.get(),21)).get<Transform>();
             c.audio.gainDb = sqlite3_column_double(clips.get(), 12);
             c.audio.fadeInFrames = sqlite3_column_int64(clips.get(), 13);
             c.audio.fadeOutFrames = sqlite3_column_int64(clips.get(), 14);
@@ -408,6 +418,10 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
 }
 
 void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
+    auto marks=prepare(db,"INSERT OR REPLACE INTO sequence_markers VALUES(?,?)");
+    bindText(marks.get(),1,seq.sequenceId);
+    bindText(marks.get(),2,nlohmann::json(seq.markers).dump());
+    check(sqlite3_step(marks.get()),db,"save markers");
     auto captions=prepare(db,"INSERT OR REPLACE INTO sequence_captions VALUES(?,?)");
     bindText(captions.get(),1,seq.sequenceId);
     bindText(captions.get(),2,nlohmann::json(seq.captions).dump());
@@ -478,6 +492,12 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
             bindInt64(insClip.get(), 19, c.enabled ? 1 : 0);
             check(sqlite3_step(insClip.get()), db, "insert clip");
             persistPan(c.clipId,c.audio.pan,false);
+            if (c.transform!=Transform{}) {
+                auto fx=prepare(db,"INSERT INTO clip_visual VALUES(?,?)");
+                bindText(fx.get(),1,c.clipId);
+                bindText(fx.get(),2,toJson(c.transform).dump());
+                check(sqlite3_step(fx.get()),db,"save visual settings");
+            }
             if (c.groupId) {
                 sqlite3_reset(group.get());
                 bindText(group.get(),1,c.clipId);

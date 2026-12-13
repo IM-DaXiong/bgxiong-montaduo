@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 namespace montaduo {
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Marker,frame,name)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline)
 
 
@@ -17,9 +18,11 @@ inline nlohmann::json toJson(const SourceTime& t) { return {{"pts", t.pts}, {"ti
 inline SourceTime sourceTimeFromJson(const nlohmann::json& j) {
     return SourceTime{j.at("pts").get<int64_t>(), rationalFromJson(j.at("timeBase"))};
 }
-inline nlohmann::json toJson(const Transform& t) {
-    return {{"scale", t.scale}, {"rotationDeg", t.rotationDeg}, {"x", t.x}, {"y", t.y}};
-}
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MotionKey,frame,scale,rotationDeg,x,y,opacity,gainDb,easing)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Transform,scale,rotationDeg,x,y,opacity,anchorX,anchorY,
+    cropLeft,cropTop,cropRight,cropBottom,brightness,contrast,saturation,temperature,mirror,flip,fill,
+    fadeIn,fadeOut,background,keys)
+inline nlohmann::json toJson(const Transform& t) {return nlohmann::json(t);}
 inline nlohmann::json toJson(const AudioParams& a) {
     return {{"gainDb", a.gainDb}, {"fadeInFrames", a.fadeInFrames}, {"fadeOutFrames", a.fadeOutFrames}, {"muted", a.muted},{"pan",a.pan}};
 }
@@ -63,7 +66,7 @@ inline nlohmann::json toJson(const Sequence& s) {
             {"audioChannels", s.audioChannels},
             {"colorSpace", s.colorSpace},
             {"revision", s.revision},
-            {"captions",s.captions},
+            {"captions",s.captions},{"markers",s.markers},
             {"videoTracks", video},
             {"audioTracks", audio}};
 }

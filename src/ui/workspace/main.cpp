@@ -105,6 +105,19 @@ static int runEditSelfTest(Backend& backend) {
         std::cout << "seedTestTimeline failed: " << backend.statusText().toStdString() << "\n";
         return 7;
     }
+    for (const auto& edit:{"rollForward","rollBack","rippleBack","rippleForward","slideForward","slideBack","slipForward","slipBack"}) {
+        backend.selectClip("c2");
+        const auto op=QString::fromLatin1(edit);
+        if (!backend.invokeAction("edit."+op)) {
+            std::cout<<edit<<" failed "<<backend.statusText().toStdString()<<std::endl;return 205;
+        }
+        const int d=op.endsWith("Back")?-1:1;
+        const auto map=clipRanges(backend.sequenceJson());
+        const int slide=op.startsWith("slide")?d:0;
+        const int cut=op.startsWith("slip")?0:d;
+        if (map.at("c1")!=std::make_pair(0,10+slide) || map.at("c2")!=std::make_pair(10+slide,20+cut)
+            || map.at("c3")!=std::make_pair(20+cut,30+(op.startsWith("ripple")?d:0)) || !backend.undo()) return 206;
+    }
     backend.selectClip("c2");
     if (!backend.rippleDeleteSelected()) {
         std::cout << "rippleDelete failed: " << backend.statusText().toStdString() << "\n";
@@ -2135,6 +2148,23 @@ int main(int argc, char* argv[]) {
         backend.activateMonitor("program");
         if (backend.playing() || backend.deviceSamples()>=0) return 157;
         const auto video=backend.selectedAssetId();
+        backend.setSourcePlayhead(113);
+        backend.proxyAction("build");
+        backend.proxyAction("pause");
+        if (backend.proxyState()!="paused") return 211;
+        backend.proxyAction("resume");
+        QElapsedTimer proxyDeadline;
+        proxyDeadline.start();
+        while (backend.proxyState()=="building" && proxyDeadline.elapsed()<60000) {
+            app.processEvents(QEventLoop::AllEvents,20);
+            QThread::msleep(5);
+        }
+        if (backend.proxyState()!="proxy" || backend.sourcePlayhead()!=113 || backend.sourceFrame().isNull()) {
+            std::cout<<backend.statusText().toStdString()<<std::endl;return 212;
+        }
+        backend.proxyAction("original");
+        if (backend.sourcePlayhead()!=113 || backend.proxyState()!="original") return 213;
+        backend.proxyAction("clear");
         if (!backend.dropOnTimeline(video,0,"V1")) return 158;
         if (!backend.importFiles({files.filePath("pulse.wav")})
             || !backend.dropOnTimeline(backend.selectedAssetId(),240,"A1")) return 159;
@@ -2543,6 +2573,42 @@ int main(int argc, char* argv[]) {
     else if (!hostCanvas.isEmpty()) QTimer::singleShot(0, &backend, [&backend, hostCanvas]() {
         backend.openHostCanvas(hostCanvas);
     });
+    if (arguments.contains("--self-test-panels")) {
+        if (engine.rootObjects().isEmpty()) return 220;
+        auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());
+        QTemporaryDir tmp;
+        if (!win || !tmp.isValid() || !backend.createProject(tmp.filePath("demo"),"demo","QA",640,360) ||
+            !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 221;
+        const auto rows=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["videoTracks"].toArray();
+        backend.selectClip(rows.first().toObject()["clips"].toArray().first().toObject()["clipId"].toString());
+        backend.setPlayhead(30);
+        if (!backend.setMarker(30,"开场") || !backend.sequenceJson().contains("开场") ||
+            !backend.undo() || backend.sequenceJson().contains("开场") || !backend.redo()) return 222;
+        auto settle=[&]{QElapsedTimer t;t.start();while(t.elapsed()<350)app.processEvents(QEventLoop::AllEvents,30);};
+        win->resize(1366,768);
+        win->show();
+        settle();
+        auto* dlg=win->findChild<QObject*>("captionsDialog");
+        auto* visual=win->findChild<QObject*>("visualDialog");
+        if (!dlg || !visual) return 223;
+        auto capture=[&](const QString& file){settle();return win->grabWindow().save(QDir(layoutOut).filePath(file));};
+        QDir().mkpath(layoutOut);
+        if (!QMetaObject::invokeMethod(dlg,"editCue",Q_ARG(QVariant,QVariant(-1))) ||
+            !QMetaObject::invokeMethod(dlg,"append",Q_ARG(QVariant,QVariant(false))) ||
+            !capture("captions.png")) return 224;
+        QMetaObject::invokeMethod(dlg,"close");
+        if (backend.captionData()!="[]" ||
+            !backend.saveCaptions(QStringLiteral(R"([{"begin":24,"end":72,"text":"跳切之前\n字幕与声音"}])"),backend.revision())) return 225;
+        settle();
+        if (!QMetaObject::invokeMethod(visual,"openPanel") || !capture("visual.png")) return 226;
+        const auto revision=backend.revision();
+        if (!QMetaObject::invokeMethod(visual,"put",Q_ARG(QVariant,QVariant("opacity")),Q_ARG(QVariant,QVariant(.5))) ||
+            !QMetaObject::invokeMethod(visual,"apply",Q_ARG(QVariant,QVariant(true))) || backend.revision()!=revision ||
+            !visual->property("previewed").toBool()) return 227;
+        if (!QMetaObject::invokeMethod(visual,"apply",Q_ARG(QVariant,QVariant(false))) ||
+            backend.revision()!=revision+1 || !capture("result.png")) return 228;
+        return 0;
+    }
     if (selfTestLayout) return runLayoutSelfTest(app, engine, layoutOut, layoutChild);
     if ((selfTest || selfTestLaunch) && !selfTestMonitors) {
         if (engine.rootObjects().isEmpty()) {

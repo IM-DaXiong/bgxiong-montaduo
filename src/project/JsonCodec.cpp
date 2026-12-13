@@ -12,6 +12,7 @@ Sequence sequenceFromJson(const nlohmann::json& document)
     seq.audioSampleRate = document.at("audioSampleRate");
     seq.audioChannels = document.at("audioChannels");
     seq.colorSpace = document.at("colorSpace").get<std::string>();
+    seq.markers=document.value("markers",std::vector<Marker>{});
     seq.captions=document.value("captions",std::vector<Cue>{});
     seq.revision = document.at("revision");
     const auto tracks = [](const auto& rows, TrackKind kind) {
@@ -39,7 +40,7 @@ Sequence sequenceFromJson(const nlohmann::json& document)
                 clip.timeline = rangeFromJson(item.at("timeline"));
                 clip.sourceStart = sourceTimeFromJson(item.at("sourceStart"));
                 clip.sourceEnd = sourceTimeFromJson(item.at("sourceEnd"));
-                clip.transform = {image.at("scale"), image.at("rotationDeg"), image.at("x"), image.at("y")};
+                clip.transform = image.template get<Transform>();
                 clip.audio = {audio.at("gainDb"), audio.at("fadeInFrames"), audio.at("fadeOutFrames"), audio.at("muted"),audio.value("pan",0.0)};
                 if (item.contains("groupId")) clip.groupId=item.at("groupId").template get<Id>();
                 clip.pictureOnly = item.value("pictureOnly", false);
@@ -72,6 +73,7 @@ std::optional<Id> optId(const nlohmann::json& j, const char* key) {
 
 Command commandFromJson(const nlohmann::json& j) {
     const auto op = j.at("op").get<std::string>();
+    if (op=="setMarker") return SetMarker{j.at("frame").get<int64_t>(),j.at("name").get<std::string>()};
     if (op=="setCaptions") return SetCaptions{j.at("cues").get<std::vector<Cue>>()};
     if (op=="editTrack") return EditTrack{j.at("trackId").get<Id>(),j.at("action").get<std::string>(),j.at("value").get<std::string>()};
     if (op=="setClipMembership")
@@ -116,9 +118,9 @@ Command commandFromJson(const nlohmann::json& j) {
     if (op == "rippleDeleteClip") return RippleDeleteClip{j.at("clipId").get<std::string>()};
     if (op == "setTransform") {
         const auto& t = j.at("transform");
-        return SetTransform{j.at("clipId").get<std::string>(),
-                            Transform{t.at("scale").get<double>(), t.at("rotationDeg").get<double>(), t.at("x").get<double>(),
-                                      t.at("y").get<double>()}};
+        if (!t.is_object() || !t.contains("scale") || !t.contains("rotationDeg") || !t.contains("x") || !t.contains("y"))
+            throw std::invalid_argument("transform needs scale, rotationDeg, x and y");
+        return SetTransform{j.at("clipId").get<std::string>(),t.get<Transform>()};
     }
     if (op == "setAudioParams") {
         const auto& a = j.at("audio");
@@ -145,7 +147,8 @@ nlohmann::json commandToJson(const Command& command) {
     return std::visit(
         [](const auto& cmd) -> nlohmann::json {
             using T = std::decay_t<decltype(cmd)>;
-            if constexpr (std::is_same_v<T, SetCaptions>) return {{"op","setCaptions"},{"cues",cmd.cues}};
+            if constexpr (std::is_same_v<T, SetMarker>) return {{"op","setMarker"},{"frame",cmd.frame},{"name",cmd.name}};
+            else if constexpr (std::is_same_v<T, SetCaptions>) return {{"op","setCaptions"},{"cues",cmd.cues}};
             else if constexpr (std::is_same_v<T, EditTrack>) {
                 return {{"op","editTrack"},{"trackId",cmd.trackId},{"action",cmd.action},{"value",cmd.value}};
             } else if constexpr (std::is_same_v<T, SetClipMembership>) {

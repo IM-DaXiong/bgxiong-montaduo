@@ -5,6 +5,7 @@ import MontaDuo
 
 MdDialog {
     id: dlg
+    objectName: "captionsDialog"
     heading: "标题与字幕"
     property var rows: []
     property int selected: -1

@@ -35,6 +35,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString sequenceJson READ sequenceJson NOTIFY projectChanged)
     Q_PROPERTY(QVariantList exportJobs READ exportJobs NOTIFY exportChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
+    Q_PROPERTY(QString proxyState READ proxyState NOTIFY proxyChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(QString outputDevice READ outputDevice NOTIFY outputDeviceChanged)
     Q_PROPERTY(double leftPeak READ leftPeak NOTIFY levelsChanged)
@@ -76,6 +77,9 @@ class Backend : public QObject {
     Q_PROPERTY(qint64 agentRunRevision READ agentRunRevision NOTIFY agentRunChanged)
 public:
     explicit Backend(QObject* parent = nullptr);
+    ~Backend() override { if (proxyTask_) proxyTask_->store(-1); }
+    Q_INVOKABLE void proxyAction(const QString& action);
+    QString proxyState() const;
     QString projectPath() const;
     QString projectId() const;
     QString projectName() const;
@@ -136,6 +140,7 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void step(int frames);
     Q_INVOKABLE void setPlayhead(int frame);
+    Q_INVOKABLE bool setMarker(int frame,const QString& name);
     Q_INVOKABLE void setSourcePlayhead(int frame);
     Q_INVOKABLE void scrubMonitor(bool program, int frame, bool dragging = false);
     Q_INVOKABLE void activateMonitor(const QString& which);
@@ -159,6 +164,8 @@ public:
     Q_INVOKABLE bool trimSelected(int newBegin, int newEnd);
     Q_INVOKABLE bool slipSelected(int deltaFrames);
     Q_INVOKABLE bool slideSelected(int deltaFrames);
+    bool precisionEdit(const QString& mode,int delta);
+
     Q_INVOKABLE bool moveSelected(int toBegin, const QString& toTrackId);
     Q_INVOKABLE bool insertFromMarks();
     Q_INVOKABLE bool insertAssetAt(const QString& assetId, int atFrame, int duration, const QString& trackId = {});
@@ -230,6 +237,10 @@ public:
     Q_INVOKABLE bool previewClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool previewClipGain(double gainDb);
     Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height);
+    Q_INVOKABLE bool setVisual(const QString& json,bool preview=false);
+    Q_INVOKABLE QString visualDraft() const;
+    Q_INVOKABLE void discardVisualPreview() { rebuildEngine(); }
+    Q_INVOKABLE int visualFrame() const;
     Q_INVOKABLE bool setClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool setClipGain(double gainDb);
     Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
@@ -278,7 +289,9 @@ signals:
     void sourcePlayheadChanged();
     void marksChanged();
     void exportChanged();
+    void proxyChanged();
     void activeMonitorChanged();
+    void timelineCommand(const QString& command);
     void selectionChanged();
     void framesChanged();
     void skinChanged();
@@ -422,6 +435,9 @@ private:
         double level() const { return muted ? 0. : volume / 100.; }
     } monitor_[2];
     int clockStart_ = 0, clockBegin_ = 0, clockEnd_ = 0;
+    void clearProxySelection();
+    std::shared_ptr<std::atomic<int>> proxyTask_;
+    QString proxyFile_,proxyKey_,proxyCache_;
     int sourceLength_ = 0, programLength_ = 0;
     montaduo::Rational sourceRate_{24,1};
     double clockFps_ = 24.;

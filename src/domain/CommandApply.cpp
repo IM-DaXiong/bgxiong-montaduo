@@ -319,14 +319,17 @@ ApplyOutcome applySplit(Sequence seq, const SplitClip& cmd, int index) {
     const auto offset = cmd.atTimelineFrame - clip->timeline.begin;
     Clip right = *clip;
     right.clipId = cmd.rightClipId;
+    if (right.linkGroupId)
+        right.linkGroupId=*right.linkGroupId+"-split-"+std::to_string(o.sequence.revision)+"-"+std::to_string(cmd.atTimelineFrame);
     right.timeline = {cmd.atTimelineFrame, clip->timeline.end};
     right.sourceStart = advanceSource(clip->sourceStart, offset, o.sequence.frameRate);
     clip->timeline.end = cmd.atTimelineFrame;
     clip->sourceEnd = right.sourceStart;
+    const auto leftRange=clip->timeline;
     track->clips.push_back(right);
     sortClips(*track);
     o.newClipIds.push_back(cmd.rightClipId);
-    pushChange(o, "splitClip", cmd.clipId, before, clip->timeline, track->trackId);
+    pushChange(o, "splitClip", cmd.clipId, before, leftRange, track->trackId);
     pushChange(o, "splitClip", cmd.rightClipId, before, right.timeline, track->trackId);
     o.ok = true;
     return o;
@@ -348,7 +351,7 @@ ApplyOutcome applyTrim(Sequence seq, const TrimClip& cmd, int index) {
     clip->sourceStart = cmd.newSourceStart;
     clip->sourceEnd = cmd.newSourceEnd;
     sortClips(*track);
-    pushChange(o, "trimClip", cmd.clipId, before, clip->timeline, track->trackId);
+    pushChange(o, "trimClip", cmd.clipId, before, cmd.newTimeline, track->trackId);
     o.ok = true;
     return o;
 }
@@ -392,6 +395,24 @@ ApplyOutcome applySetTransform(Sequence seq, const SetTransform& cmd, int index)
     auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
     if (!clip) return fail(std::move(o.sequence), o.error);
     if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    const auto& t=cmd.transform;
+    auto good=[](double v,double a,double b){return std::isfinite(v) && v>=a && v<=b;};
+    auto valid=[&](const auto& k){return good(k.scale,.01,100) && good(k.rotationDeg,-36000,36000)
+        && good(k.x,-1e6,1e6) && good(k.y,-1e6,1e6) && good(k.opacity,0,1);};
+    if (!valid(t) || !good(t.anchorX,0,1) || !good(t.anchorY,0,1) ||
+        !good(t.cropLeft,0,.99) || !good(t.cropRight,0,.99) || !good(t.cropTop,0,.99) || !good(t.cropBottom,0,.99)
+        || t.cropLeft+t.cropRight>=1 || t.cropTop+t.cropBottom>=1 || t.fadeIn<0 || t.fadeOut<0 ||
+        !good(t.brightness,-1,1) || !good(t.temperature,-1,1) || !good(t.contrast,0,4) || !good(t.saturation,0,4)
+        || (!t.background.empty() && (t.background.size()!=7 || t.background[0]!='#' ||
+            t.background.find_first_not_of("0123456789abcdefABCDEF",1)!=std::string::npos)))
+        return fail(std::move(o.sequence),{index,"invalid_transform","检查裁切范围、颜色和变换数值"});
+    int64_t last=-1;
+    for (const auto& k:t.keys) {
+        if (!valid(k) || !good(k.gainDb,-96,24) || k.frame<=last ||
+            (k.easing!="hold" && k.easing!="linear" && k.easing!="smooth"))
+            return fail(std::move(o.sequence),{index,"invalid_keyframe","请检查关键帧时间、插值和参数"});
+        last=k.frame;
+    }
     clip->transform = cmd.transform;
     pushChange(o, "setTransform", cmd.clipId, clip->timeline, clip->timeline, track->trackId);
     o.ok = true;
@@ -564,6 +585,19 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
         [&](const auto& cmd) -> ApplyOutcome {
             using T = std::decay_t<decltype(cmd)>;
             if constexpr (std::is_same_v<T, EditTrack>) return editTrack(std::move(sequence),cmd,index);
+            else if constexpr (std::is_same_v<T, SetMarker>) {
+                if (cmd.frame<0 || cmd.frame>2147483647 || cmd.name.size()>512)
+                    return fail(std::move(sequence),{index,"invalid_marker","标记位置无效或名称过长"});
+                auto& marks=sequence.markers;
+                std::erase_if(marks,[&](const auto& m){return m.frame==cmd.frame;});
+                if (!cmd.name.empty()) marks.push_back({cmd.frame,cmd.name});
+                std::sort(marks.begin(),marks.end(),[](const auto& a,const auto& b){return a.frame<b.frame;});
+                ApplyOutcome o;
+                pushChange(o,"setMarker",sequence.sequenceId,{},{},{});
+                o.sequence=std::move(sequence);
+                o.ok=true;
+                return o;
+            }
             else if constexpr (std::is_same_v<T, SetCaptions>) {
                 ApplyOutcome o;
                 for (const auto& c:cmd.cues) {

@@ -1,0 +1,14 @@
+{
+  "name": "dialogue",
+  "seconds": 180,
+  "frames": 4320,
+  "size": [
+    960,
+    540
+  ],
+  "elapsed": 60.313,
+  "cli": "30e91acdf039a3d676bbdb43c545ff059de001e6040c07d7363c45ed3a1de9e4",
+  "sha256": "38a46e56baae984d07c1de8ea16c9ac99ec9ac49ff5e6d8483b69962d23fe6be",
+  "audioDuration": "180.010667",
+  "streams": 2
+}

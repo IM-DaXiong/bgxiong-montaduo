@@ -130,26 +130,29 @@ int main(int argc, char** argv) {
         }
 #endif
         if (cmd == "create") {
-            require(4, "create <dir> <projectId> [name] [rateNum] [rateDen]");
+            require(4, "create <dir> <projectId> [name] [rateNum] [rateDen] [width height]");
             const auto name = argc > 4 ? argv[4] : "Untitled";
             montaduo::Rational rate{24, 1};
             if (argc > 6) rate = montaduo::Rational::reduced(std::stoll(argv[5]), std::stoll(argv[6]));
-            auto session = SessionRegistry::instance().create(argv[2], argv[3], name, rate);
+            if (argc==8) return fail("invalid_size","Provide width and height together");
+            const int w=argc>8?std::stoi(argv[7]):1920,h=argc>8?std::stoi(argv[8]):1080;
+            if (w<16 || h<16 || (w%2) || (h%2) || w>8192 || h>8192) return fail("invalid_size","Use even dimensions from 16 to 8192");
+            auto session = SessionRegistry::instance().create(montaduo::pathFromUtf8(argv[2]), argv[3], name, rate,w,h);
             Json out = {{"ok", true},
                         {"projectId", session->projectId()},
-                        {"path", session->root().string()},
+                        {"path", montaduo::pathToUtf8(session->root())},
                         {"revision", session->store().currentRevision()},
                         {"sequences", session->store().sequenceIds()}};
             std::cout << out.dump() << "\n";
             return 0;
         }
         require(3, cmd + " <dir> ...");
-        auto session = SessionRegistry::instance().openExisting(argv[2]);
+        auto session = SessionRegistry::instance().openExisting(montaduo::pathFromUtf8(argv[2]));
         auto& store = session->store();
         if (cmd == "open" || cmd == "status") {
             Json out = {{"ok", true},
                         {"projectId", session->projectId()},
-                        {"path", session->root().string()},
+                        {"path", montaduo::pathToUtf8(session->root())},
                         {"revision", store.currentRevision()},
                         {"sequences", store.sequenceIds()}};
             std::cout << out.dump() << "\n";
@@ -208,7 +211,7 @@ int main(int argc, char** argv) {
             montaduo::project::AssetVersionRecord rec;
             rec.assetVersionId = argv[3];
             rec.alias = argv[4];
-            rec.originalPath = std::filesystem::absolute(argv[5]).string();
+            rec.originalPath = montaduo::pathToUtf8(std::filesystem::absolute(montaduo::pathFromUtf8(argv[5])));
             rec.mediaObjectId = "media-" + rec.assetVersionId;
             if (argc > 6) {
                 const std::string metaSrc = argv[6];
@@ -221,7 +224,8 @@ int main(int argc, char** argv) {
                 if (meta.contains("isCurrent")) rec.isCurrent = meta["isCurrent"].get<bool>();
                 if (meta.contains("sourceNodeId")) rec.sourceNodeId = meta["sourceNodeId"].get<std::string>();
             }
-            if (std::filesystem::exists(*rec.originalPath)) rec.byteSize = static_cast<int64_t>(std::filesystem::file_size(*rec.originalPath));
+            const auto inputPath=montaduo::pathFromUtf8(*rec.originalPath);
+            if (std::filesystem::exists(inputPath)) rec.byteSize = static_cast<int64_t>(std::filesystem::file_size(inputPath));
             store.upsertAsset(rec);
             Json out = {{"ok", true}, {"assetVersionId", rec.assetVersionId}};
             std::cout << out.dump() << "\n";
@@ -247,11 +251,11 @@ int main(int argc, char** argv) {
             require(4, "save-as <dir> <destDir>");
             const auto beforeRoot = store.root();
             const auto beforeRev = store.currentRevision();
-            store.saveAs(argv[3]);
+            store.saveAs(montaduo::pathFromUtf8(argv[3]));
             Json out = {{"ok", true},
-                        {"originalPath", beforeRoot.string()},
+                        {"originalPath", montaduo::pathToUtf8(beforeRoot)},
                         {"originalRevision", beforeRev},
-                        {"destination", std::filesystem::absolute(argv[3]).string()},
+                        {"destination", montaduo::pathToUtf8(std::filesystem::absolute(montaduo::pathFromUtf8(argv[3])))},
                         {"originalRevisionAfter", store.currentRevision()},
                         {"originalUnchanged", store.currentRevision() == beforeRev}};
             std::cout << out.dump() << "\n";
@@ -270,7 +274,7 @@ int main(int argc, char** argv) {
         }
         if (cmd == "relink") {
             require(4, "relink <dir> <searchRoot>");
-            const int n = store.relinkByHash(argv[3]);
+            const int n = store.relinkByHash(montaduo::pathFromUtf8(argv[3]));
             std::cout << Json({{"ok", true}, {"relinked", n}}).dump() << "\n";
             return 0;
         }

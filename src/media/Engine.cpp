@@ -102,12 +102,15 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
     if (rc || !*buffer || *samples <= 0) return rc;
     const double gain = mlt_properties_get_double(props, "amplitude");
     const double pan=mlt_properties_get_double(props,"pan");
+    const auto* curve=static_cast<const Transform*>(mlt_properties_get_data(props,"automation",nullptr));
+    const double source=mlt_properties_get_double(props,"start");
     const double length = mlt_properties_get_double(props, "lengthFrames");
     const double fadeIn = mlt_properties_get_double(props, "attack");
     const double fadeOut = mlt_properties_get_double(props, "release");
     for (int i = 0; i < *samples; ++i) {
         const double x = offset + double(i) / *samples;
-        const double envelope = gain * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
+        const double automation=curve?std::pow(10.,motionAt(*curve,source+x).gainDb/20.):1.;
+        const double envelope = gain * automation * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
                                   * (fadeOut > 0 ? std::clamp((length - x) / fadeOut, 0., 1.) : 1.);
         for (int c = 0; c < *channels; ++c) {
             const double level=envelope*(*channels<2?1.0:c==0?1-std::max(0.,pan):c==1?1+std::min(0.,pan):1.0);
@@ -125,6 +128,70 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
 }
 
 #ifdef MONTADUO_STILL_IMAGE
+struct VisualLayer {
+    Transform t;
+    double width,height,start,length,origin;
+};
+
+int paintVisual(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,int* h,int) {
+    auto* filter=static_cast<mlt_filter>(mlt_frame_pop_service(frame));
+    auto* layer=static_cast<const VisualLayer*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(filter),"visual",nullptr));
+    const auto& t=layer->t;
+    const auto at=mlt_filter_get_position(filter,frame)-layer->start;
+    const auto k=motionAt(t,layer->origin+at);
+    *format=mlt_image_rgba;
+    if (mlt_frame_get_image(frame,data,format,w,h,1) || !*data || *format!=mlt_image_rgba) return 1;
+    QImage output(*data,*w,*h,*w*4,QImage::Format_RGBA8888);
+    QImage input=output.copy();
+    if (input.isNull()) return 1;
+    if (t.brightness || t.contrast!=1 || t.saturation!=1 || t.temperature) {
+        for (int y=0;y<*h;++y) {
+            auto* p=input.scanLine(y);
+            for (int x=0;x<*w;++x,p+=4) {
+                const double lum=.2126*p[0]+.7152*p[1]+.0722*p[2];
+                for (int ch=0;ch<3;++ch) {
+                    auto value=lum+(p[ch]-lum)*t.saturation;
+                    value=(value-127.5)*t.contrast+127.5+t.brightness*255+(1-ch)*t.temperature*64;
+                    p[ch]=uint8_t(std::clamp(value,0.,255.));
+                }
+            }
+        }
+    }
+    output.fill(t.background.empty()?QColor(Qt::transparent):QColor(QString::fromStdString(t.background)));
+    QPainter p(&output);
+    if (!p.isActive()) return 1;
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    const double fade=std::min(t.fadeIn?std::clamp(at/t.fadeIn,0.,1.):1.,
+        t.fadeOut?std::clamp((layer->length-1-at)/t.fadeOut,0.,1.):1.);
+    p.setOpacity(k.opacity*fade);
+    QRectF rect(t.cropLeft*(*w),t.cropTop*(*h),(1-t.cropLeft-t.cropRight)*(*w),(1-t.cropTop-t.cropBottom)*(*h));
+    if (rect.isEmpty()) return 1;
+    const auto scale=k.scale*(t.fill?std::max(*w/rect.width(),*h/rect.height()):1.);
+    const auto anchor=QPointF(*w*t.anchorX,*h*t.anchorY);
+    p.translate(anchor+QPointF(k.x*(*w)/layer->width,k.y*(*h)/layer->height));
+    p.rotate(k.rotationDeg);
+    p.scale(t.mirror?-scale:scale,t.flip?-scale:scale);
+    p.translate(-anchor);
+    p.drawImage(rect,input,rect);
+    p.end();
+    return 0;
+}
+
+bool attachVisual(mlt_producer producer,const VisualLayer& layer) {
+    auto* filter=mlt_filter_new();
+    if (!filter) return false;
+    mlt_properties_set_data(MLT_FILTER_PROPERTIES(filter),"visual",new VisualLayer(layer),0,
+        [](void* ptr){delete static_cast<VisualLayer*>(ptr);},nullptr);
+    filter->process=[](mlt_filter f,mlt_frame frame) {
+        mlt_frame_push_service(frame,f);
+        mlt_frame_push_get_image(frame,paintVisual);
+        return frame;
+    };
+    auto result=mlt_producer_attach(producer,filter);
+    mlt_filter_close(filter);
+    return result==0;
+}
+
 int paintCaptions(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,int* h,int) {
     auto* filter=static_cast<mlt_filter>(mlt_frame_pop_service(frame));
     auto* list=static_cast<const std::vector<Cue>*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(filter),"cues",nullptr));
@@ -825,6 +892,13 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             }
             const bool isVideo = track.kind == TrackKind::Video;
             const auto& tr = clip.transform;
+#ifdef MONTADUO_STILL_IMAGE
+            if (isVideo && tr!=Transform{tr.scale,tr.rotationDeg,tr.x,tr.y}) {
+                const auto origin=ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,sequence.frameRate);
+                if (!attachVisual(prod,{tr,double(width),double(height),double(start),double(clip.timeline.duration()),double(origin)}))
+                    ++failed;
+            } else
+#endif
             if (isVideo && (tr.scale != 1.0 || tr.rotationDeg != 0.0 || tr.x != 0.0 || tr.y != 0.0)) {
                 mlt_filter aff = mlt_factory_filter(profile, "affine", "colour:#00000000");
                 if (aff) {
@@ -850,11 +924,13 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             const double gain = clip.audio.gainDb + track.gainDb;
             const bool muted = clip.audio.muted || track.muted || (solo && !track.solo);
             const double pan=std::clamp(clip.audio.pan+track.pan,-1.,1.);
-            if (muted || pan!=0 || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
+            if (!tr.keys.empty() || muted || pan!=0 || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
                 auto vol = mlt_filter_new();
                 if (!vol) ++failed;
                 else {
                     auto p = MLT_FILTER_PROPERTIES(vol);
+                    if (!tr.keys.empty()) mlt_properties_set_data(p,"automation",new Transform(tr),0,
+                        [](void* ptr){delete static_cast<Transform*>(ptr);},nullptr);
                     mlt_properties_set_double(p,"pan",pan);
                     mlt_properties_set_double(p, "amplitude", muted ? 0. : std::pow(10., gain / 20.));
                     mlt_properties_set_double(p, "start", double(start));
@@ -1321,6 +1397,8 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
         return true;
     }
 #endif
+    if (ok_ && !profile_ && rate.num>0 && rate.den>0)
+        profile_=makeProfile(maxW>0?maxW:960,maxH>0?maxH:540,int(rate.num),int(rate.den));
     if (!ok_ || !profile_) return false;
     try {
     auto* profile = reinterpret_cast<mlt_profile>(profile_);

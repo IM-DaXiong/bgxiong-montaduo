@@ -79,6 +79,23 @@ Item {
                     text: root.program ? "时间线监视器（等待 MLT 帧）" : "原素材监视器（等待 MLT 帧）"
                 }
                 MouseArea { anchors.fill: parent; onClicked: root.activated() }
+                MdButton {
+                    visible: !root.program && backend.selectedMediaKind==="video"
+                    anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6
+                    pixelSize: 12
+                    text: ({"proxy":"代理","original":"原片","paused":"代理已暂停","building":"生成代理中"})[backend.proxyState] || "原片"
+                    onClicked: proxyMenu.popup()
+                    MdMenu {
+                        id: proxyMenu
+                        property bool busy: ["paused","building"].includes(backend.proxyState)
+                        MenuItem { text:"显示原片"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("original") }
+                        MenuItem { text:"使用代理"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("use") }
+                        MenuItem { text:"重建代理"; enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("build") }
+                        MenuItem { text:backend.proxyState==="paused"?"继续生成":"暂停生成";enabled:proxyMenu.busy;onTriggered:backend.proxyAction(backend.proxyState==="paused"?"resume":"pause") }
+                        MenuItem { text:"取消生成";enabled:proxyMenu.busy;onTriggered:backend.proxyAction("cancel") }
+                        MenuItem { text:"清理本版本代理";enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("clear") }
+                    }
+                }
             }
 
             Item {

@@ -239,6 +239,18 @@
       ],
       "command": "trimOutToPlayhead"
     },
+    {"id": "edit.rollBack", "label": "滚动修剪 −1", "sequences": ["Shift+Left"], "command": "rollBack"},
+    {"id": "edit.rollForward", "label": "滚动修剪 +1", "sequences": ["Shift+Right"], "command": "rollForward"},
+    {"id": "edit.rippleBack", "label": "波纹修剪 −1", "sequences": ["Ctrl+Shift+Left"], "command": "rippleBack"},
+    {"id": "edit.rippleForward", "label": "波纹修剪 +1", "sequences": ["Ctrl+Shift+Right"], "command": "rippleForward"},
+    {"id":"edit.timeline.marker","label":"编辑标记","sequences":["M"],"command":"timeline.marker"},
+    {"id":"edit.timeline.prevMark","label":"上一标记","sequences":["PgUp"],"command":"timeline.prevMark"},
+    {"id":"edit.timeline.nextMark","label":"下一标记","sequences":["PgDown"],"command":"timeline.nextMark"},
+    {"id": "edit.timeline.previous", "label": "上一剪点", "sequences": ["Up"], "command": "timeline.previous"},
+    {"id": "edit.timeline.next", "label": "下一剪点", "sequences": ["Down"], "command": "timeline.next"},
+    {"id": "edit.timeline.fit", "label": "全览", "sequences": ["Shift+Z"], "command": "timeline.fit"},
+    {"id": "edit.timeline.range", "label": "选区缩放", "sequences": ["Ctrl+Shift+Z"], "command": "timeline.range"},
+    {"id": "edit.timeline.follow", "label": "播放跟随", "sequences": ["Alt+F"], "command": "timeline.follow"},
     {
       "id": "edit.slipBack",
       "label": "滑移-1",

@@ -17,6 +17,64 @@ Rectangle {
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
     property real scrollX: 0
     property bool snapEnabled: Boolean(backend.layoutValue("timelineSnap", true))
+    MdDialog {
+        id: marker
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        heading: "时间线标记"
+        property int frame: 0
+        function showAt(pos) {
+            backend.pause()
+            frame=pos
+            markerName.text=(root.seq.markers||[]).find(m=>m.frame===pos)?.name || ("标记 "+pos)
+            open()
+            markerName.forceActiveFocus()
+            markerName.selectAll()
+        }
+        contentItem: RowLayout {
+            TextField {
+                id: markerName
+                Layout.fillWidth:true
+                color:backend.displaySkin.text
+                maximumLength:120
+                background:Rectangle { color:backend.displaySkin.bgSunken;radius:3 }
+                onAccepted: if (markerName.text.trim() && backend.setMarker(marker.frame,markerName.text)) marker.close()
+            }
+            MdButton { text:"移除";onClicked:if (backend.setMarker(marker.frame,"")) marker.close() }
+            MdButton { text:"确定";enabled:!!markerName.text.trim();onClicked:if (backend.setMarker(marker.frame,markerName.text)) marker.close() }
+        }
+    }
+    property bool autoFollow: Boolean(backend.layoutValue("autoFollow",true))
+    Connections {
+        target: backend
+        function onPlayheadChanged() {
+            if (!root.autoFollow || !backend.playing || backend.activeMonitor!=="program") return
+            const x=root.xOf(backend.playhead)
+            if (x>root.width-20 || x<root.nameWidth)
+                root.panTo(backend.playhead*root.pixelsPerFrame-(root.width-root.nameWidth)*0.2)
+        }
+        function onTimelineCommand(command) {
+            if (command==="timeline.marker") {marker.showAt(backend.playhead);return}
+            if (command==="timeline.follow") {
+                root.autoFollow=!root.autoFollow
+                backend.setLayoutValue("autoFollow",root.autoFollow)
+            } else if (command==="timeline.fit" || command==="timeline.range") {
+                let marked=command==="timeline.range" && backend.programOut>backend.programIn
+                let a=marked?backend.programIn:0, b=marked?backend.programOut:root.lastFrame
+                root.zoomAt((root.width-root.nameWidth-24)/Math.max(1,b-a),root.nameWidth)
+                root.panTo(a*root.pixelsPerFrame-8)
+            } else {
+                const forward=command==="timeline.next" || command==="timeline.nextMark"
+                let edges=command.endsWith("Mark") ? (root.seq.markers || []).slice() : root.snapEdges.slice()
+                if (!forward) edges.reverse()
+                let edge=edges.find(e=>forward?e.frame>backend.playhead:e.frame<backend.playhead)
+                if (!edge) return
+                backend.activateMonitor("program")
+                backend.setPlayhead(Math.min(edge.frame,Math.max(0,root.lastFrame-1)))
+                root.panTo(backend.playhead*root.pixelsPerFrame-(root.width-root.nameWidth)/2)
+            }
+        }
+    }
     property int snapGuideFrame: -1
     property var pendingClipEdit: null
     property var editingTrack: ({})
@@ -164,7 +222,7 @@ Rectangle {
     function panTo(x) { scrollX = Math.max(0, Math.min(maxScroll, x)) }
     function zoomAt(next, x) {
         const frame = Math.max(0, (x - nameWidth + scrollX) / pixelsPerFrame)
-        pixelsPerFrame = Math.max(0.15, Math.min(8, next))
+        pixelsPerFrame = Math.max(0.001, Math.min(8, next))
         panTo(nameWidth + frame * pixelsPerFrame - x)
         saveZoom.restart()
     }
@@ -312,7 +370,7 @@ Rectangle {
         const track = row ? row.modelData : null
         const allowed = point.x >= nameWidth && !!track && !track.locked && track.kind === origin.modelData.kind
         snapGuideFrame = -1
-        if (allowed) {
+        if (allowed && !(mouse.modifiers & Qt.AltModifier)) {
             const positions = edge === "move" ? [begin, end] : [edge === "in" ? begin : end]
             const adjustment = snapOffset(positions, clip, delta =>
                 canSnapClip(track, clip, begin + (edge === "out" ? 0 : delta),
@@ -332,6 +390,21 @@ Rectangle {
         property int pressFrame
         property point pressPoint
         property bool hasMoved: false
+        property point dragPoint
+        property int dragModifiers
+        Timer {
+            interval: 30
+            repeat: true
+            running: gesture.pressed && gesture.hasMoved
+            onTriggered: {
+                const dx=gesture.dragPoint.x
+                const delta=dx<body.width-24 ? (dx<root.nameWidth+24 ? -12 : 0) : 12
+                if (!delta) return
+                root.panTo(root.scrollX+delta)
+                const pt=gesture.mapFromItem(body,dx,gesture.dragPoint.y)
+                root.previewClip(gesture,{x:pt.x,y:pt.y,modifiers:gesture.dragModifiers},gesture.edge)
+            }
+        }
         property string dragLabel
         hoverEnabled: true
         cursorShape: edge === "move" ? (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.SizeHorCursor
@@ -356,10 +429,16 @@ Rectangle {
             if (!pressed) return
             const point = mapToItem(body, mouse.x, mouse.y)
             hasMoved = hasMoved || Math.abs(point.x - pressPoint.x) >= 4 || Math.abs(point.y - pressPoint.y) >= 4
+            dragPoint=point
+            dragModifiers=mouse.modifiers
             if (hasMoved) root.previewClip(gesture, mouse, edge)
         }
         onReleased: function(mouse) {
-            if (!hasMoved) return
+            if (!hasMoved) {
+                if (!(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)))
+                    backend.chooseClip(gestureClip.clipId,false,false)
+                return
+            }
             const target = root.previewClip(gesture, mouse, edge)
             if (!target.allowed || (target.begin === gestureClip.timeline.begin
                     && target.end === gestureClip.timeline.end && target.track.trackId === gestureClip.trackId)) {
@@ -669,6 +748,26 @@ Rectangle {
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
+                                MenuItem { text: "画面与关键帧"; enabled: !!backend.selectedClipId; onTriggered:clipProperties.openVisual() }
+                                MdMenu {
+                                    title: "精剪与导航"
+                                    MenuItem {text:"编辑标记   M";onTriggered:marker.showAt(backend.playhead)}
+                                    MenuItem {text:"上一标记   PgUp";onTriggered:backend.invokeAction("edit.timeline.prevMark")}
+                                    MenuItem {text:"下一标记   PgDown";onTriggered:backend.invokeAction("edit.timeline.nextMark")}
+                                    MenuItem { text: "滚动修剪 −1   Shift+Left"; onTriggered: backend.invokeAction("edit.rollBack") }
+                                    MenuItem { text: "滚动修剪 +1   Shift+Right"; onTriggered: backend.invokeAction("edit.rollForward") }
+                                    MenuItem { text: "波纹修剪 −1   Ctrl+Shift+Left"; onTriggered: backend.invokeAction("edit.rippleBack") }
+                                    MenuItem { text: "波纹修剪 +1   Ctrl+Shift+Right"; onTriggered: backend.invokeAction("edit.rippleForward") }
+                                    MenuItem { text: "上一剪点   Up"; onTriggered: backend.invokeAction("edit.timeline.previous") }
+                                    MenuItem { text: "下一剪点   Down"; onTriggered: backend.invokeAction("edit.timeline.next") }
+                                    MenuItem { text: "全览   Shift+Z"; onTriggered: backend.invokeAction("edit.timeline.fit") }
+                                    MenuItem { text: "选区缩放   Ctrl+Shift+Z"; onTriggered: backend.invokeAction("edit.timeline.range") }
+                                    MenuItem { text: "播放跟随   Alt+F"; onTriggered: backend.invokeAction("edit.timeline.follow") }
+                                    MenuItem { text: "滑移 −1   Alt+Left"; onTriggered: backend.invokeAction("edit.slipBack") }
+                                    MenuItem { text: "滑移 +1   Alt+Right"; onTriggered: backend.invokeAction("edit.slipForward") }
+                                    MenuItem { text: "滑动 −1   Ctrl+Left"; onTriggered: backend.invokeAction("edit.slideBack") }
+                                    MenuItem { text: "滑动 +1   Ctrl+Right"; onTriggered: backend.invokeAction("edit.slideForward") }
+                                }
                                 MenuItem { text: "片段混音"; enabled: !!backend.selectedClipId; onTriggered: mix.load(JSON.parse(backend.selectedClipJson),false) }
                                 MenuItem { text: "全选   Ctrl+A"; onTriggered: backend.invokeAction("edit.selectAll") }
                                 MenuItem { text: "复制   Ctrl+C"; onTriggered: backend.invokeAction("edit.copy") }
@@ -882,6 +981,23 @@ Rectangle {
                     onPositionChanged: function(mouse) { if (pressed) seek(mouse, true) }
                     onReleased: function(mouse) { seek(mouse, false) }
                     onCanceled: backend.scrubMonitor(true, backend.playhead)
+                }
+                Repeater {
+                    model: root.seq.markers || []
+                    delegate: Rectangle {
+                        required property var modelData
+                        x: root.xOf(modelData.frame)-4
+                        visible:x>=root.nameWidth
+                        width:9; height:12; radius:2; color:backend.displaySkin.accentFill
+                        MouseArea {
+                            id: markHover
+                            anchors.fill:parent;hoverEnabled:true
+                            onClicked:backend.setPlayhead(parent.modelData.frame)
+                            onDoubleClicked:marker.showAt(parent.modelData.frame)
+                        }
+                        ToolTip.visible:markHover.containsMouse
+                        ToolTip.text:modelData.name
+                    }
                 }
                 Item {
                     x: root.nameWidth

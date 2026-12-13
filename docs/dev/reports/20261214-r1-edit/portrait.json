@@ -1,0 +1,14 @@
+{
+  "name": "portrait",
+  "seconds": 60,
+  "frames": 1440,
+  "size": [
+    540,
+    960
+  ],
+  "elapsed": 25.765,
+  "cli": "30e91acdf039a3d676bbdb43c545ff059de001e6040c07d7363c45ed3a1de9e4",
+  "sha256": "5c2ee55ea692fd2ba45a78de13f74dcef2669e9ac616c9e5aaca1e0a1743b227",
+  "audioDuration": "60.010667",
+  "streams": 2
+}

@@ -1,0 +1,14 @@
+{
+  "name": "multitrack",
+  "seconds": 600,
+  "frames": 14400,
+  "size": [
+    640,
+    360
+  ],
+  "elapsed": 123.625,
+  "cli": "30e91acdf039a3d676bbdb43c545ff059de001e6040c07d7363c45ed3a1de9e4",
+  "sha256": "1e2d093d1b12bd4f1a0fed6910083024ff4ea064706a633327d30ec0b3b7a5b2",
+  "audioDuration": "600.000000",
+  "streams": 2
+}

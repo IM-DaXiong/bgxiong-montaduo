@@ -95,6 +95,23 @@ def main() -> int:
         assert commit([splice("openSpace",10,15,"open")],"open-gap",4)["ok"]
         assert commit([splice("closeGap",10,15,"close")],"close-gap",5)["ok"]
         assert ranges()==[(0,5),(5,10),(10,20)]
+        keys=[dict(frame=20,opacity=.1,easing="smooth"),dict(frame=30,opacity=.9,gainDb=-6)]
+        fx=dict(scale=1.1,rotationDeg=45,x=3,y=4,mirror=True,cropLeft=.2,keys=keys)
+        cmd=dict(op="setTransform",clipId="c3",transform=fx)
+        assert commit([cmd],"fx",6)["ok"]
+        split=dict(op="splitClip",clipId="c3",atTimelineFrame=15,rightClipId="c4")
+        undo=commit([split],"split-fx",7)["undoToken"]
+        def visualClips():
+            seq=run(cli,["dump-sequence",str(work / "proj")])["sequence"]
+            return {c["clipId"]:c["transform"] for c in seq["videoTracks"][0]["clips"]}
+        saved=visualClips()
+        assert saved["c3"]==saved["c4"] and saved["c4"]["mirror"] and saved["c4"]["cropLeft"]==.2
+        assert [k["frame"] for k in saved["c4"]["keys"]]==[20,30]
+        assert saved["c4"]["keys"][1]["gainDb"]==-6
+        assert run(cli,["undo",str(work / "proj"),undo,"undo-split-fx"])["ok"]
+        restored=visualClips()
+        assert "c4" not in restored and restored["c3"]==saved["c3"]
+        print("PASS transform, keyframes, split and undo")
         print("PASS: CLI ripple delete, splice with insert, extract, close gap and reopen")
         return 0
     finally:
