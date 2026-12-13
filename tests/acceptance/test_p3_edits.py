@@ -82,7 +82,20 @@ def main() -> int:
         dumped = run(cli, ["dump-sequence", str(work / "proj"), "seq-1"])
         clips = {c["clipId"]: (c["timeline"]["begin"], c["timeline"]["end"]) for c in dumped["sequence"]["videoTracks"][0]["clips"]}
         assert clips["c3"] == (10, 20)
-        print("PASS: CLI ripple delete, gap closed, reopen retains cuts")
+        def splice(action, b, e, prefix):
+            return dict(op=action, timeline=dict(begin=b,end=e), tracks=[], splitPrefix=prefix)
+        def ranges():
+            seq = run(cli, ["dump-sequence",str(work / "proj")])["sequence"]
+            return [(c["timeline"]["begin"],c["timeline"]["end"]) for c in seq["videoTracks"][0]["clips"]]
+        push = splice("openSpace",5,9,"push")
+        assert commit([push,ins("inside",5,9)],"push-insert",2)["ok"]
+        assert ranges()==[(0,5),(5,9),(9,14),(14,24)]
+        assert commit([splice("extractRange",5,9,"cut")],"extract",3)["ok"]
+        assert ranges()==[(0,5),(5,10),(10,20)]
+        assert commit([splice("openSpace",10,15,"open")],"open-gap",4)["ok"]
+        assert commit([splice("closeGap",10,15,"close")],"close-gap",5)["ok"]
+        assert ranges()==[(0,5),(5,10),(10,20)]
+        print("PASS: CLI ripple delete, splice with insert, extract, close gap and reopen")
         return 0
     finally:
         shutil.rmtree(work, ignore_errors=True)

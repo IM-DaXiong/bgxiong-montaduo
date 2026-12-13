@@ -1,5 +1,6 @@
 #include "CommandApply.h"
 #include <sstream>
+#include <unordered_set>
 
 namespace montaduo {
 namespace {
@@ -69,6 +70,70 @@ ApplyOutcome fail(Sequence seq, OperationError err) {
 void pushChange(ApplyOutcome& o, std::string op, Id clipId, std::optional<HalfOpenRange> before,
                 std::optional<HalfOpenRange> after, Id trackId) {
     o.changes.push_back(AppliedChange{std::move(op), std::move(clipId), std::move(before), std::move(after), std::move(trackId)});
+}
+
+ApplyOutcome splice(Sequence seq,const SpliceRange& cmd,int index) {
+    ApplyOutcome result;
+    auto& err=result.error;
+    const auto cut=cmd.timeline;
+    if (!ensureRange(cut,err,index)) return fail(std::move(seq),err);
+    if (!isStableId(cmd.splitPrefix) || (cmd.gapsOnly && cmd.openSpace))
+        return fail(std::move(seq),{index,"invalid_splice","invalid split prefix or splice mode"});
+    for (const auto& id:cmd.tracks)
+        if (!requireTrack(seq,id,err,index)) return fail(std::move(seq),err);
+    result.sequence=seq;
+    std::unordered_set<Id> generated;
+    const auto boundary=cmd.openSpace ? cut.begin : cut.end;
+    const auto delta=cmd.openSpace ? cut.duration() : -cut.duration();
+    bool changed=false;
+    for (auto* tracks:{&result.sequence.videoTracks,&result.sequence.audioTracks}) for (auto& t:*tracks) {
+        if (!cmd.tracks.empty() && std::find(cmd.tracks.begin(),cmd.tracks.end(),t.trackId)==cmd.tracks.end()) {
+            for (const auto& c:t.clips) if (c.timeline.end>cut.begin && c.linkGroupId)
+                for (const auto& id:cmd.tracks) for (const auto& peer:findTrack(seq,id)->clips)
+                    if (peer.timeline.end>cut.begin && peer.linkGroupId==c.linkGroupId)
+                        return fail(std::move(seq),{index,"linked_scope","include linked tracks"});
+            continue;
+        }
+        std::vector<Clip> kept;
+        for (const auto& c:t.clips) {
+            const auto before=c.timeline;
+            if (before.end<=cut.begin) { kept.push_back(c); continue; }
+            if (!ensureUnlocked(t,err,index)) return fail(std::move(seq),err);
+            if (cmd.gapsOnly && before.begin<cut.end)
+                return fail(std::move(seq),{index,"occupied_gap",c.clipId});
+            if (delta>0 && before.end>INT32_MAX-delta)
+                return fail(std::move(seq),{index,"invalid_range","timeline overflow"});
+            changed=true;
+            const bool left=before.begin<cut.begin;
+            if (left) {
+                auto piece=c;
+                piece.timeline.end=cut.begin;
+                piece.sourceEnd=advanceSource(c.sourceStart,piece.timeline.duration(),seq.frameRate);
+                pushChange(result,"trimLeft",piece.clipId,before,piece.timeline,t.trackId);
+                kept.push_back(piece);
+            }
+            if (before.end>boundary) {
+                auto piece=c;
+                if (left) {
+                    piece.clipId=cmd.splitPrefix+"-"+c.clipId;
+                    if (findClip(seq,piece.clipId) || !generated.insert(piece.clipId).second)
+                        return fail(std::move(seq),{index,"duplicate_clip",piece.clipId});
+                    if (c.linkGroupId) piece.linkGroupId=cmd.splitPrefix+"-"+*c.linkGroupId;
+                    result.newClipIds.push_back(piece.clipId);
+                }
+                const auto start=std::max(boundary,before.begin);
+                if (start>before.begin) piece.sourceStart=advanceSource(c.sourceStart,start-before.begin,seq.frameRate);
+                piece.timeline={start+delta,before.end+delta};
+                pushChange(result,"rippleMove",piece.clipId,before,piece.timeline,t.trackId);
+                kept.push_back(piece);
+            } else if (!left) pushChange(result,"extract",c.clipId,before,std::nullopt,t.trackId);
+        }
+        t.clips=std::move(kept);
+        sortClips(t);
+    }
+    if (!changed && !cmd.openSpace) return fail(std::move(seq),{index,"empty_range","no affected clips"});
+    result.ok=true;
+    return result;
 }
 
 ApplyOutcome applyInsert(Sequence seq, const InsertClip& cmd, int index) {
@@ -444,7 +509,8 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
     return std::visit(
         [&](const auto& cmd) -> ApplyOutcome {
             using T = std::decay_t<decltype(cmd)>;
-            if constexpr (std::is_same_v<T, InsertClip>) return applyInsert(std::move(sequence), cmd, index);
+            if constexpr (std::is_same_v<T, SpliceRange>) return splice(std::move(sequence),cmd,index);
+            else if constexpr (std::is_same_v<T, InsertClip>) return applyInsert(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, OverwriteClip>) return applyOverwrite(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, ReplaceClip>) return applyReplace(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, MoveClip>) return applyMove(std::move(sequence), cmd, index);

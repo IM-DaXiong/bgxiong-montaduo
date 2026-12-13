@@ -65,6 +65,9 @@ std::optional<Id> optId(const nlohmann::json& j, const char* key) {
 
 Command commandFromJson(const nlohmann::json& j) {
     const auto op = j.at("op").get<std::string>();
+    if (op=="openSpace" || op=="extractRange" || op=="closeGap")
+        return SpliceRange{rg(j,"timeline"), j.at("tracks").get<std::vector<Id>>(),
+                           j.at("splitPrefix").get<Id>(), op=="openSpace", op=="closeGap"};
     if (op == "insertClip") {
         return InsertClip{j.at("trackId").get<std::string>(),
                           j.at("clipId").get<std::string>(),
@@ -130,7 +133,10 @@ nlohmann::json commandToJson(const Command& command) {
     return std::visit(
         [](const auto& cmd) -> nlohmann::json {
             using T = std::decay_t<decltype(cmd)>;
-            if constexpr (std::is_same_v<T, InsertClip>) {
+            if constexpr (std::is_same_v<T, SpliceRange>) {
+                return {{"op",cmd.openSpace?"openSpace":cmd.gapsOnly?"closeGap":"extractRange"},
+                        {"timeline",toJson(cmd.timeline)},{"tracks",cmd.tracks},{"splitPrefix",cmd.splitPrefix}};
+            } else if constexpr (std::is_same_v<T, InsertClip>) {
                 nlohmann::json j = {{"op", "insertClip"},
                                     {"trackId", cmd.trackId},
                                     {"clipId", cmd.clipId},

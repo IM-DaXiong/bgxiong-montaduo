@@ -524,6 +524,18 @@ Rectangle {
                         MdButton { objectName: "mdButton"; actionId: "edit.undo"; flat: true; text: "撤销"; pixelSize: 12; tooltipText: "撤销 Ctrl+Z"; onClicked: backend.invokeAction("edit.undo") }
                         MdButton { objectName: "mdButton"; actionId: "edit.redo"; flat: true; text: "重做"; pixelSize: 12; tooltipText: "重做 Ctrl+Shift+Z"; onClicked: backend.invokeAction("edit.redo") }
                         Rectangle { width: 1; height: 18; color: backend.displaySkin.border; anchors.verticalCenter: parent.verticalCenter }
+                        MdButton {
+                            text: "区间"
+                            pixelSize: 12
+                            flat: true
+                            onClicked: rangeMenu.popup()
+                            MdMenu {
+                                id: rangeMenu
+                                MenuItem { text: "推移插入   Shift+E"; onTriggered: backend.invokeAction("edit.push") }
+                                MenuItem { text: "提取选区   Ctrl+Shift+X"; onTriggered: backend.invokeAction("edit.extract") }
+                                MenuItem { text: "删除空隙   Alt+G"; onTriggered: backend.invokeAction("edit.closeGap") }
+                            }
+                        }
                         MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 Ctrl+B"; onClicked: backend.invokeAction("edit.split") }
                         MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 Shift+Backspace"; onClicked: backend.invokeAction("edit.rippleDelete") }
                         MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 Ctrl+U"; onClicked: backend.invokeAction("edit.unlink") }

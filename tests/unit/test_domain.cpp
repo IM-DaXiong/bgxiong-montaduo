@@ -43,6 +43,28 @@ int main() {
         CHECK(ticksToProjectFrame(2500, {1, 24000}, {24, 1}) == 3);
         CHECK(ticksToProjectFrame(3750, {1, 90000}, {24, 1}) == 1);
         auto seq = demoSequence();
+        {
+            auto v=insert("v","V1",0,96), a=insert("a","A1",0,96);
+            v.linkGroupId=a.linkGroupId="sync";
+            v.sourceStart.pts=a.sourceStart.pts=12;
+            v.sourceEnd.pts=a.sourceEnd.pts=108;
+            auto pair=applyBatch(seq,{v,a}).sequence;
+            SpliceRange shift{{24,48},{},"push",true};
+            const auto pushed=applyCommand(pair,shift,0);
+            CHECK(pushed.ok && pushed.newClipIds.size()==2);
+            CHECK(findClip(pushed.sequence,"push-v")->sourceStart.pts==36);
+            CHECK(findClip(pushed.sequence,"push-v")->timeline.begin==48);
+            CHECK(findClip(pushed.sequence,"push-a")->linkGroupId==findClip(pushed.sequence,"push-v")->linkGroupId);
+            CHECK(applyCommand(pushed.sequence,SpliceRange{{24,48},{},"gap",false,true},0).ok);
+            CHECK(!applyCommand(pair,SpliceRange{{24,48},{},"gap",false,true},0).ok);
+            auto extracted=applyCommand(pair,SpliceRange{{24,48},{},"cut"},0);
+            CHECK(extracted.ok && findClip(extracted.sequence,"cut-a")->sourceStart.pts==60);
+            CHECK(findClip(extracted.sequence,"cut-v")->timeline.end==72);
+            CHECK(!applyCommand(pair,SpliceRange{{24,48},{"V1"},"partial"},0).ok);
+            pair.audioTracks.front().locked=true;
+            auto refused=applyCommand(pair,shift,0);
+            CHECK(!refused.ok && refused.sequence.videoTracks==pair.videoTracks && refused.changes.empty());
+        }
         auto r1 = applyCommand(seq, insert("clip-7", "V1", 192, 288), 0);
         CHECK(r1.ok);
         auto split = applyCommand(r1.sequence, SplitClip{"clip-7", 240, "clip-7b"}, 0);

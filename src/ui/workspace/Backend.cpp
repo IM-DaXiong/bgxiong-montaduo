@@ -1345,7 +1345,29 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
     return commitOps(std::move(ops), "Move", &seq);
 }
 
-bool Backend::placeFromMarks(bool overwrite) {
+bool Backend::extractTimeline(bool gap) {
+    if (!session_) return false;
+    auto seq=session_->store().loadSequence(session_->store().sequenceIds().front());
+    montaduo::HalfOpenRange range{programIn_,programOut_};
+    if (gap) {
+        range={0,INT32_MAX};
+        for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks})
+            for (const auto& t:*tracks) for (const auto& c:t.clips) {
+                if (c.timeline.contains(playhead_)) { refresh(QStringLiteral("请把播放头放在各轨的公共空隙内")); return false; }
+                if (c.timeline.end<=playhead_) range.begin=std::max(range.begin,c.timeline.end);
+                else range.end=std::min(range.end,c.timeline.begin);
+            }
+        if (range.end==INT32_MAX) { refresh(QStringLiteral("后方没有片段")); return false; }
+    } else if (range.end<=range.begin) { refresh(QStringLiteral("请先在时间线设置入出点")); return false; }
+    pause();
+    if (!commitOps({montaduo::SpliceRange{range,{},newClipId("cut"),false,gap}},
+                   gap?QStringLiteral("删除空隙"):QStringLiteral("提取选区"),&seq)) return false;
+    clearProgramMarks();
+    setPlayhead(int(range.begin));
+    return true;
+}
+
+bool Backend::placeFromMarks(bool overwrite,bool push) {
     if (variable_ && pts_.empty()) {
         refresh(QStringLiteral("等待素材画面索引完成后重试"));
         return false;
@@ -1391,6 +1413,19 @@ bool Backend::placeFromMarks(bool overwrite) {
     if (dur <= 0 || dur > INT_MAX - playhead_) return false;
     montaduo::HalfOpenRange timeline{playhead_, playhead_ + dur};
     const auto clipId = newClipId(overwrite ? "ow" : "ins");
+    if (push) {
+        std::vector<montaduo::Command> ops{montaduo::SpliceRange{timeline,{},newClipId("push"),true}};
+        std::optional<montaduo::Id> group;
+        if (asset && asset->kind==montaduo::project::MediaKind::Video && asset->hasAudio) {
+            const auto it=std::find_if(seq.audioTracks.begin(),seq.audioTracks.end(),[](const auto& t){return !t.locked;});
+            if (it==seq.audioTracks.end()) { refresh(QStringLiteral("请解锁或添加音轨")); return false; }
+            group=newClipId("link");
+            ops.emplace_back(montaduo::InsertClip{it->trackId,newClipId("ins-a"),assetId,timeline,srcStart,srcEnd,group});
+        }
+        ops.emplace_back(montaduo::InsertClip{dest->trackId,clipId,assetId,timeline,srcStart,srcEnd,group});
+        pause();
+        return commitOps(std::move(ops),QStringLiteral("推移插入"),&seq);
+    }
     if (!overwrite && asset && asset->kind == montaduo::project::MediaKind::Video && asset->hasAudio) {
         for (const auto& track : seq.audioTracks) {
             if (track.locked || montaduo::hasCollision(track, timeline)) continue;
@@ -1616,6 +1651,9 @@ bool Backend::invokeAction(const QString& actionId) {
     if (command == "redo") return redo();
     if (command == "deleteSelected") return deleteSelected();
     if (command == "rippleDeleteSelected") return rippleDeleteSelected();
+    if (command == "pushFromMarks") return placeFromMarks(false,true);
+    if (command == "extractTimeline") return extractTimeline(false);
+    if (command == "closeGap") return extractTimeline(true);
     if (command == "insertFromMarks") return insertFromMarks();
     if (command == "overwriteFromMarks") return overwriteFromMarks();
     if (command == "replaceSelected") return replaceSelected();

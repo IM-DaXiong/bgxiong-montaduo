@@ -134,6 +134,24 @@
       "command": "rippleDeleteSelected"
     },
     {
+      "id": "edit.push",
+      "label": "推移插入",
+      "sequences": ["Shift+E"],
+      "command": "pushFromMarks"
+    },
+    {
+      "id": "edit.extract",
+      "label": "提取选区",
+      "sequences": ["Ctrl+Shift+X"],
+      "command": "extractTimeline"
+    },
+    {
+      "id": "edit.closeGap",
+      "label": "删除空隙",
+      "sequences": ["Alt+G"],
+      "command": "closeGap"
+    },
+    {
       "id": "edit.insert",
       "label": "插入",
       "sequences": [

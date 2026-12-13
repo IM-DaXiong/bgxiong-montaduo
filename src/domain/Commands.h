@@ -97,7 +97,17 @@ struct UnlinkClip {
     Id clipId;
 };
 
-using Command = std::variant<InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
+// Half-open project frames. An empty track list selects every track.
+// Opening space and placing source clips share one EditBatch.
+struct SpliceRange {
+    HalfOpenRange timeline;
+    std::vector<Id> tracks;
+    Id splitPrefix;
+    bool openSpace{};
+    bool gapsOnly{};
+};
+
+using Command = std::variant<SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
                              RippleDeleteClip, SetTransform, SetAudioParams, SetTrackLock, SetTrackMute, SetTrackGain,
                              AddTrack, UnlinkClip>;
 

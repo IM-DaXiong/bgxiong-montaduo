@@ -295,7 +295,8 @@ private:
                                            bool atPlayhead = false) const;
     montaduo::SourceTime sourceAtFrame(const montaduo::SourceTime& start, int64_t frames, const montaduo::Rational& rate) const;
     montaduo::SourceTime sourceFromFrames(int64_t frames, const montaduo::Rational& rate) const;
-    bool placeFromMarks(bool overwrite);
+    bool placeFromMarks(bool overwrite,bool push=false);
+    bool extractTimeline(bool gap);
     std::string newClipId(const std::string& prefix) const;
     void readCanvasReply();
     void acceptCanvasSnapshot(const QJsonObject& snapshot);
