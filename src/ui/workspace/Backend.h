@@ -228,8 +228,9 @@ public:
     Q_INVOKABLE QString importCaptions(const QString& path = {});
     Q_INVOKABLE bool exportCaptions(const QString& json,const QString& format,const QString& path = {});
     Q_INVOKABLE bool exportProjectPrompt();
-    Q_INVOKABLE bool exportMediaPrompt(const QString& format=QStringLiteral("mp4"),bool range=false);
-    bool exportMediaFile(const QString& path,bool range=false);
+    Q_INVOKABLE QString renderWarnings() const;
+    Q_INVOKABLE bool exportMediaPrompt(const QString& format=QStringLiteral("mp4"),bool range=false,const QVariantMap& settings={});
+    bool exportMediaFile(const QString& path,bool range=false,const QVariantMap& settings={});
     QVariantList exportJobs() const;
     Q_INVOKABLE void manageExport(int id,const QString& action);
     bool exporting() const { return exportInProgress_; }
@@ -453,6 +454,8 @@ private:
         qint64 revision;
         QString status;
         bool canceled{};
+        int percent{};
+        QString error;
     };
     QList<RenderJob> renders_;
     int nextRender_{},runningRender_{};

@@ -2577,6 +2577,7 @@ int main(int argc, char* argv[]) {
         if (engine.rootObjects().isEmpty()) return 220;
         auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());
         QTemporaryDir tmp;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
         if (!win || !tmp.isValid() || !backend.createProject(tmp.filePath("demo"),"demo","QA",640,360) ||
             !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 221;
         const auto rows=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["videoTracks"].toArray();
@@ -2607,6 +2608,10 @@ int main(int argc, char* argv[]) {
             !visual->property("previewed").toBool()) return 227;
         if (!QMetaObject::invokeMethod(visual,"apply",Q_ARG(QVariant,QVariant(false))) ||
             backend.revision()!=revision+1 || !capture("result.png")) return 228;
+        auto* render=win->findChild<QObject*>("renderDialog");
+        if (!render || !QMetaObject::invokeMethod(render,"open") || !capture("export.png")) return 229;
+        QMetaObject::invokeMethod(render,"close");
+        backend.createProject(QDir(layoutOut).filePath("empty"),"empty","Empty",640,360);
         return 0;
     }
     if (selfTestLayout) return runLayoutSelfTest(app, engine, layoutOut, layoutChild);

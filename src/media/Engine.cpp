@@ -85,7 +85,7 @@ int padAacTail(mlt_frame frame,void** buffer,mlt_audio_format* fmt,int* rate,int
     std::memset(padded,0,bytes);
     if (*fmt==mlt_audio_float || *fmt==mlt_audio_s32) {
         for (int c=0;c<*channels;++c)
-            std::memcpy(padded+c*n*stride,static_cast<unsigned char*>(*buffer)+c**samples*stride,*samples*stride);
+            std::memcpy(padded+c*n*stride,static_cast<unsigned char*>(*buffer)+c * (*samples) * stride, (*samples) * stride);
     } else std::memcpy(padded,*buffer,(*samples) * stride * (*channels));
     *buffer=padded;
     *samples=n;
@@ -1126,8 +1126,19 @@ PlayReport Engine::measurePlayback(const std::string& label, double seconds, int
     return report;
 }
 
-ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps) {
+ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps,const EncodeSettings& settings) {
     ExportReport report;
+    const auto hz=settings.rate;
+    const auto ch=settings.channels;
+    if ((hz!=44100 && hz!=48000) || (ch!=1 && ch!=2) || settings.kbps<0 || settings.kbps>200000) {
+        report.notes="unsupported output settings";return report;
+    }
+    int previous=-1;
+    auto notify=[&](int64_t n) {
+        if (!settings.progress || endFrame<=beginFrame) return;
+        const int percent=int(std::clamp<int64_t>(n*100/(endFrame-beginFrame),0,99));
+        if (percent>previous) settings.progress(previous=percent);
+    };
     report.outputPath = pathToUtf8(output);
     if (!tractor_ || !profile_ || !completeGraph_) {
         report.notes = "graph is missing media or a required effect";
@@ -1181,32 +1192,37 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
             return report;
 #endif
         } else {
-            const auto count=mulDivRound(endFrame-beginFrame,48000LL*profile->frame_rate_den,profile->frame_rate_num);
-            if (count<=0 || count>(UINT32_MAX-36)/4) {report.notes="WAV exceeds RIFF size";return report;}
+            const auto count=mulDivRound(endFrame-beginFrame,int64_t(hz)*profile->frame_rate_den,profile->frame_rate_num);
+            if (count<=0 || count>(UINT32_MAX-36)/(ch*2)) {report.notes="WAV exceeds RIFF size";return report;}
             std::ofstream stream(staged.path,std::ios::binary);
             auto put=[&](uint32_t n,int bytes=4){for (int i=0;i<bytes;++i) stream.put(char((n>>(8*i))&255));};
-            stream.write("RIFF",4);put(uint32_t(36+count*4));stream.write("WAVEfmt ",8);
-            put(16);put(1,2);put(2,2);put(48000);put(192000);put(4,2);put(16,2);
-            stream.write("data",4);put(uint32_t(count*4));
+            stream.write("RIFF",4);put(uint32_t(36+count*ch*2));stream.write("WAVEfmt ",8);
+            put(16);put(1,2);put(ch,2);put(hz);put(hz*ch*2);put(ch*2,2);put(16,2);
+            stream.write("data",4);put(uint32_t(count*ch*2));
             int64_t written=0;
             for (int64_t i=beginFrame; i<endFrame && stream; ++i) {
                 int rate{},channels{};
                 std::vector<int16_t> pcm;
-                if (!getAudioS16(i,rate,channels,pcm) || rate!=48000 || channels<1 || pcm.empty()) {
+                if (!getAudioS16(i,rate,channels,pcm,hz) || rate!=hz || channels<1 || pcm.empty()) {
                     report.notes="audio decode failed"; return report;
                 }
-                const auto limit=mulDivRound(i-beginFrame+1,48000LL*profile->frame_rate_den,profile->frame_rate_num);
+                const auto limit=mulDivRound(i-beginFrame+1,int64_t(hz)*profile->frame_rate_den,profile->frame_rate_num);
                 const auto n=limit-written;
                 if (std::abs(int64_t(pcm.size()/channels)-n)>1) {report.notes="invalid audio frame duration";return report;}
-                for (int64_t k=0;k<n;++k) for (int c=0;c<2;++c)
-                    put(uint16_t(pcm[std::min<int64_t>(k,pcm.size()/channels-1)*channels+std::min(channels-1,c)]),2);
+                for (int64_t k=0;k<n;++k) {
+                    const auto base=std::min<int64_t>(k,pcm.size()/channels-1)*channels;
+                    const int l=pcm[base],r=pcm[base+std::min(channels-1,1)];
+                    if (ch==1) put(uint16_t((l+r)/2),2);
+                    else {put(uint16_t(l),2);put(uint16_t(r),2);}
+                }
+                notify(i+1-beginFrame);
                 written=limit;
             }
             stream.close();
-            if (!stream || written!=count || std::filesystem::file_size(staged.path,ec)!=uint64_t(44+count*4) || ec) {
+            if (!stream || written!=count || std::filesystem::file_size(staged.path,ec)!=uint64_t(44+count*ch*2) || ec) {
                 report.notes="incomplete WAV";return report;
             }
-            report.sampleRate=48000;
+            report.sampleRate=hz;
         }
         std::filesystem::rename(staged.path,output,ec);
         if (ec) {report.notes="destination in use";return report;}
@@ -1228,8 +1244,12 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "terminate_on_pause", 1);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "width", profile->width);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "height", profile->height);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "frequency", 48000);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "channels", 2);
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "frequency", hz);
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "channels", ch);
+    if (settings.kbps>0) {
+        auto kb=std::to_string(settings.kbps)+"k";
+        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer),"vb",kb.c_str());
+    }
     auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
     // A cut has a zero-based consumer clock. Applying the source offset a
     // second time at the consumer discards the leading frames.
@@ -1269,6 +1289,7 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         + std::chrono::seconds(static_cast<long long>(std::max<int64_t>(60, (endFrame - beginFrame) / std::max(1, fps) + 90)));
     bool timedOut = false;
     while (!mlt_consumer_is_stopped(consumer)) {
+        notify(mlt_consumer_position(consumer));
         if (std::chrono::steady_clock::now() > exportDeadline) {
             mlt_consumer_stop(consumer);
             timedOut = true;
@@ -1323,7 +1344,7 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         return report;
     }
     report.frameCount = static_cast<int>(expected);
-    report.sampleRate = 48000;
+    report.sampleRate = hz;
     report.notes = "exported via MLT avformat; frame-id and pulse comparison is done by the Python checker";
     return report;
 }
@@ -1495,7 +1516,7 @@ bool Engine::grabFrame(int64_t frame, const std::filesystem::path& ppmPath) {
     return out.good();
 }
 
-bool Engine::getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vector<int16_t>& pcm) {
+bool Engine::getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vector<int16_t>& pcm,int requestedRate) {
     pcm.clear();
     if (!tractor_) return false;
     auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
@@ -1507,7 +1528,7 @@ bool Engine::getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vec
     if (!fr) return false;
     void* audio = nullptr;
     mlt_audio_format afmt = mlt_audio_s16;
-    int freq = 48000;
+    int freq = requestedRate;
     int ch = 2;
     const double fps=double(profile->frame_rate_num)/profile->frame_rate_den;
     int samples=mlt_audio_calculate_frame_samples(float(fps),freq,frame);

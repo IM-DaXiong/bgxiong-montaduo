@@ -89,7 +89,9 @@ int main(int argc, char** argv) {
         if (cmd == "export-snapshot") {
             require(4, "export-snapshot <snapshot.json|-> <output.mp4>");
             const auto snapshot = Json::parse(slurp(argv[2]));
-            const auto sequence = montaduo::sequenceFromJson(snapshot.at("sequence"));
+            auto sequence = montaduo::sequenceFromJson(snapshot.at("sequence"));
+            const auto options=snapshot.value("output",Json::object());
+            if (!options.value("captions",true)) sequence.captions.clear();
 #ifdef MONTADUO_CAPTIONS
             int guiCount=1;
             char* guiArgs[]={argv[0],nullptr};
@@ -116,14 +118,53 @@ int main(int argc, char** argv) {
             count(sequence.videoTracks);
             count(sequence.audioTracks);
             if (frames <= 0) return fail("empty_timeline", "The timeline is empty");
+            auto begin=snapshot.value("beginFrame",int64_t{0});
+            auto end=snapshot.value("endFrame",int64_t{frames});
+            if (begin<0 || end<=begin || end>frames) return fail("invalid_range","expected [beginFrame,endFrame) in project frames");
+            const auto width=options.value("width",sequence.width),height=options.value("height",sequence.height);
+            const auto fps=options.value("fps",0);
+            if (width<16 || width>8192 || height<16 || height>8192 || width%2 || height%2 || (fps && (fps<1 || fps>120)))
+                return fail("output_format","Use even frame sizes and valid output rate");
+            const auto old=sequence.frameRate;
+            const auto mapFrame=[&](int64_t n)->int64_t{return fps?montaduo::mulDivRound(n,int64_t(fps)*old.den,old.num):n;};
+            if (width!=sequence.width || height!=sequence.height || fps) {
+                for (auto* tracks:{&sequence.videoTracks,&sequence.audioTracks}) for (auto& t:*tracks) for (auto& c:t.clips) {
+                    if (!c.enabled) continue;
+                    c.timeline={mapFrame(c.timeline.begin),mapFrame(c.timeline.end)};
+                    if (c.timeline.empty()) return fail("short_clip","A clip is shorter than one output frame");
+                    c.audio.fadeInFrames=mapFrame(c.audio.fadeInFrames);
+                    c.audio.fadeOutFrames=mapFrame(c.audio.fadeOutFrames);
+                    auto& image=c.transform;
+                    image.fadeIn=int(mapFrame(image.fadeIn));
+                    image.fadeOut=int(mapFrame(image.fadeOut));
+                    auto convert=[&](auto& p){p.x*=double(width)/sequence.width;p.y*=double(height)/sequence.height;};
+                    convert(image);
+                    int64_t previous=-1;
+                    for (auto& k:image.keys) {
+                        k.frame=mapFrame(k.frame);
+                        if (k.frame<=previous) return fail("short_keys","Keyframes collide at the selected output rate");
+                        previous=k.frame;convert(k);
+                    }
+                }
+                for (auto& c:sequence.captions) {
+                    c.begin=mapFrame(c.begin);c.end=mapFrame(c.end);
+                    if (c.end<=c.begin) return fail("short_caption","Caption is shorter than one output frame");
+                }
+                begin=mapFrame(begin);end=mapFrame(end);
+                sequence.width=width;sequence.height=height;
+                if (fps) sequence.frameRate={fps,1};
+            }
+            montaduo::media::EncodeSettings settings;
+            settings.rate=options.value("rate",48000);
+            settings.channels=options.value("channels",2);
+            settings.kbps=options.value("kbps",0);
+            if (options.value("progress",false))
+                settings.progress=[](int p){std::cerr<<"MD_PROGRESS "<<p<<std::endl;};
             montaduo::media::Engine engine;
             engine.setMediaInputs(std::move(media));
             if (!engine.ok() || !engine.buildGraph(sequence)) return fail("media_graph", engine.error());
             const auto destination = std::filesystem::absolute(montaduo::pathFromUtf8(argv[3]));
-            const auto begin=snapshot.value("beginFrame",int64_t{0});
-            const auto end=snapshot.value("endFrame",int64_t{frames});
-            if (begin<0 || end<=begin || end>frames) return fail("invalid_range","expected [beginFrame,endFrame) in project frames");
-            const auto report = engine.exportRange(destination,begin,end,static_cast<int>(sequence.frameRate.toDouble()));
+            const auto report = engine.exportRange(destination,begin,end,static_cast<int>(sequence.frameRate.toDouble()),settings);
             if (report.frameCount <= 0) return fail("export", report.notes);
             std::cout << Json({{"ok", true}, {"frames", report.frameCount}, {"revision", sequence.revision}}).dump() << "\n";
             return 0;

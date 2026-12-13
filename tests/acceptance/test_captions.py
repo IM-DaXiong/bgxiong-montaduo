@@ -59,3 +59,19 @@ with tempfile.TemporaryDirectory() as folder:
     changes=[diff(a[i:i+n],b[i:i+n]) for i in range(0,len(a),n)]
     print(changes,flush=True)
     assert [i+20 for i,d in enumerate(changes) if d>100]==list(range(24,48))
+    for ext in ["mp4","wav"]:
+        path=root/("custom."+ext)
+        data=dict(sequence=seq,media={"av":dict(kind="video",hasAudio=True,path=str(media))},beginFrame=24,endFrame=96,
+            output=dict(width=180,height=320,fps=30,kbps=900,channels=1,rate=44100,captions=False,progress=True))
+        rendered=run(cli,"export-snapshot","-",path,data=data)
+        assert b"MD_PROGRESS " in rendered.stderr
+        streams=json.loads(run("ffprobe","-v","error","-show_streams","-of","json",path).stdout)["streams"]
+        audio=next(s for s in streams if s["codec_type"]=="audio")
+        assert int(audio["sample_rate"])==44100 and audio["channels"]==1
+        assert abs(float(audio["duration"])-3)<.03
+        if ext=="mp4":
+            video=next(s for s in streams if s["codec_type"]=="video")
+            assert (video["width"],video["height"],video["r_frame_rate"],int(video["nb_frames"]))==(180,320,"30/1",90)
+        else:
+            assert int(audio["duration_ts"])==132300
+        print("PASS output overrides",ext)

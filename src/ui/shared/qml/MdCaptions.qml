@@ -158,7 +158,7 @@ MdDialog {
                     LabelText { text:"字距" }
                     Numeric { key:"spacing" }
                     MdButton { text:"底色"; flat:!dlg.cue?.background; onClicked:dlg.update("background",!dlg.cue.background) }
-                    MdButton { text:dlg.cue?.visible?"已烧录":"不烧录"; onClicked:dlg.update("visible",!dlg.cue.visible) }
+                    MdButton { text:dlg.cue?.visible?"烧录":"不烧录"; onClicked:dlg.update("visible",!dlg.cue.visible) }
                 }
                 RowLayout {
                     MdButton {
@@ -187,7 +187,9 @@ MdDialog {
             }
         }
         RowLayout {
+            LabelText { text:"查找" }
             Field { id: find; Layout.fillWidth:true }
+            LabelText { text:"替换为" }
             Field { id: replacement; Layout.fillWidth:true }
             MdButton {
                 text:"替换本轨"; enabled:find.text.length>0

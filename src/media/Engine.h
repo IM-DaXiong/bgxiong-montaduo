@@ -3,6 +3,7 @@
 #include "MediaProbe.h"
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -10,6 +11,11 @@
 namespace montaduo::media {
 
 std::filesystem::path defaultMltPrefix();
+
+struct EncodeSettings {
+    int rate{48000},channels{2},kbps{};
+    std::function<void(int)> progress;
+};
 
 struct MediaInput {
     std::filesystem::path path;
@@ -114,9 +120,9 @@ public:
     std::string sampleNvidiaUtilization();
     SeekReport measureSeek(const std::string& label, int count, uint32_t seed, bool hot, int rounds = 3);
     PlayReport measurePlayback(const std::string& label, double seconds, int fps);
-    ExportReport exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps);
+    ExportReport exportRange(const std::filesystem::path& output, int64_t beginFrame, int64_t endFrame, int fps, const EncodeSettings& settings={});
     const std::string& graphLog() const { return graphLog_; }
-    bool getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vector<int16_t>& pcm);
+    bool getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vector<int16_t>& pcm,int requestedRate=48000);
     AuditionReport auditionToSpeakers(int64_t startFrame, int milliseconds);
 
 private:

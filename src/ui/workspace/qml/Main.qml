@@ -11,12 +11,36 @@ ApplicationWindow {
     MdCaptions { id: subtitles; anchors.centerIn: parent; width: Math.min(root.width-32,930); height: Math.min(root.height-32,590) }
     MdDialog {
         id: renderDialog
+        objectName: "renderDialog"
         anchors.centerIn: parent
         heading: "导出"
         width: Math.min(root.width-48,570)
         property string format: "mp4"
         property bool marked: false
-        onOpened: addJob.forceActiveFocus()
+        property string warnings: ""
+        property int sizeOption: 0
+        property int fps: 0
+        property int channels: 2
+        property int rate: 48000
+        property bool burn: true
+        function settings() {
+            const s={}
+            if (format!=="wav") {
+                s.captions=burn
+                if (sizeOption>0) {
+                    const sizes=[[0,0],[1280,720],[1920,1080],[720,1280],[1080,1920]]
+                    s.width=sizes[sizeOption][0]
+                    s.height=sizes[sizeOption][1]
+                }
+            }
+            if (format!=="png") { s.rate=rate;s.channels=channels }
+            if (format==="mp4") {s.fps=fps;s.kbps=Number(bitrate.text)||0}
+            return s
+        }
+        onOpened: {
+            addJob.forceActiveFocus()
+            Qt.callLater(()=>{if (visible) warnings=backend.renderWarnings()})
+        }
         contentItem: ColumnLayout {
             spacing: 10
             RowLayout {
@@ -24,7 +48,7 @@ ApplicationWindow {
                     model: ["mp4","wav","png"]
                     MdButton {
                         required property string modelData
-                        text: modelData==="mp4"?"MP4 · H.264 / AAC":modelData==="wav"?"WAV · 48 kHz":"PNG · 当前帧"
+                        text: modelData==="mp4"?"MP4 · H.264 / AAC":modelData==="wav"?"WAV":"PNG · 当前帧"
                         flat: modelData!==renderDialog.format
                         onClicked: renderDialog.format=modelData
                     }
@@ -44,10 +68,69 @@ ApplicationWindow {
                     text: renderDialog.marked?backend.programIn+" – "+(backend.programOut-1)+" 帧":""
                 }
             }
+            RowLayout {
+                visible:renderDialog.format!=="wav"
+                Repeater {
+                    model:["工程画幅","横 720p","横 1080p","竖 720p","竖 1080p"]
+                    MdButton {
+                        required property int index
+                        required property string modelData
+                        text:modelData;flat:renderDialog.sizeOption!==index
+                        onClicked:renderDialog.sizeOption=index
+                    }
+                }
+            }
+            RowLayout {
+                visible:renderDialog.format==="mp4"
+                Repeater {
+                    model:[0,24,25,30,50,60]
+                    MdButton {
+                        required property int modelData
+                        text:modelData?String(modelData):"工程帧率"
+                        flat:renderDialog.fps!==modelData
+                        implicitWidth:modelData?38:88
+                        onClicked:renderDialog.fps=modelData
+                    }
+                }
+                Text { text:"kbps"; color:backend.displaySkin.text }
+                TextField {
+                    id:bitrate
+                    Layout.preferredWidth:88
+                    selectByMouse:true
+                    placeholderText:"自动"
+                    validator:IntValidator {bottom:1;top:200000}
+                    color:backend.displaySkin.text
+                    background:Rectangle {color:backend.displaySkin.bgSunken;radius:3}
+                }
+            }
+            RowLayout {
+                visible:renderDialog.format!=="png"
+                Repeater {
+                    model:[44100,48000]
+                    MdButton {
+                        required property int modelData
+                        text:(modelData/1000)+" kHz";flat:renderDialog.rate!==modelData
+                        onClicked:renderDialog.rate=modelData
+                    }
+                }
+                MdButton {text:"单声道";flat:renderDialog.channels!==1;onClicked:renderDialog.channels=1}
+                MdButton {text:"立体声";flat:renderDialog.channels!==2;onClicked:renderDialog.channels=2}
+            }
+            RowLayout {
+                visible:renderDialog.format!=="wav"
+                MdButton {text:renderDialog.burn?"烧录可见文字":"不烧录文字";flat:!renderDialog.burn;onClicked:renderDialog.burn=!renderDialog.burn}
+            }
+            Text {
+                Layout.fillWidth:true;wrapMode:Text.Wrap
+                visible:text.length>0
+                textFormat:Text.PlainText
+                color:backend.displaySkin.text
+                text:renderDialog.warnings
+            }
             ListView {
                 clip: true
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(210,contentHeight)
+                Layout.preferredHeight: Math.min(140,contentHeight)
                 model: backend.exportJobs
                 delegate: RowLayout {
                     required property var modelData
@@ -61,7 +144,7 @@ ApplicationWindow {
                     }
                     Text {
                         color: backend.displaySkin.textMuted
-                        text: ({queued:"排队中",running:"导出中",failed:"失败",done:"完成",canceled:"已取消"})[modelData.state]
+                        text: ({queued:"排队中",running:modelData.percent+"%",failed:modelData.error||"失败",done:"完成",canceled:"已取消"})[modelData.state]
                     }
                     MdButton {
                         text: modelData.state==="done"?"打开目录":modelData.state==="running"||modelData.state==="queued"?"取消":"重试"
@@ -74,8 +157,9 @@ ApplicationWindow {
                 MdButton {
                     id: addJob
                     text: "选择位置并导出"
-                    enabled: !renderDialog.marked || renderDialog.format==="png" || backend.programOut>backend.programIn
-                    onClicked: backend.exportMediaPrompt(renderDialog.format,renderDialog.marked)
+                    enabled: (!renderDialog.marked || renderDialog.format==="png" || backend.programOut>backend.programIn) &&
+                             (renderDialog.format!=="mp4" || !bitrate.text || bitrate.acceptableInput)
+                    onClicked: backend.exportMediaPrompt(renderDialog.format,renderDialog.marked,renderDialog.settings())
                 }
             }
         }

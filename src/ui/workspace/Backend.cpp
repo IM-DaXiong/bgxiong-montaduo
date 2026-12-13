@@ -15,6 +15,8 @@
 #include <QMap>
 #include <QSaveFile>
 #include <QBuffer>
+#include <QStorageInfo>
+#include <QFontDatabase>
 #include <QDataStream>
 #include <QThread>
 #include <set>
@@ -4888,7 +4890,39 @@ bool Backend::exportProjectPrompt()
     return exportProjectFile(path);
 }
 
-bool Backend::exportMediaPrompt(const QString& format,bool range)
+QString Backend::renderWarnings() const {
+    if (!session_) return "请先打开工程";
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    QStringList empty,muted,missing,fonts;
+    for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (const auto& track:*tracks) {
+        const auto name=QString::fromStdString(track.name.empty()?track.trackId:track.name);
+        if (track.clips.empty()) {empty<<name;continue;}
+        if (track.muted) muted<<name;
+        for (const auto& clip:track.clips) {
+            if (!clip.enabled) continue;
+            const auto rec=store.getAsset(clip.assetVersionId);
+            const auto label=QString::fromStdString(rec?rec->alias:clip.assetVersionId);
+            if (!rec || !rec->originalPath || !QFileInfo::exists(QString::fromStdString(*rec->originalPath))) missing<<label;
+            if (!track.muted && clip.audio.muted) muted<<label;
+        }
+    }
+    const auto families=QFontDatabase::families();
+    for (const auto& cue:seq.captions) {
+        const auto family=QString::fromStdString(cue.font);
+        if (cue.visible && !family.isEmpty() && !families.contains(family,Qt::CaseInsensitive)) fonts<<family;
+    }
+    QStringList warnings;
+    auto append=[&](QString title,QStringList list) {
+        if (list.empty()) return;
+        list.removeDuplicates();
+        warnings<<title+" "+list.mid(0,4).join("、")+(list.size()>4?QString(" 等 %1 项").arg(list.size()):QString{});
+    };
+    append("离线",missing);append("缺少字体，将使用替代字体",fonts);append("静音",muted);append("空轨",empty);
+    return warnings.join("  ·  ");
+}
+
+bool Backend::exportMediaPrompt(const QString& format,bool range,const QVariantMap& settings)
 {
 #ifdef MONTADUO_HAS_MEDIA
     if (format!="mp4" && format!="wav" && format!="png") return false;
@@ -4899,13 +4933,13 @@ bool Backend::exportMediaPrompt(const QString& format,bool range)
     auto path=nativeExportPath(true,format);
     if (path.isEmpty()) return false;
     if (QFileInfo(path).suffix().toLower()!=format) { refresh(QStringLiteral("请选择匹配的文件扩展名")); return false; }
-    return exportMediaFile(path,range);
+    return exportMediaFile(path,range,settings);
 #else
     return false;
 #endif
 }
 
-bool Backend::exportMediaFile(const QString& path,bool range) {
+bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& settings) {
 #ifdef MONTADUO_HAS_MEDIA
     if (!session_ || session_->store().sequenceIds().empty()) return false;
     if (path.isEmpty()) return false;
@@ -4953,8 +4987,23 @@ bool Backend::exportMediaFile(const QString& path,bool range) {
             return false;
         }
     }
+    const QFileInfo destination(path);
+    if (destination.exists() && (!destination.isFile() || !destination.isWritable())) {
+        refresh("目标不可写，请更换文件或目录");return false;
+    }
+    auto options=QJsonObject::fromVariantMap(settings);
+    options.insert("progress",true);
+    const auto rate=options.value("rate").toInt(48000),ch=options.value("channels").toInt(2);
+    const auto duration=(last-first)/sequence.frameRate.toDouble();
+    const auto kbps=options.value("kbps").toInt();
+    const qint64 need=still?0:qint64(duration*(format=="wav"?rate*ch*2.:(kbps?kbps+128:128)*125.));
+    const QStorageInfo disk(destination.absolutePath());
+    if (disk.isValid() && disk.bytesAvailable()>=0 && disk.bytesAvailable()<need) {
+        refresh("保存空间不足，请更换磁盘");return false;
+    }
+    auto parsed=nlohmann::json::parse(QJsonDocument(options).toJson().toStdString());
     const auto snapshot=QByteArray::fromStdString(nlohmann::json{
-        {"sequence",montaduo::toJson(sequence)},{"media",media},{"beginFrame",first},{"endFrame",last}
+        {"output",parsed},{"sequence",montaduo::toJson(sequence)},{"media",media},{"beginFrame",first},{"endFrame",last}
     }.dump());
     renders_.append(RenderJob{++nextRender_,path,snapshot,revision,"queued"});
     exportInProgress_=true;
@@ -4970,7 +5019,7 @@ bool Backend::exportMediaFile(const QString& path,bool range) {
 QVariantList Backend::exportJobs() const {
     QVariantList jobs;
     for (const auto& j:renders_) jobs.append(QVariantMap{{"id",j.id},{"file",QFileInfo(j.path).fileName()},
-        {"revision",j.revision},{"state",j.status}});
+        {"revision",j.revision},{"state",j.status},{"percent",j.percent},{"error",j.error}});
     return jobs;
 }
 
@@ -4986,6 +5035,8 @@ void Backend::manageExport(int id,const QString& action) {
                 QFileInfo(job.path).absoluteFilePath().compare(QFileInfo(j.path).absoluteFilePath(),Qt::CaseInsensitive)==0) return;
             j.status="queued";
             j.canceled=false;
+            j.percent=0;
+            j.error.clear();
             exportInProgress_=true;
         }
         emit exportChanged();
@@ -4997,7 +5048,7 @@ void Backend::manageExport(int id,const QString& action) {
 void Backend::endRender(bool success) {
     for (auto& job:renders_) if (job.id==runningRender_) {
         job.status=job.canceled?"canceled":success?"done":"failed";
-        if (success) job.snapshot.clear();
+        if (success) {job.snapshot.clear();job.percent=100;}
         break;
     }
     if (exportWorker_) exportWorker_->deleteLater();
@@ -5021,6 +5072,22 @@ void Backend::startRender() {
     auto temporary=std::make_shared<QTemporaryDir>(QFileInfo(path).absolutePath()+"/.render-XXXXXX");
     if (!temporary->isValid()) {endRender(false);return;}
     const auto staged=temporary->filePath("result."+QFileInfo(path).suffix().toLower());
+    connect(worker,&QProcess::readyReadStandardError,this,[this,worker] {
+        if (worker!=exportWorker_) return;
+        worker->setReadChannel(QProcess::StandardError);
+        int percent=-1;
+        while (worker->canReadLine()) {
+            const auto line=worker->readLine().trimmed();
+            if (line.startsWith("MD_PROGRESS ")) percent=line.mid(12).toInt();
+            else qWarning().noquote()<<line;
+        }
+        if (percent<0) return;
+        for (auto& j:renders_) if (j.id==runningRender_) {
+            j.percent=std::clamp(percent,0,99);
+            break;
+        }
+        emit exportChanged();
+    });
     connect(worker,&QProcess::started,worker,[worker,snapshot]{
         worker->write(snapshot);
         worker->closeWriteChannel();
@@ -5037,7 +5104,13 @@ void Backend::startRender() {
             std::filesystem::rename(montaduo::pathFromUtf8(staged.toStdString()),montaduo::pathFromUtf8(path.toStdString()),ec);
             promoted=!ec;
         }
-        if (!promoted) qWarning().noquote()<<worker->readAllStandardOutput()<<worker->readAllStandardError();
+        if (!promoted) {
+            const auto message=worker->readAllStandardOutput()+worker->readAllStandardError();
+            qWarning().noquote()<<message;
+            for (auto& j:renders_) if (j.id==runningRender_ && !j.canceled)
+                j.error=message.contains("media_changed")?"原件已变更":message.contains("short_")?"请提高帧率":
+                    message.contains("media_graph")?"检查素材和效果":code==0?"请关闭目标文件":"检查参数及空间";
+        }
         endRender(promoted);
     });
     worker->setWorkingDirectory(QCoreApplication::applicationDirPath());
