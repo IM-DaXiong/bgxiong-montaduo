@@ -3550,7 +3550,7 @@ bool Backend::unlinkSelected() {
 }
 
 #ifdef _WIN32
-static QString nativeOpenJsonFile(QWindow* owner)
+static QString nativeOpenJsonFile(QWindow* owner,bool captions=false)
 {
     std::wstring buf(32768, L'\0');
     OPENFILENAMEW ofn{};
@@ -3558,15 +3558,15 @@ static QString nativeOpenJsonFile(QWindow* owner)
     ofn.hwndOwner = owner ? reinterpret_cast<HWND>(owner->winId()) : nativeDialogOwnerHwnd();
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
-    ofn.lpstrFilter = L"Canvas JSON\0*.json\0All files\0*.*\0";
+    ofn.lpstrFilter = captions?L"字幕文件\0*.srt;*.vtt\0":L"Canvas JSON\0*.json\0All files\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
-    ofn.lpstrTitle = L"\u5bfc\u5165\u753b\u5e03 JSON";
+    ofn.lpstrTitle = captions?L"导入字幕":L"\u5bfc\u5165\u753b\u5e03 JSON";
     if (!GetOpenFileNameW(&ofn)) return {};
     return QString::fromWCharArray(buf.c_str());
 }
 #else
-static QString nativeOpenJsonFile(QWindow*) { return {}; }
+static QString nativeOpenJsonFile(QWindow*,bool=false) { return {}; }
 #endif
 
 QString Backend::chooseCanvasFile()
@@ -4538,17 +4538,104 @@ static QString nativeExportPath(bool video,const QString& format={})
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
-    ofn.lpstrFilter = format=="png"?L"PNG (*.png)\0*.png\0":format=="wav"?L"WAV (*.wav)\0*.wav\0":video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
+    ofn.lpstrFilter = format=="srt"?L"SRT\0*.srt\0":format=="vtt"?L"WebVTT\0*.vtt\0":format=="png"?L"PNG (*.png)\0*.png\0":format=="wav"?L"WAV (*.wav)\0*.wav\0":video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST;
     ofn.lpstrTitle = L"\u5bfc\u51fa\u5de5\u7a0b";
-    ofn.lpstrDefExt = format=="png"?L"png":format=="wav"?L"wav":video ? L"mp4" : L"json";
+    ofn.lpstrDefExt = format=="srt"?L"srt":format=="vtt"?L"vtt":format=="png"?L"png":format=="wav"?L"wav":video ? L"mp4" : L"json";
     if (!GetSaveFileNameW(&ofn)) return {};
     return QString::fromWCharArray(buf.c_str());
 }
 #else
 static QString nativeExportPath(bool,const QString& = {}) { return {}; }
 #endif
+
+QString Backend::captionData() const {
+    if (!session_) return "[]";
+    auto& store=session_->store();
+    return QString::fromStdString(nlohmann::json(store.loadSequence(store.sequenceIds().front()).captions).dump());
+}
+
+bool Backend::saveCaptions(const QString& json,int expectedRevision) {
+    if (!session_ || revision()!=expectedRevision) { refresh("工程已变化，请重新打开字幕");return false; }
+    try {
+        auto cues=nlohmann::json::parse(json.toStdString()).get<std::vector<montaduo::Cue>>();
+        std::stable_sort(cues.begin(),cues.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
+        return commitOps({montaduo::SetCaptions{std::move(cues)}},"编辑字幕");
+    } catch (...) { refresh("请检查字幕文字、时间和样式");return false; }
+}
+
+QString Backend::importCaptions(const QString& path) {
+    if (!session_) return {};
+    auto file=path.isEmpty()?nativeOpenJsonFile(QGuiApplication::focusWindow(),true):path;
+    if (file.isEmpty()) return {};
+    QFile input(file);
+    if (!input.open(QIODevice::ReadOnly) || input.size()>16*1024*1024) {refresh("请检查字幕文件及大小（最大 16 MB）");return {}; }
+    auto bytes=input.readAll();
+    if (!bytes.isValidUtf8()) {refresh("请先将字幕另存为 UTF-8");return {}; }
+    QString doc=QString::fromUtf8(bytes).replace("\r\n","\n").replace('\r','\n').trimmed();
+    static const QRegularExpression timing(R"(^(?:(\d{1,3}):)?(\d\d):(\d\d)[,.](\d{3})\s+-->\s+(?:(\d{1,3}):)?(\d\d):(\d\d)[,.](\d{3})(?:\s+.*)?$)");
+    auto& store=session_->store();
+    const double fps=double(store.frameRateNum())/store.frameRateDen();
+    std::vector<montaduo::Cue> cues;
+    auto invalid=[this]()->QString {refresh("字幕时码或正文有误，请检查文件");return {};};
+    for (auto block:doc.split(QRegularExpression("\\n[ \\t]*\\n+"),Qt::SkipEmptyParts)) {
+        auto lines=block.trimmed().split('\n');
+        if (lines.first().startsWith("WEBVTT") || lines.first().startsWith("NOTE ") ||
+            lines.first()=="STYLE" || lines.first()=="REGION") continue;
+        if (!lines.first().contains("-->")) lines.removeFirst();
+        if (lines.size()<2) return invalid();
+        const auto match=timing.match(lines.takeFirst().trimmed());
+        if (!match.hasMatch()) return invalid();
+        auto frame=[&](int i) -> qint64 {
+            auto n=[&](int j){return match.captured(i+j).toInt();};
+            if (n(1)>59 || n(2)>59) return -1;
+            return qRound64((n(0)*3600+n(1)*60+n(2)+n(3)/1000.)*fps);
+        };
+        montaduo::Cue cue;
+        cue.begin=frame(1);
+        cue.end=frame(5);
+        cue.text=lines.join('\n').trimmed().toStdString();
+        if (cue.begin<0 || cue.end<=cue.begin || cue.text.empty()) return invalid();
+        cues.push_back(std::move(cue));
+    }
+    if (cues.empty()) return invalid();
+    return QString::fromStdString(nlohmann::json(cues).dump());
+}
+
+bool Backend::exportCaptions(const QString& json,const QString& format,const QString& path) {
+    if (!session_ || (format!="srt" && format!="vtt")) return false;
+    auto& store=session_->store();
+    auto stamp=[&](qint64 f) {
+        auto t=qRound64(1000.*f*store.frameRateDen()/store.frameRateNum());
+        return QString("%1:%2:%3%4%5").arg(t/3600000,2,10,QChar('0')).arg(t/60000%60,2,10,QChar('0'))
+            .arg(t/1000%60,2,10,QChar('0')).arg(format=="srt"?",":".").arg(t%1000,3,10,QChar('0'));
+    };
+    QString body=format=="vtt"?"WEBVTT\n\n":"";
+    int index=0;
+    try {
+        auto cues=nlohmann::json::parse(json.toStdString()).get<std::vector<montaduo::Cue>>();
+        std::stable_sort(cues.begin(),cues.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
+        for (const auto& c:cues) {
+            if (c.title) continue;
+            if (c.begin<0 || c.end<=c.begin || c.text.empty()) {refresh("请检查字幕起止帧及正文");return false;}
+            auto text=QString::fromStdString(c.text);
+            text.replace("\n\n","\n \n");
+            body+=QString::number(++index)+"\n"+stamp(c.begin)+" --> "+stamp(c.end)+"\n"+text+"\n\n";
+        }
+    } catch (...) {refresh("请检查字幕格式");return false;}
+    if (!index) {refresh("当前语言没有可导出的字幕");return false;}
+    auto file=path.isEmpty()?nativeExportPath(false,format):path;
+    if (file.isEmpty()) return false;
+    if (QFileInfo(file).suffix().toLower()!=format) {refresh("请选择对应的字幕扩展名");return false;}
+    QSaveFile out(file);
+    auto data=body.toUtf8();
+    if (!out.open(QIODevice::WriteOnly) || out.write(data)!=data.size() || !out.commit()) {
+        refresh("未能保存字幕，请更换目录");return false;
+    }
+    refresh("已导出字幕 "+file);
+    return true;
+}
 
 bool Backend::exportProjectFile(const QString& path)
 {

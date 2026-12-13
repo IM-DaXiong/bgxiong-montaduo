@@ -4,6 +4,8 @@
 #include <stdexcept>
 
 namespace montaduo {
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline)
+
 
 inline nlohmann::json toJson(const Rational& r) { return {{"num", r.num}, {"den", r.den}}; }
 inline Rational rationalFromJson(const nlohmann::json& j) {
@@ -61,6 +63,7 @@ inline nlohmann::json toJson(const Sequence& s) {
             {"audioChannels", s.audioChannels},
             {"colorSpace", s.colorSpace},
             {"revision", s.revision},
+            {"captions",s.captions},
             {"videoTracks", video},
             {"audioTracks", audio}};
 }

@@ -85,6 +85,8 @@ static void ensureBin(sqlite3* db) {
         CREATE INDEX IF NOT EXISTS ix_generation_asset ON generation(asset_version_id);
         CREATE INDEX IF NOT EXISTS ix_token_asset ON short_token(asset_version_id);
         CREATE INDEX IF NOT EXISTS ix_clip_asset ON clip(asset_version_id);
+        CREATE TABLE IF NOT EXISTS sequence_captions (
+            sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, cues TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS clip_balance (
            clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE,pan REAL NOT NULL
         );
@@ -347,6 +349,10 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
     auto rev = prepare(db, "SELECT MAX(revision) FROM revision");
     check(sqlite3_step(rev.get()), db, "revision");
     seq.revision = sqlite3_column_int64(rev.get(), 0);
+    auto captions=prepare(db,"SELECT cues FROM sequence_captions WHERE sequence_id=?");
+    bindText(captions.get(),1,sequenceId);
+    if (sqlite3_step(captions.get())==SQLITE_ROW)
+        seq.captions=nlohmann::json::parse(columnText(captions.get(),0)).get<std::vector<Cue>>();
 
     auto tracks = prepare(db,
                           "SELECT track_id,kind,track_index,locked,muted,gain_db,name,hidden,solo,target,pan FROM track LEFT JOIN track_state USING(track_id) LEFT JOIN track_balance USING(track_id) WHERE sequence_id=? "
@@ -402,6 +408,10 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
 }
 
 void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
+    auto captions=prepare(db,"INSERT OR REPLACE INTO sequence_captions VALUES(?,?)");
+    bindText(captions.get(),1,seq.sequenceId);
+    bindText(captions.get(),2,nlohmann::json(seq.captions).dump());
+    check(sqlite3_step(captions.get()),db,"save captions");
     auto clear = prepare(db,
                          "DELETE FROM clip WHERE track_id IN (SELECT track_id FROM track WHERE sequence_id=?)");
     bindText(clear.get(), 1, seq.sequenceId);

@@ -10,6 +10,7 @@ Rectangle {
     border.width: backend.agentRunActive && backend.agentFollowLive ? 2 : 0
     border.color: backend.displaySkin.accentFill
 
+    signal editCaption(int index)
     property var seq: ({})
     property string sequenceText
     property real pixelsPerFrame: Number(backend.layoutValue("timelineScale", 0.8))
@@ -812,12 +813,13 @@ Rectangle {
                 id: ruler
                 objectName: "timelineRuler"
                 width: parent.width
-                height: 14
+                height: root.seq.captions?.length ? 34 : 14
                 color: backend.displaySkin.bgRaised
                 z: 3
                 Canvas {
                     id: ticks
                     anchors.fill: parent
+                    anchors.bottomMargin: ruler.height-14
                     anchors.leftMargin: root.nameWidth
                     property real offset: root.scrollX
                     property real zoomScale: root.pixelsPerFrame
@@ -880,6 +882,35 @@ Rectangle {
                     onPositionChanged: function(mouse) { if (pressed) seek(mouse, true) }
                     onReleased: function(mouse) { seek(mouse, false) }
                     onCanceled: backend.scrubMonitor(true, backend.playhead)
+                }
+                Item {
+                    x: root.nameWidth
+                    y: 14
+                    width: parent.width-x
+                    height: parent.height-y
+                    clip: true
+                    Repeater {
+                        model: root.seq.captions || []
+                        delegate: Rectangle {
+                            required property int index
+                            required property var modelData
+                            x: root.xOf(modelData.begin)-root.nameWidth
+                            width: Math.max(1,(modelData.end-modelData.begin)*root.pixelsPerFrame-1)
+                            height: 19
+                            color: backend.displaySkin.border
+                            opacity: modelData.visible ? 1 : .5
+                            Text {
+                                anchors.fill: parent; anchors.leftMargin: 3
+                                text: modelData.language+"  "+modelData.text.split("\\n")[0]
+                                textFormat: Text.PlainText; elide: Text.ElideRight; color: backend.displaySkin.text
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: backend.setPlayhead(parent.modelData.begin)
+                                onDoubleClicked: root.editCaption(parent.index)
+                            }
+                        }
+                    }
                 }
             }
 

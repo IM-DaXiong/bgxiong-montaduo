@@ -143,6 +143,8 @@ if(MONTADUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cp
   target_link_libraries(montaduo_media PUBLIC montaduo_project PRIVATE SDL2::SDL2)
   if(MONTADUO_HAVE_QT)
     target_link_libraries(montaduo_media PRIVATE Qt6::Gui)
+    target_link_libraries(montaduo-cli PRIVATE Qt6::Gui)
+    target_compile_definitions(montaduo-cli PRIVATE MONTADUO_CAPTIONS QT_NO_KEYWORDS)
     target_compile_definitions(montaduo_media PRIVATE MONTADUO_STILL_IMAGE QT_NO_KEYWORDS)
   endif()
   if(DEFINED MONTADUO_VCPKG_INSTALLED)
@@ -197,6 +199,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
       src/ui/shared/qml/MdBin.qml
       src/ui/shared/qml/MdInspector.qml
       src/ui/shared/qml/MdDialog.qml
+      src/ui/shared/qml/MdCaptions.qml
       src/ui/shared/qml/MdMenu.qml
       src/ui/shared/qml/MdTransportButton.qml
       src/ui/shared/qml/MdIconButton.qml

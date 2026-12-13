@@ -168,7 +168,7 @@ Json handle(const Json& request, ServerState& state) {
              {"additionalProperties", false}},
             false);
         add("montaduo_project_status", "Read the open project's path, revision and sequences.", emptyObjectSchema(), true);
-        add("montaduo_preview_edit", "Preview an edit batch without writing. The batch object is the edit-batch contract.",
+        add("montaduo_preview_edit", "Preview an edit batch without writing. Check advertised operations first. Frame ranges are half-open. setCaptions replaces all cues.",
             {{"type", "object"},
              {"properties", {{"batch", editSchema}}},
              {"required", Json::array({"batch"})},

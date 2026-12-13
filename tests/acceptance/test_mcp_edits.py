@@ -92,6 +92,9 @@ def main():
         assert status["revision"] == 2 and status["projectId"] == "mcp-p1", status
         preview_tool = next(t for t in by_id[2]["result"]["tools"] if t["name"] == "montaduo_preview_edit")
         batch_schema = preview_tool["inputSchema"]["properties"]["batch"]
+        choices=batch_schema["properties"]["operations"]["items"]["oneOf"]
+        ops={item["properties"]["op"]["const"] for item in choices}
+        assert {"setCaptions","setClipMembership","openSpace","closeGap","extractRange","editTrack"} <= ops
         assert "projectId" in batch_schema["properties"] and "operations" in batch_schema["required"], batch_schema
         insert_schema = next(item for item in batch_schema["properties"]["operations"]["items"]["oneOf"] if item["properties"]["op"]["const"] == "insertClip")
         assert {"trackId", "clipId", "assetVersionId", "timeline", "sourceStart", "sourceEnd"} <= set(insert_schema["required"])

@@ -564,6 +564,20 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
         [&](const auto& cmd) -> ApplyOutcome {
             using T = std::decay_t<decltype(cmd)>;
             if constexpr (std::is_same_v<T, EditTrack>) return editTrack(std::move(sequence),cmd,index);
+            else if constexpr (std::is_same_v<T, SetCaptions>) {
+                ApplyOutcome o;
+                for (const auto& c:cmd.cues) {
+                    if (c.begin<0 || c.begin>=c.end || c.end>2147483647 || c.text.empty() ||
+                        c.text.size()>65536 || c.language.empty() || c.size<8 || c.size>360 ||
+                        c.y<0 || c.y>100 || c.spacing<0 || c.spacing>60 || c.outline<0 || c.outline>20)
+                        return fail(std::move(sequence),{index,"invalid_caption","Check caption time, text and style"});
+                }
+                sequence.captions=cmd.cues;
+                pushChange(o,"setCaptions",sequence.sequenceId,{},{},{});
+                o.sequence=std::move(sequence);
+                o.ok=true;
+                return o;
+            }
             else if constexpr (std::is_same_v<T, SetClipMembership>) {
                 ApplyOutcome o;
                 Track* track=nullptr;

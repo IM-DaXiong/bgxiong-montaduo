@@ -107,6 +107,8 @@ struct SpliceRange {
     bool gapsOnly{};
 };
 
+struct SetCaptions { std::vector<Cue> cues; };
+
 struct SetClipMembership {
     Id clipId;
     std::optional<Id> groupId, linkGroupId;
@@ -120,7 +122,7 @@ struct EditTrack {
     std::string value;
 };
 
-using Command = std::variant<EditTrack,SetClipMembership, SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
+using Command = std::variant<EditTrack,SetCaptions,SetClipMembership, SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
                              RippleDeleteClip, SetTransform, SetAudioParams, SetTrackLock, SetTrackMute, SetTrackGain,
                              AddTrack, UnlinkClip>;
 

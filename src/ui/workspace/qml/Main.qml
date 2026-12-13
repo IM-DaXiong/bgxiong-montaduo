@@ -8,6 +8,7 @@ import MontaDuo
 ApplicationWindow {
     id: root
     objectName: "mainWindow"
+    MdCaptions { id: subtitles; anchors.centerIn: parent; width: Math.min(root.width-32,930); height: Math.min(root.height-32,590) }
     MdDialog {
         id: renderDialog
         anchors.centerIn: parent
@@ -235,6 +236,7 @@ ApplicationWindow {
                         onAboutToShow: { backend.refreshRecentProjects(); points = backend.recoveryPoints() }
                         Action { text: "新建工程"; onTriggered: projectFormat.open() }
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
+                        Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
                         Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
                         Action { text: "另存工程副本"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt() }
                         Action { text: "重连离线素材"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.relinkPrompt() }
@@ -458,7 +460,7 @@ ApplicationWindow {
                         rightItem: Item { id: monitorStandard; anchors.fill: parent }
                     }
                 }
-                bottomItem: MdTimeline { id: timelineSurface; anchors.fill: parent }
+                bottomItem: MdTimeline { id: timelineSurface; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
             }
 
             MdBin {

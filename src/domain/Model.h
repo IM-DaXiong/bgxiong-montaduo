@@ -57,6 +57,14 @@ struct Track {
     friend bool operator==(const Track&, const Track&) = default;
 };
 
+struct Cue {
+    int64_t begin{},end{};
+    std::string text,language{"zh"},font;
+    bool title{},background{true},visible{true};
+    int size{52},y{88},spacing{},outline{2};
+    friend bool operator==(const Cue&,const Cue&)=default;
+};
+
 struct Sequence {
     Id sequenceId;
     Rational frameRate{24, 1};
@@ -68,6 +76,7 @@ struct Sequence {
     std::vector<Track> videoTracks;
     std::vector<Track> audioTracks;
     int64_t revision{0};
+    std::vector<Cue> captions;
 };
 
 struct TimelineSnapshot {

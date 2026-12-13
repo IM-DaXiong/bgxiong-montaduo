@@ -12,6 +12,7 @@ Sequence sequenceFromJson(const nlohmann::json& document)
     seq.audioSampleRate = document.at("audioSampleRate");
     seq.audioChannels = document.at("audioChannels");
     seq.colorSpace = document.at("colorSpace").get<std::string>();
+    seq.captions=document.value("captions",std::vector<Cue>{});
     seq.revision = document.at("revision");
     const auto tracks = [](const auto& rows, TrackKind kind) {
         std::vector<Track> decoded;
@@ -71,6 +72,7 @@ std::optional<Id> optId(const nlohmann::json& j, const char* key) {
 
 Command commandFromJson(const nlohmann::json& j) {
     const auto op = j.at("op").get<std::string>();
+    if (op=="setCaptions") return SetCaptions{j.at("cues").get<std::vector<Cue>>()};
     if (op=="editTrack") return EditTrack{j.at("trackId").get<Id>(),j.at("action").get<std::string>(),j.at("value").get<std::string>()};
     if (op=="setClipMembership")
         return SetClipMembership{j.at("clipId").get<Id>(),optId(j,"groupId"),optId(j,"linkGroupId"),
@@ -143,7 +145,8 @@ nlohmann::json commandToJson(const Command& command) {
     return std::visit(
         [](const auto& cmd) -> nlohmann::json {
             using T = std::decay_t<decltype(cmd)>;
-            if constexpr (std::is_same_v<T, EditTrack>) {
+            if constexpr (std::is_same_v<T, SetCaptions>) return {{"op","setCaptions"},{"cues",cmd.cues}};
+            else if constexpr (std::is_same_v<T, EditTrack>) {
                 return {{"op","editTrack"},{"trackId",cmd.trackId},{"action",cmd.action},{"value",cmd.value}};
             } else if constexpr (std::is_same_v<T, SetClipMembership>) {
                 nlohmann::json j={{"op","setClipMembership"},{"clipId",cmd.clipId},

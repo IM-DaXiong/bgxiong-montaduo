@@ -216,6 +216,10 @@ public:
     Q_INVOKABLE void resolveCanvasChange(const QString& action);
     Q_INVOKABLE bool copyAgentHandoff();
     Q_INVOKABLE QString agentHandoffText() const;
+    Q_INVOKABLE QString captionData() const;
+    Q_INVOKABLE bool saveCaptions(const QString& json,int expectedRevision);
+    Q_INVOKABLE QString importCaptions(const QString& path = {});
+    Q_INVOKABLE bool exportCaptions(const QString& json,const QString& format,const QString& path = {});
     Q_INVOKABLE bool exportProjectPrompt();
     Q_INVOKABLE bool exportMediaPrompt(const QString& format=QStringLiteral("mp4"),bool range=false);
     bool exportMediaFile(const QString& path,bool range=false);

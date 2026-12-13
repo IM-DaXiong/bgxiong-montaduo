@@ -56,6 +56,8 @@
 
 #ifdef MONTADUO_STILL_IMAGE
 #include <QImageReader>
+#include <QGuiApplication>
+#include <QFontMetricsF>
 #include <QPainter>
 #endif
 
@@ -123,6 +125,67 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
 }
 
 #ifdef MONTADUO_STILL_IMAGE
+int paintCaptions(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,int* h,int) {
+    auto* filter=static_cast<mlt_filter>(mlt_frame_pop_service(frame));
+    auto* list=static_cast<const std::vector<Cue>*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(filter),"cues",nullptr));
+    const auto pos=mlt_properties_get_int64(MLT_FRAME_PROPERTIES(frame),"md.caption_position");
+    *format=mlt_image_rgba;
+    if (mlt_frame_get_image(frame,data,format,w,h,1) || !*data || *format!=mlt_image_rgba) return 1;
+    QImage image(*data,*w,*h,*w*4,QImage::Format_RGBA8888);
+    QPainter painter(&image);
+    if (!painter.isActive()) return 1;
+    painter.setRenderHint(QPainter::TextAntialiasing);
+    const double unit=std::min(*h/1080.,*w/608.);
+    for (const auto& c:*list) {
+        if (!c.visible || pos<c.begin || pos>=c.end) continue;
+        QFont font;
+        if (!c.font.empty()) font.setFamily(QString::fromStdString(c.font));
+        font.setPixelSize(std::max(1,qRound(std::clamp(c.size,8,360)*unit)));
+        font.setLetterSpacing(QFont::AbsoluteSpacing,std::clamp(c.spacing,0,60)*unit);
+        font.setBold(c.title);
+        painter.setFont(font);
+        const auto text=QString::fromStdString(c.text);
+        const int flags=Qt::AlignHCenter | Qt::AlignTop | Qt::TextWrapAnywhere;
+        QRectF bounds=painter.boundingRect(QRectF(0,0,*w*.88,*h),flags,text);
+        bounds.moveCenter(QPointF(*w*.5,*h*c.y/100.));
+        if (bounds.bottom()>*h*.96) bounds.moveBottom(*h*.96);
+        if (bounds.top()<*h*.04) bounds.moveTop(*h*.04);
+        if (c.background) painter.fillRect(bounds.adjusted(-10*unit,-4*unit,10*unit,4*unit),QColor(0,0,0,162));
+        bounds.setLeft(0.06*(*w));
+        bounds.setRight(0.94*(*w));
+        painter.setPen(Qt::black);
+        if (c.outline>0) {
+            double r=std::clamp(c.outline,0,20)*unit;
+            for (auto x:{-r,0.,r}) for (auto y:{-r,0.,r})
+                if (x || y) painter.drawText(bounds.translated(x,y),flags,text);
+        }
+        painter.setPen(Qt::white);
+        painter.drawText(bounds,flags,text);
+    }
+    return 0;
+}
+
+bool attachCaptions(mlt_producer producer,const std::vector<Cue>& cues) {
+    if (!qobject_cast<QGuiApplication*>(QCoreApplication::instance())) return false;
+    auto* filter=mlt_filter_new();
+    if (!filter) return false;
+    mlt_properties_set_data(MLT_FILTER_PROPERTIES(filter),"cues",new std::vector<Cue>(cues),0,
+        [](void* p){delete static_cast<std::vector<Cue>*>(p);},nullptr);
+    filter->process=[](mlt_filter f,mlt_frame frame) {
+        const auto pos=mlt_frame_get_position(frame);
+        auto* list=static_cast<const std::vector<Cue>*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(f),"cues",nullptr));
+        if (std::any_of(list->begin(),list->end(),[pos](const Cue& c){return c.visible && pos>=c.begin && pos<c.end;})) {
+            mlt_properties_set_int64(MLT_FRAME_PROPERTIES(frame),"md.caption_position",pos);
+            mlt_frame_push_service(frame,f);
+            mlt_frame_push_get_image(frame,paintCaptions);
+        }
+        return frame;
+    };
+    const int result=mlt_producer_attach(producer,filter);
+    mlt_filter_close(filter);
+    return result==0;
+}
+
 // The packaged MLT modules have no qimage producer. Decode once, then hand
 // each frame an independent buffer because downstream filters modify pixels.
 QImage loadStill(const std::filesystem::path& path) {
@@ -860,6 +923,13 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
         mlt_producer_set_in_and_out(prod, 0, minFrames_ - 1);
     }
     auto* tractorProd = mlt_tractor_producer(tractor);
+    if (!sequence.captions.empty()) {
+#ifdef MONTADUO_STILL_IMAGE
+        if (!attachCaptions(tractorProd,sequence.captions)) ++failed;
+#else
+        ++failed;
+#endif
+    }
     log << " | tractorPlaytime=" << mlt_producer_get_playtime(tractorProd)
         << " tracks=" << index << " produced=" << produced << " missing=" << missing
         << " failed=" << failed;

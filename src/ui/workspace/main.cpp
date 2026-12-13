@@ -2081,6 +2081,18 @@ int main(int argc, char* argv[]) {
         backend.clearProgramMarks();
         backend.manageExport(job,"retry");
         if (!drain() || QFileInfo(wave).size()!=192044) return 178;
+        QFile captions(tmp.filePath("sample.srt"));
+        if (!captions.open(QIODevice::WriteOnly)) return 201;
+        captions.write("1\r\n00:00:01,000 --> 00:00:02,000\r\n中文 😀\r\n多行字幕\r\n\r\n2\r\n00:00:01,750 --> 00:00:03,000\r\n第二句\r\n");
+        captions.close();
+        auto cues=backend.importCaptions(captions.fileName());
+        if (QJsonDocument::fromJson(cues.toUtf8()).array().size()!=2 || !backend.saveCaptions(cues,backend.revision())) return 202;
+        if (backend.captionData()!=cues || !backend.undo() || backend.captionData()!="[]" || !backend.redo()) return 203;
+        for (QString format:{"srt","vtt"}) {
+            auto file=tmp.filePath("copy."+format);
+            if (!backend.exportCaptions(cues,format,file) || backend.importCaptions(file)!=cues) return 204;
+        }
+        std::cout<<"PASS subtitle SRT, VTT, undo, redo"<<std::endl;
         std::cout<<"PASS PNG, frozen WAV range, queued cancel, preserve and retry"<<std::endl;
         return 0;
     }

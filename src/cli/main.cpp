@@ -67,6 +67,9 @@ static int makeUtf8Argv(char** argvFallback, char*** outArgv) {
 }
 #endif
 
+#ifdef MONTADUO_CAPTIONS
+#include <QGuiApplication>
+#endif
 int main(int argc, char** argv) {
 #ifdef _WIN32
     const int utf8Argc = makeUtf8Argv(argv, &argv);
@@ -87,6 +90,12 @@ int main(int argc, char** argv) {
             require(4, "export-snapshot <snapshot.json|-> <output.mp4>");
             const auto snapshot = Json::parse(slurp(argv[2]));
             const auto sequence = montaduo::sequenceFromJson(snapshot.at("sequence"));
+#ifdef MONTADUO_CAPTIONS
+            int guiCount=1;
+            char* guiArgs[]={argv[0],nullptr};
+            std::unique_ptr<QGuiApplication> gui;
+            if (!sequence.captions.empty()) gui=std::make_unique<QGuiApplication>(guiCount,guiArgs);
+#endif
             montaduo::media::MediaInputs media;
             for (const auto& [id, file] : snapshot.at("media").items())
                 if (file.is_string()) media[id]={montaduo::pathFromUtf8(file.get<std::string>())};
