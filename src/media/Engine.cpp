@@ -595,6 +595,23 @@ namespace {
 struct MonitorStream {
     static constexpr int capacity = 16384;
     std::atomic<int64_t> pulse{-1};
+    // ITU-R BS.1770 K-weighting at 48 kHz. The 400 ms window is
+    // momentary loudness, independent of the monitor fader and mute.
+    struct Weight {
+        double a=0,b=0,c=0,d=0;
+        double operator()(double x) {
+            const double h=1.53512485958697*x+a;
+            a=-2.69169618940638*x+1.69065929318241*h+b;
+            b=1.19839281085285*x-.73248077421585*h;
+            const double y=h+c;
+            c=-2*h+1.99004745483398*y+d;
+            d=h-.99007225036621*y;
+            return y*y;
+        }
+    } weight[2];
+    double energy[19200]{},sum=0;
+    int slot=0;
+    std::atomic<float> maxBus{0},lufs{-200};
     int silentSamples = 48000;
     float ring[capacity][2]{};
     std::atomic<int64_t> read{0}, written{0};
@@ -616,10 +633,15 @@ struct MonitorStream {
         const auto first = self.read.load();
         const auto count = std::min<int64_t>(size / 8, self.written.load() - first);
         const float level = self.gain.load();
-        float peak[2]{};
+        float peak[2]{},bus=0;
         std::memset(bytes,0,size);
         for (int64_t i=0; i<count; ++i) {
             const auto* input = self.ring[(first+i)%capacity];
+            const auto v=self.weight[0](input[0])+self.weight[1](input[1]);
+            self.sum+=v-self.energy[self.slot];
+            self.energy[self.slot]=v;
+            self.slot=(self.slot+1)%19200;
+            bus=std::max({bus,std::abs(input[0]),std::abs(input[1])});
             if (std::max(std::abs(input[0]),std::abs(input[1])) > .02f) {
                 if (self.silentSamples > 2400) self.pulse = first+i;
                 self.silentSamples = 0;
@@ -632,6 +654,8 @@ struct MonitorStream {
         }
         for (int c=0; c<2; ++c)
             self.peaks[c] = std::max(peak[c], self.peaks[c].load() * .92f);
+        self.maxBus=std::max(self.maxBus.load(),bus);
+        if (first+count>=19200) self.lufs=float(-.691+10*std::log10(std::max(1.e-20,self.sum/19200)));
         self.read = first + count;
     }
     void fill(mlt_producer producer, int begin, int end, bool loop) {
@@ -702,9 +726,51 @@ int64_t Engine::lastPulse() const {
     return s ? s->pulse.load() : -1;
 }
 
+float Engine::busPeak() const {
+    auto* s=static_cast<MonitorStream*>(listener_);
+    return s?s->maxBus.load():0;
+}
+float Engine::momentaryLufs() const {
+    auto* s=static_cast<MonitorStream*>(listener_);
+    return s?s->lufs.load():-200;
+}
 float Engine::listenPeak(int channel) const {
     auto* s = static_cast<MonitorStream*>(listener_);
     return s ? s->peaks[channel==1].load() : 0.f;
+}
+
+std::vector<std::string> Engine::inputDevices() {
+    std::vector<std::string> names;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return names;
+    const auto count=SDL_GetNumAudioDevices(1);
+    for (int i=0;i<count;++i)
+        if (const auto* name=SDL_GetAudioDeviceName(i,1)) names.emplace_back(name);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    return names;
+}
+
+unsigned Engine::startInput(const std::string& name) {
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return 0;
+    SDL_AudioSpec spec{};
+    spec.freq=48000;
+    spec.format=AUDIO_S16LSB;
+    spec.channels=1;
+    spec.samples=1024;
+    auto device=SDL_OpenAudioDevice(name.empty()?nullptr:name.c_str(),1,&spec,nullptr,0);
+    if (!device) SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    else SDL_PauseAudioDevice(device,0);
+    return device;
+}
+
+int Engine::readInput(unsigned device,char* bytes,unsigned size) {
+    if (SDL_GetAudioDeviceStatus(device)!=SDL_AUDIO_PLAYING) return -1;
+    return int(SDL_DequeueAudio(device,bytes,size));
+}
+
+void Engine::stopInput(unsigned device) {
+    if (!device) return;
+    SDL_CloseAudioDevice(device);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 std::vector<std::string> Engine::outputDevices() {

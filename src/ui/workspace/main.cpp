@@ -2034,6 +2034,52 @@ int main(int argc, char* argv[]) {
         if (clips.isEmpty() || clips.first().toObject()["timeline"].toObject()["end"].toInt()!=241) return 192;
         return 0;
     }
+    if (arguments.contains("--self-test-bus")) {
+        QTemporaryDir tmp;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"bus","Test",320,180,30,1) ||
+            !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"A1")) return 251;
+        backend.activateMonitor("program");
+        backend.monitorOptions(true,0,0,true);
+        backend.togglePlay();
+        QElapsedTimer timer;timer.start();
+        while (timer.elapsed()<4000 && backend.deviceSamples()<30000) {app.processEvents();QThread::msleep(5);}
+        std::cout<<"peak="<<backend.busPeak()<<" lufs="<<backend.busLufs()<<std::endl;
+        if (backend.leftPeak()!=0 || backend.rightPeak()!=0 || std::abs(backend.busPeak()-.125)>.002 ||
+            std::abs(backend.busLufs()+18.05)>.2) return 252;
+        backend.pause();
+        return 0;
+    }
+    if (arguments.contains("--self-test-voice")) {
+        if (qEnvironmentVariable("SDL_AUDIODRIVER")!="dummy") return 240;
+        QTemporaryDir tmp;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"voice","Test",320,180,30,1)) return 241;
+        auto waitVoice=[&](int ms) {
+            QElapsedTimer t;t.start();
+            while (t.elapsed()<ms) {app.processEvents();QThread::msleep(10);}
+        };
+        auto tracks=[&]() {return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["audioTracks"].toArray();};
+        int before=tracks().size();
+        backend.setPlayhead(17);
+        if (!backend.beginVoice("",3,0,false) || !backend.endVoice(false) || !backend.voiceState().isEmpty()) return 242;
+        for (int i=0;i<2;++i) {
+            if (!backend.beginVoice("",0,50,i!=0)) {std::cout<<backend.statusText().toStdString();return 243;}
+            waitVoice(550);
+            if (!backend.endVoice(true)) {std::cout<<backend.statusText().toStdString();return 244;}
+            auto rows=tracks();
+            if (rows.size()!=before+i+1 || backend.playhead()!=17) return 245;
+            std::cout<<QJsonDocument(rows.last().toObject()).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+            if (i && !rows.at(before).toObject()["muted"].toBool()) return 246;
+        }
+        if (!backend.undo() || tracks().size()!=before+1 || tracks().last().toObject()["muted"].toBool()) return 247;
+        if (!backend.beginVoice("",0,0,false)) return 248;
+        waitVoice(200);
+        if (!backend.endVoice(false) || tracks().size()!=before+1 ||
+            QDir(tmp.filePath("test/media")).entryList({"*.wav"},QDir::Files|QDir::Hidden).size()!=2) return 249;
+        std::cout<<"PASS dummy recording, countdown cancel, two takes, mute, undo and discard"<<std::endl;
+        return 0;
+    }
     if (arguments.contains("--self-test-processing")) {
         QTemporaryDir tmp;
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
@@ -2649,6 +2695,9 @@ int main(int argc, char* argv[]) {
         if (backend.captionData()!="[]" ||
             !backend.saveCaptions(QStringLiteral(R"([{"begin":24,"end":72,"text":"跳切之前\n字幕与声音"}])"),backend.revision())) return 225;
         settle();
+        auto* voice=win->findChild<QObject*>("voiceDialog");
+        if (!voice || !QMetaObject::invokeMethod(voice,"open") || !capture("voice.png")) return 254;
+        QMetaObject::invokeMethod(voice,"close");
         if (!QMetaObject::invokeMethod(visual,"openPanel") || !capture("visual.png")) return 226;
         const auto revision=backend.revision();
         if (!QMetaObject::invokeMethod(visual,"put",Q_ARG(QVariant,QVariant("opacity")),Q_ARG(QVariant,QVariant(.5))) ||
@@ -2659,6 +2708,20 @@ int main(int argc, char* argv[]) {
         auto* render=win->findChild<QObject*>("renderDialog");
         if (!render || !QMetaObject::invokeMethod(render,"open") || !capture("export.png")) return 229;
         QMetaObject::invokeMethod(render,"close");
+        if (!backend.saveCaptions(QStringLiteral(R"([{"begin":24,"end":72,"text":"双语","language":"zh"},{"begin":24,"end":72,"text":"English","language":"en","visible":false},{"begin":24,"end":72,"text":"标题","title":true}])"),backend.revision())) return 255;
+        if (!capture("lanes.png")) return 256;
+        auto* lanes=win->findChild<QObject*>("captionLanes");
+        if (!lanes || lanes->property("contentHeight").toInt()!=60) return 257;
+        if (!QMetaObject::invokeMethod(dlg,"editCue",Q_ARG(QVariant,QVariant(0))) ||
+            !QMetaObject::invokeMethod(dlg,"alignAudio")) return 258;
+        settle();
+        const auto cue=dlg->property("cue").value<QJSValue>();
+        const auto sound=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["audioTracks"].toArray().first()
+            .toObject()["clips"].toArray().first().toObject()["timeline"].toObject();
+        std::cout<<"caption="<<cue.property("begin").toInt()<<","<<cue.property("end").toInt()<<" sound="<<sound["end"].toInt()<<std::endl;
+        if (!cue.isObject() || cue.property("begin").toInt()!=sound["begin"].toInt() ||
+            cue.property("end").toInt()!=sound["end"].toInt() || sound["end"].toInt()!=240) return 259;
+        QMetaObject::invokeMethod(dlg,"close");
         backend.createProject(QDir(layoutOut).filePath("empty"),"empty","Empty",640,360);
         return 0;
     }

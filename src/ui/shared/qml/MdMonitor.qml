@@ -274,6 +274,14 @@ Item {
                         onAboutToShow: devices = [""].concat(Array.from(backend.outputDevices()))
                         background: Rectangle { color: backend.displaySkin.mediaMatte; radius: 4 }
                         contentItem: ColumnLayout {
+                            Text {
+                                Layout.fillWidth: true
+                                visible: root.focusedDeck && backend.playing
+                                color: backend.busPeak>=1 ? backend.displaySkin.playhead : backend.displaySkin.text
+                                wrapMode:Text.Wrap
+                                text: "总线峰值 "+(backend.busPeak>0?(20*Math.log10(backend.busPeak)).toFixed(1):"−∞")+" dBFS  "+
+                                      (backend.busLufs> -150?backend.busLufs.toFixed(1):"—")+" LUFS-M"+(backend.busPeak>=1?"  削波风险":"")
+                            }
                             Slider {
                                 Accessible.name: "监听音量"
                                 Layout.fillWidth: true

@@ -9,6 +9,7 @@
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <QTemporaryFile>
 #include <QElapsedTimer>
 #include <QTemporaryDir>
 #include <QVariant>
@@ -25,6 +26,7 @@
 
 class Backend : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QString voiceState READ voiceState NOTIFY voiceChanged)
     Q_PROPERTY(bool processingClip READ processingClip NOTIFY processingClipChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectChanged)
@@ -39,6 +41,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString proxyState READ proxyState NOTIFY proxyChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(QString outputDevice READ outputDevice NOTIFY outputDeviceChanged)
+    Q_PROPERTY(double busPeak READ busPeak NOTIFY levelsChanged)
+    Q_PROPERTY(double busLufs READ busLufs NOTIFY levelsChanged)
     Q_PROPERTY(double leftPeak READ leftPeak NOTIFY levelsChanged)
     Q_PROPERTY(double rightPeak READ rightPeak NOTIFY levelsChanged)
     Q_PROPERTY(int playhead READ playhead NOTIFY playheadChanged)
@@ -78,7 +82,11 @@ class Backend : public QObject {
     Q_PROPERTY(qint64 agentRunRevision READ agentRunRevision NOTIFY agentRunChanged)
 public:
     explicit Backend(QObject* parent = nullptr);
-    ~Backend() override { if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
+    ~Backend() override { releaseInput(); if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
+    QString voiceState() const {return voiceLabel_;}
+    Q_INVOKABLE QStringList voiceDevices() const;
+    Q_INVOKABLE bool beginVoice(const QString& name,int count,int delay,bool retake);
+    Q_INVOKABLE bool endVoice(bool keep);
     bool processingClip() const {return bool(processing_);}
     Q_INVOKABLE int transitionFrames(int duration=0);
     Q_INVOKABLE bool processClip(const QString& action,double parameter=1,bool pitch=true);
@@ -198,6 +206,8 @@ public:
     QString outputDevice() const { return outputDevice_; }
     Q_INVOKABLE QStringList outputDevices() const;
     Q_INVOKABLE void selectOutputDevice(const QString& name);
+    double busPeak() const {return busPeak_;}
+    double busLufs() const {return busLufs_;}
     double leftPeak() const { return peaks_[0]; }
     double rightPeak() const { return peaks_[1]; }
     qint64 deviceSamples() const;
@@ -301,6 +311,7 @@ signals:
     void selectionChanged();
     void framesChanged();
     void skinChanged();
+    void voiceChanged();
     void processingClipChanged();
     void importingChanged();
     void importRequested();
@@ -372,6 +383,17 @@ private:
     QTemporaryDir canvasScratch_;
     std::shared_ptr<montaduo::application::Session> session_;
     AgentRunMonitor agentMonitor_;
+    void releaseInput();
+    void voiceTick();
+    bool pumpVoice();
+    QTimer voiceTimer_;
+    QElapsedTimer voiceClock_;
+    QString voiceLabel_,voiceName_;
+    unsigned inputId_=0;
+    int voiceCount_=0,voiceSkip_=0,voiceStart_=0,voiceRevision_=0,voiceLoop_=0;
+    bool retake_=false;
+    std::string priorVoice_;
+    std::unique_ptr<QTemporaryFile> take_;
     QTimer agentPoll_;
     QString canvasBridge_;
     QString canvasRequest_;
@@ -433,6 +455,7 @@ private:
     QTimer playTimer_, auditionTimer_;
     QElapsedTimer clock_;
     QString outputDevice_;
+    double busPeak_=0,busLufs_=-200;
     double peaks_[2]{};
     qint64 playedSamples_ = 0;
     struct MonitorOptions {

@@ -18,6 +18,7 @@ MdDialog {
         notice=""
         rows=JSON.parse(backend.captionData())
         selected=i>=0 ? i : (rows.length ? 0 : -1)
+        if (cue) lang.text=cue.language
         open()
         if (selected>=0) list.positionViewAtIndex(selected,ListView.Contain)
     }
@@ -43,8 +44,28 @@ MdDialog {
     function jump(i) {
         if (i<0 || i>=rows.length) return
         selected=i
+        lang.text=cue.language
         backend.setPlayhead(cue.begin)
         list.positionViewAtIndex(i,ListView.Contain)
+    }
+    function alignAudio() {
+        const tracks=JSON.parse(backend.sequenceJson).audioTracks
+        const candidates=[]
+        for (const t of tracks) {
+            if (t.muted) continue
+            for (const c of t.clips) {
+                if (c.enabled===false || c.audio?.muted) continue
+                if (c.timeline.begin<cue.end && c.timeline.end>cue.begin)
+                    candidates.push(c)
+            }
+        }
+        let match=candidates.find(c=>c.clipId===backend.selectedClipId)
+        if (!match && candidates.length===1) match=candidates[0]
+        if (!match) {notice=candidates.length?"请先在时间线上选中要对齐的音频片段":"当前字幕没有相交的音频片段";return}
+        const copy=rows.slice()
+        copy[selected]=Object.assign({},cue,{begin:match.timeline.begin,end:match.timeline.end})
+        rows=copy
+        notice=""
     }
     function exportTrack(format) {
         backend.exportCaptions(JSON.stringify(rows.filter(c=>c.language===lang.text)),format)
@@ -80,6 +101,11 @@ MdDialog {
             MdButton { text:"加标题"; onClicked: dlg.append(true) }
             LabelText { text:"语言轨" }
             Field { id:lang; text:"zh" }
+            MdButton {
+                text:"仅显示此轨"
+                enabled: dlg.rows.some(c=>!c.title && c.language===lang.text)
+                onClicked: dlg.rows=dlg.rows.map(c=>c.title?c:Object.assign({},c,{visible:c.language===lang.text}))
+            }
             MdButton {
                 text:"导入"
                 onClicked: {
@@ -130,6 +156,7 @@ MdDialog {
                     Numeric { key:"end"; Layout.preferredWidth: 84 }
                     MdButton { text:"上一句"; onClicked: dlg.jump(dlg.selected-1) }
                     MdButton { text:"下一句"; onClicked: dlg.jump(dlg.selected+1) }
+                    MdButton { text:"对齐音频"; onClicked: dlg.alignAudio() }
                 }
                 ScrollView {
                     Layout.fillWidth: true

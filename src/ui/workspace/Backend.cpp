@@ -126,6 +126,7 @@ static std::vector<montaduo::Clip> linkGroupCopies(const montaduo::Sequence& seq
 }
 
 Backend::Backend(QObject* parent) : QObject(parent) {
+    connect(&voiceTimer_,&QTimer::timeout,this,&Backend::voiceTick);
     agentPoll_.setInterval(200);
     connect(&agentPoll_, &QTimer::timeout, this, [this]() { agentMonitor_.poll(); });
     connect(&agentMonitor_, &AgentRunMonitor::changed, this, [this]() { emit agentRunChanged(); });
@@ -529,6 +530,8 @@ static bool isCanvasProjectId(const QString& id) {
 }
 
 void Backend::activateProject(std::shared_ptr<montaduo::application::Session> next) {
+    endVoice(false);
+    priorVoice_.clear();
     cancelProcessing();
     QString clipId;
     QString assetId;
@@ -736,6 +739,7 @@ void Backend::applyShuttleTimer() {
     playTimer_.stop();
 #ifdef MONTADUO_HAS_MEDIA
     listener_.reset();
+    busPeak_=0;busLufs_=-200;
     peaks_[0] = peaks_[1] = 0;
     emit levelsChanged();
 #endif
@@ -826,11 +830,13 @@ void Backend::tickPlayback() {
             const auto span = std::llround((clockEnd_-clockStart_) * 48000. / clockFps_);
             next = !monitor_[program].loop && samples>=span ? clockEnd_ :
                 clockStart_ + qint64(std::max<qint64>(0,samples-1) * clockFps_ / 48000.);
+            busPeak_=listener_->busPeak();busLufs_=listener_->momentaryLufs();
             for (int i=0;i<2;++i) peaks_[i] = listener_->listenPeak(i);
             emit levelsChanged();
         } else {
             listener_.reset();
             refresh(QStringLiteral("监听已中断，请点击音量百分比重新选择输出设备"));
+            busPeak_=0;busLufs_=-200;
             peaks_[0] = peaks_[1] = 0;
             emit levelsChanged();
             clockStart_ = pos;
@@ -3208,6 +3214,138 @@ int nextImportIndex(montaduo::project::ProjectStore& store) {
         if (hit.shotIndex && *hit.shotIndex >= shot) shot = *hit.shotIndex + 1;
     return shot;
 }
+}
+
+QStringList Backend::voiceDevices() const {
+    QStringList names;
+#ifdef MONTADUO_HAS_MEDIA
+    for (const auto& name:montaduo::media::Engine::inputDevices()) names<<QString::fromStdString(name);
+#endif
+    return names;
+}
+
+void Backend::releaseInput() {
+    voiceTimer_.stop();
+#ifdef MONTADUO_HAS_MEDIA
+    montaduo::media::Engine::stopInput(inputId_);
+#endif
+    inputId_=0;
+}
+
+bool Backend::beginVoice(const QString& name,int count,int delay,bool retake) {
+    if (!session_ || take_ || count<0 || count>10 || delay<0 || delay>2000) return false;
+    const auto path=QDir(projectPath()).filePath("media");
+    if (!QDir().mkpath(path)) {refresh("工程目录不可写");return false;}
+    auto file=std::make_unique<QTemporaryFile>(path+"/.voice-XXXXXX.wav");
+    if (!file->open() || file->write(QByteArray(44,0))!=44) {refresh("无法创建录音文件");return false;}
+    pause();
+    activateMonitor("program");
+    take_=std::move(file);
+    voiceStart_=playhead_;
+    voiceRevision_=revision();
+    voiceLoop_=monitor_[1].loop;
+    voiceName_=name;
+    voiceCount_=count;
+    voiceSkip_=delay*96;
+    retake_=retake;
+    voiceClock_.restart();
+    voiceTimer_.start(40);
+    voiceTick();
+    return bool(take_);
+}
+
+bool Backend::pumpVoice() {
+#ifdef MONTADUO_HAS_MEDIA
+    char data[16384];
+    for (;;) {
+        int n=montaduo::media::Engine::readInput(inputId_,data,sizeof data);
+        if (n<0 || take_->size()>4000000000LL) return false;
+        if (!n) return true;
+        int skip=std::min(n,voiceSkip_);
+        voiceSkip_-=skip;
+        if (n>skip && take_->write(data+skip,n-skip)!=n-skip) return false;
+    }
+#else
+    return false;
+#endif
+}
+
+void Backend::voiceTick() {
+    if (!take_) return;
+    const auto remain=voiceCount_-voiceClock_.elapsed()/1000;
+    QString text;
+    if (!inputId_ && remain>0) text=QString("倒数 %1").arg(remain);
+    else {
+        if (!inputId_) {
+#ifdef MONTADUO_HAS_MEDIA
+            inputId_=montaduo::media::Engine::startInput(voiceName_.toStdString());
+#endif
+            if (!inputId_) {endVoice(false);refresh("无法打开输入设备，请检查麦克风权限和设备");return;}
+            monitor_[1].loop=0;
+            if (voiceStart_<programLength_-1) togglePlay();
+        }
+        if (!pumpVoice()) {endVoice(true);refresh("录音中断，请检查设备和磁盘空间");return;}
+        text=QString("正在录音 %1 秒").arg((take_->size()-44)/96000.,0,'f',1);
+    }
+    if (text!=voiceLabel_) {voiceLabel_=text;emit voiceChanged();}
+}
+
+bool Backend::endVoice(bool keep) {
+    if (!take_) return false;
+    if (inputId_ && keep) pumpVoice();
+    releaseInput();
+    auto file=std::move(take_);
+    pause();
+    monitor_[1].loop=voiceLoop_;
+    setPlayhead(voiceStart_);
+    voiceLabel_.clear();
+    emit voiceChanged();
+    if (!keep) return true;
+    const quint32 bytes=quint32(file->size()-44);
+    if (!bytes || !file->seek(0)) {refresh("未录到声音数据，请重试");return false;}
+    QDataStream wav(file.get());
+    wav.setByteOrder(QDataStream::LittleEndian);
+    wav.writeRawData("RIFF",4);
+    wav<<quint32(36+bytes);
+    wav.writeRawData("WAVEfmt ",8);
+    wav<<quint32(16)<<quint16(1)<<quint16(1)<<quint32(48000)<<quint32(96000)<<quint16(2)<<quint16(16);
+    wav.writeRawData("data",4);
+    wav<<bytes;
+    if (wav.status()!=QDataStream::Ok || !file->flush()) {refresh("写入录音失败，请检查磁盘空间");return false;}
+    file->close();
+    try {
+        auto rec=prepareImport(file->fileName());
+        if (!rec) {refresh("录音无法解码，请重试");return false;}
+        auto& store=session_->store();
+        auto seq=store.loadSequence(store.sequenceIds().front());
+        const auto frames=rec->frames(seq.frameRate);
+        if (frames<=0) {refresh("录音过短，请重试");return false;}
+        const auto name=QString::fromStdString(rec->assetVersionId)+".wav";
+        const auto dest=QDir(projectPath()).filePath("media/"+name);
+        if (!file->rename(dest)) {refresh("无法保存旁白，请检查工程目录");return false;}
+        rec->alias=("旁白 "+QDateTime::currentDateTime().toString("HH-mm-ss")).toStdString();
+        rec->originalPath=dest.toStdString();
+        rec->relativePath=("media/"+name).toStdString();
+        rec->shotIndex=nextImportIndex(store);
+        store.upsertAsset(*rec);
+        file->setAutoRemove(false);
+        ++canvasMediaEdits_;
+        if (seq.revision!=voiceRevision_) {refresh("工程已变更，录音已放入素材箱");return true;}
+        int n=int(seq.audioTracks.size());
+        std::string id;
+        do {id="A"+std::to_string(++n);} while (montaduo::findTrack(seq,id));
+        std::vector<montaduo::Command> ops;
+        if (retake_) for (const auto& track:seq.audioTracks) {
+            if (!track.locked && track.clips.size()==1 && track.clips.front().assetVersionId==priorVoice_ &&
+                track.clips.front().timeline.begin==voiceStart_) ops.emplace_back(montaduo::SetTrackMute{track.trackId,true});
+        }
+        ops.emplace_back(montaduo::AddTrack{id,montaduo::TrackKind::Audio,-1});
+        ops.emplace_back(montaduo::InsertClip{id,newClipId("voice"),rec->assetVersionId,
+            {voiceStart_,voiceStart_+frames},sourceFromFrames(0,seq.frameRate),sourceFromFrames(frames,seq.frameRate),std::nullopt});
+        if (!commitOps(ops,"录制旁白",&seq)) {refresh("录音已保存在素材箱，请手动加入音轨");return false;}
+        priorVoice_=rec->assetVersionId;
+        return true;
+    } catch (const std::exception&) {refresh("录音保存失败，请检查工程目录");return false;}
 }
 
 // A retimed asset is a new, self-contained original in the project. All tools

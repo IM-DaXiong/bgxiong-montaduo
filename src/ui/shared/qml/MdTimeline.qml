@@ -45,6 +45,78 @@ Rectangle {
         }
     }
     MdDialog {
+        id: voice
+        objectName: "voiceDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        heading: "录制旁白"
+        property bool busy: !!backend.voiceState
+        property var inputs: []
+        property int device: 0
+        onAboutToShow: {device=0;inputs=[""].concat(Array.from(backend.voiceDevices()))}
+        onAboutToHide: if (busy) backend.endVoice(false)
+        closePolicy: busy ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        contentItem: ColumnLayout {
+            MdButton {
+                Layout.fillWidth: true
+                text: voice.inputs[voice.device] || "系统默认麦克风"
+                enabled: !voice.busy
+                onClicked: voiceMenu.popup()
+                MdMenu {
+                    id: voiceMenu
+                    Repeater {
+                        model:voice.inputs
+                        MenuItem {
+                            required property int index
+                            required property string modelData
+                            text:modelData || "系统默认麦克风"
+                            onTriggered:voice.device=index
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                enabled: !voice.busy
+                Text {text:"倒数（秒）";color:backend.displaySkin.text}
+                TextField {
+                    id: count
+                    text:"3"
+                    Layout.preferredWidth:50
+                    color:backend.displaySkin.text
+                    validator:IntValidator {bottom:0;top:10}
+                    background:Rectangle {color:backend.displaySkin.bgSunken;radius:4}
+                }
+                Text {text:"延迟补偿（毫秒）";color:backend.displaySkin.text}
+                TextField {
+                    id: delay
+                    text:"0"
+                    Layout.preferredWidth:60
+                    color:backend.displaySkin.text
+                    validator:IntValidator {bottom:0;top:2000}
+                    background:Rectangle {color:backend.displaySkin.bgSunken;radius:4}
+                }
+            }
+            Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:backend.displaySkin.text;text:backend.voiceState || backend.statusText}
+            RowLayout {
+                MdButton {text:"取消";onClicked:{if (voice.busy) backend.endVoice(false);voice.close()}}
+                MdButton {
+                    visible:!voice.busy
+                    text:"重录并静音上一条"
+                    enabled:count.acceptableInput && delay.acceptableInput
+                    onClicked:backend.beginVoice(voice.inputs[voice.device],Number(count.text),Number(delay.text),true)
+                }
+                MdButton {
+                    text:voice.busy?"停止并保存":"开始录音"
+                    enabled:voice.busy ? backend.voiceState.startsWith("正在") : count.acceptableInput && delay.acceptableInput
+                    onClicked: {
+                        if (voice.busy) { if (backend.endVoice(true)) voice.close() }
+                        else backend.beginVoice(voice.inputs[voice.device],Number(count.text),Number(delay.text),false)
+                    }
+                }
+            }
+        }
+    }
+    MdDialog {
         id: processingDialog
         parent: Overlay.overlay
         anchors.centerIn: parent
@@ -817,6 +889,7 @@ Rectangle {
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
+                                MenuItem {text:"录制旁白";onTriggered:voice.open()}
                                 MenuItem {text:"片尾叠化与交叉淡化";enabled:!!backend.selectedClipId;onTriggered:dissolve.open()}
                                 MenuItem {
                                     text:backend.processingClip?"取消处理":"变速、倒放、定格与声音处理"
@@ -987,7 +1060,30 @@ Rectangle {
                 id: ruler
                 objectName: "timelineRuler"
                 width: parent.width
-                height: root.seq.captions?.length ? 34 : 14
+                readonly property var layoutRows: {
+                    const labels=[], offsets=[], tracks=new Map(), titles=[]
+                    const entries=(root.seq.captions || []).map((c,i)=>({c,i})).sort((a,b)=>a.c.begin-b.c.begin)
+                    for (const {c,i} of entries) {
+                        if (c.title) {
+                            let lane=titles.find(t=>t.end<=c.begin)
+                            if (!lane) {
+                                lane={row:labels.length}
+                                titles.push(lane)
+                                labels.push("标题 "+titles.length)
+                            }
+                            lane.end=c.end
+                            offsets[i]=lane.row
+                        } else {
+                            if (!tracks.has(c.language)) {
+                                tracks.set(c.language,labels.length)
+                                labels.push(c.language)
+                            }
+                            offsets[i]=tracks.get(c.language)
+                        }
+                    }
+                    return {labels,offsets}
+                }
+                height: 14+20*Math.min(3,layoutRows.labels.length)
                 color: backend.displaySkin.bgRaised
                 z: 3
                 Canvas {
@@ -1074,25 +1170,48 @@ Rectangle {
                         ToolTip.text:modelData.name
                     }
                 }
-                Item {
-                    x: root.nameWidth
+                Flickable {
+                    id: captionLanes
+                    objectName: "captionLanes"
                     y: 14
-                    width: parent.width-x
+                    width: parent.width
                     height: parent.height-y
-                    clip: true
+                    contentWidth: width
+                    contentHeight: ruler.layoutRows.labels.length*20
+                    boundsBehavior: Flickable.StopAtBounds
+                    clip:true
+                    ScrollBar.vertical: ScrollBar {policy:ScrollBar.AsNeeded}
+                    Repeater {
+                        model:ruler.layoutRows.labels
+                        Rectangle {
+                            required property int index
+                            required property string modelData
+                            z:1
+                            color:backend.displaySkin.bgRaised
+                            width:root.nameWidth;height:20;y:index*20
+                            Text {
+                                anchors.fill:parent;anchors.leftMargin:6
+                                color:backend.displaySkin.text
+                                textFormat:Text.PlainText
+                                elide:Text.ElideRight
+                                text:parent.modelData
+                            }
+                        }
+                    }
                     Repeater {
                         model: root.seq.captions || []
                         delegate: Rectangle {
                             required property int index
                             required property var modelData
-                            x: root.xOf(modelData.begin)-root.nameWidth
+                            x: root.xOf(modelData.begin)
+                            y: 20*(ruler.layoutRows.offsets[index] ?? 0)
                             width: Math.max(1,(modelData.end-modelData.begin)*root.pixelsPerFrame-1)
                             height: 19
                             color: backend.displaySkin.border
                             opacity: modelData.visible ? 1 : .5
                             Text {
                                 anchors.fill: parent; anchors.leftMargin: 3
-                                text: modelData.language+"  "+modelData.text.split("\\n")[0]
+                                text: modelData.text.split("\\n")[0]
                                 textFormat: Text.PlainText; elide: Text.ElideRight; color: backend.displaySkin.text
                             }
                             MouseArea {
