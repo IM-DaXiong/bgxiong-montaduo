@@ -210,8 +210,8 @@ Item {
             implicitWidth: 56
             onClicked: {
                 if (root.audioOnly) {
-                    gainSl.value = 75
-                    backend.setClipGain(root.dbFromPct(75))
+                    gainSl.value = 100
+                    backend.setClipGain(0)
                 } else {
                     scaleSl.value = 100; rotSl.value = 0; xBox.value = 0; yBox.value = 0
                     backend.setClipTransform(1, 0, 0, 0)

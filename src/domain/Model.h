@@ -23,6 +23,7 @@ struct AudioParams {
     int64_t fadeInFrames{0};
     int64_t fadeOutFrames{0};
     bool muted{false};
+    double pan{};
     friend bool operator==(const AudioParams&, const AudioParams&) = default;
 };
 
@@ -52,6 +53,7 @@ struct Track {
     std::vector<Clip> clips;
     std::string name;
     bool hidden{},solo{},target{};
+    double pan{};
     friend bool operator==(const Track&, const Track&) = default;
 };
 

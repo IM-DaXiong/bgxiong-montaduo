@@ -167,6 +167,7 @@ public:
     void saveAs(const std::filesystem::path& destination);
     void saveRecovery(const std::filesystem::path& destination);
     void restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination);
+    int package(const std::filesystem::path& destination);
     int collectMedia();
     int relinkByHash(const std::filesystem::path& searchRoot);
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false,

@@ -8,6 +8,77 @@ import MontaDuo
 ApplicationWindow {
     id: root
     objectName: "mainWindow"
+    MdDialog {
+        id: renderDialog
+        anchors.centerIn: parent
+        heading: "导出"
+        width: Math.min(root.width-48,570)
+        property string format: "mp4"
+        property bool marked: false
+        onOpened: addJob.forceActiveFocus()
+        contentItem: ColumnLayout {
+            spacing: 10
+            RowLayout {
+                Repeater {
+                    model: ["mp4","wav","png"]
+                    MdButton {
+                        required property string modelData
+                        text: modelData==="mp4"?"MP4 · H.264 / AAC":modelData==="wav"?"WAV · 48 kHz":"PNG · 当前帧"
+                        flat: modelData!==renderDialog.format
+                        onClicked: renderDialog.format=modelData
+                    }
+                }
+            }
+            RowLayout {
+                visible: renderDialog.format!=="png"
+                MdButton { text: "全片"; flat: renderDialog.marked; onClicked: renderDialog.marked=false }
+                MdButton {
+                    text: "时间线入出点"
+                    flat: !renderDialog.marked
+                    enabled: backend.programOut>backend.programIn
+                    onClicked: renderDialog.marked=true
+                }
+                Text {
+                    color: backend.displaySkin.text
+                    text: renderDialog.marked?backend.programIn+" – "+(backend.programOut-1)+" 帧":""
+                }
+            }
+            ListView {
+                clip: true
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(210,contentHeight)
+                model: backend.exportJobs
+                delegate: RowLayout {
+                    required property var modelData
+                    width: ListView.view.width
+                    height: 36
+                    Text {
+                        text: modelData.file+" · r"+modelData.revision
+                        color: backend.displaySkin.text
+                        elide: Text.ElideMiddle
+                        Layout.fillWidth: true
+                    }
+                    Text {
+                        color: backend.displaySkin.textMuted
+                        text: ({queued:"排队中",running:"导出中",failed:"失败",done:"完成",canceled:"已取消"})[modelData.state]
+                    }
+                    MdButton {
+                        text: modelData.state==="done"?"打开目录":modelData.state==="running"||modelData.state==="queued"?"取消":"重试"
+                        onClicked: backend.manageExport(modelData.id,modelData.state==="done"?"folder":modelData.state==="running"||modelData.state==="queued"?"cancel":"retry")
+                    }
+                }
+            }
+            RowLayout {
+                Text { Layout.fillWidth: true; color: backend.displaySkin.textMuted; elide: Text.ElideRight; text: backend.statusText }
+                MdButton {
+                    id: addJob
+                    text: "选择位置并导出"
+                    enabled: !renderDialog.marked || renderDialog.format==="png" || backend.programOut>backend.programIn
+                    onClicked: backend.exportMediaPrompt(renderDialog.format,renderDialog.marked)
+                }
+            }
+        }
+    }
     width: 1440
     height: 900
     visible: true
@@ -164,6 +235,7 @@ ApplicationWindow {
                         onAboutToShow: { backend.refreshRecentProjects(); points = backend.recoveryPoints() }
                         Action { text: "新建工程"; onTriggered: projectFormat.open() }
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
+                        Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
                         Action { text: "另存工程副本"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt() }
                         Action { text: "重连离线素材"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.relinkPrompt() }
                         Action { text: "创建恢复点"; enabled: backend.projectPath.length>0; onTriggered: backend.saveRecoveryPoint() }
@@ -255,8 +327,8 @@ ApplicationWindow {
                     MdMenu {
                         id: exportMenu
                         objectName: "headerExportMenu"
-                        MenuItem { text: "导出成片"; onTriggered: backend.exportMediaPrompt() }
-                        MenuItem { text: "导出工程"; onTriggered: backend.exportProjectPrompt() }
+                        MenuItem { text: "导出成片与队列"; onTriggered: renderDialog.open() }
+                        MenuItem { text: "导出交换 JSON"; onTriggered: backend.exportProjectPrompt() }
                     }
                 }
             }

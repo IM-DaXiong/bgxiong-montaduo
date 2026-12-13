@@ -1,6 +1,7 @@
 #include "application/Session.h"
 #include "domain/CommandApply.h"
 #include "project/JsonCodec.h"
+#include "project/Sha256.h"
 #include "project/SearchNormalize.h"
 #include "common/PathUtf8.h"
 #ifdef MONTADUO_HAS_MEDIA
@@ -74,7 +75,7 @@ int main(int argc, char** argv) {
 
     try {
         if (argc < 2) {
-            std::cerr << "montaduo-cli create|open|status|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|collect|relink|import-canvas|seed-index|detect-cuts|apply-cuts|list-analysis\n";
+            std::cerr << "montaduo-cli create|open|status|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|package|collect|relink|import-canvas|seed-index|detect-cuts|apply-cuts|list-analysis\n";
             return 1;
         }
         const std::string cmd = argv[1];
@@ -91,6 +92,12 @@ int main(int argc, char** argv) {
                 if (file.is_string()) media[id]={montaduo::pathFromUtf8(file.get<std::string>())};
                 else media[id]={montaduo::pathFromUtf8(file.at("path").get<std::string>()),
                                 file.at("kind").get<std::string>(),file.at("hasAudio").get<bool>()};
+            for (const auto& [id,file]:snapshot.at("media").items()) {
+                if (!file.is_object()) continue;
+                auto sha=file.value("sha256",std::string{});
+                if (!sha.empty() && montaduo::project::sha256File(media.at(id).path)!=sha)
+                    return fail("media_changed","The source changed after queueing. Relink the asset.");
+            }
             int64_t frames = 0;
             const auto count = [&](const auto& tracks) {
                 for (const auto& track : tracks)
@@ -104,7 +111,10 @@ int main(int argc, char** argv) {
             engine.setMediaInputs(std::move(media));
             if (!engine.ok() || !engine.buildGraph(sequence)) return fail("media_graph", engine.error());
             const auto destination = std::filesystem::absolute(montaduo::pathFromUtf8(argv[3]));
-            const auto report = engine.exportRange(destination, 0, frames, static_cast<int>(sequence.frameRate.toDouble()));
+            const auto begin=snapshot.value("beginFrame",int64_t{0});
+            const auto end=snapshot.value("endFrame",int64_t{frames});
+            if (begin<0 || end<=begin || end>frames) return fail("invalid_range","expected [beginFrame,endFrame) in project frames");
+            const auto report = engine.exportRange(destination,begin,end,static_cast<int>(sequence.frameRate.toDouble()));
             if (report.frameCount <= 0) return fail("export", report.notes);
             std::cout << Json({{"ok", true}, {"frames", report.frameCount}, {"revision", sequence.revision}}).dump() << "\n";
             return 0;
@@ -236,6 +246,12 @@ int main(int argc, char** argv) {
                         {"originalRevisionAfter", store.currentRevision()},
                         {"originalUnchanged", store.currentRevision() == beforeRev}};
             std::cout << out.dump() << "\n";
+            return 0;
+        }
+        if (cmd == "package") {
+            require(4, "package <dir> <new-directory>");
+            const int count = store.package(montaduo::pathFromUtf8(argv[3]));
+            std::cout << Json({{"ok",true},{"uniqueFiles",count}}).dump() << "\n";
             return 0;
         }
         if (cmd == "collect") {

@@ -3,6 +3,8 @@
 #include "AgentRunMonitor.h"
 #include "project/ProjectStore.h"
 #include <QImage>
+#include <QProcess>
+#include <QQueue>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -31,6 +33,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString formatSummary READ formatSummary NOTIFY projectChanged)
     Q_PROPERTY(int revision READ revision NOTIFY projectChanged)
     Q_PROPERTY(QString sequenceJson READ sequenceJson NOTIFY projectChanged)
+    Q_PROPERTY(QVariantList exportJobs READ exportJobs NOTIFY exportChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(QString outputDevice READ outputDevice NOTIFY outputDeviceChanged)
@@ -125,8 +128,8 @@ public:
     Q_INVOKABLE void saveRecoveryPoint(bool automatic=false);
     Q_INVOKABLE void recoverCopy(const QString& id, QString destination={});
     Q_INVOKABLE void relinkPrompt();
-    Q_INVOKABLE void saveCopyPrompt();
-    void saveCopyAsync(const QString& directory, bool leaving);
+    Q_INVOKABLE void saveCopyPrompt(bool portable = false);
+    void saveCopyAsync(const QString& directory, bool leaving, bool portable = false);
     Q_INVOKABLE bool saveAs(const QString& path);
     Q_INVOKABLE void togglePlay();
     Q_INVOKABLE void pause();
@@ -214,8 +217,10 @@ public:
     Q_INVOKABLE bool copyAgentHandoff();
     Q_INVOKABLE QString agentHandoffText() const;
     Q_INVOKABLE bool exportProjectPrompt();
-    Q_INVOKABLE bool exportMediaPrompt();
-    bool exportMediaFile(const QString& path);
+    Q_INVOKABLE bool exportMediaPrompt(const QString& format=QStringLiteral("mp4"),bool range=false);
+    bool exportMediaFile(const QString& path,bool range=false);
+    QVariantList exportJobs() const;
+    Q_INVOKABLE void manageExport(int id,const QString& action);
     bool exporting() const { return exportInProgress_; }
     Q_INVOKABLE bool exportProjectFile(const QString& path);
     Q_INVOKABLE bool previewClipTransform(double scale, double rotationDeg, double x, double y);
@@ -223,6 +228,7 @@ public:
     Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height);
     Q_INVOKABLE bool setClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool setClipGain(double gainDb);
+    Q_INVOKABLE bool setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut);
     Q_INVOKABLE bool editTrack(const QString& id,const QString& op,const QString& value);
     Q_INVOKABLE bool setTrackLocked(const QString& trackId, bool locked);
     Q_INVOKABLE bool setTrackMuted(const QString& trackId, bool muted);
@@ -267,6 +273,7 @@ signals:
     void playheadChanged();
     void sourcePlayheadChanged();
     void marksChanged();
+    void exportChanged();
     void activeMonitorChanged();
     void selectionChanged();
     void framesChanged();
@@ -419,6 +426,19 @@ private:
 #ifdef MONTADUO_HAS_MEDIA
     std::unique_ptr<montaduo::media::Engine> listener_;
 #endif
+    struct RenderJob {
+        int id;
+        QString path;
+        QByteArray snapshot;
+        qint64 revision;
+        QString status;
+        bool canceled{};
+    };
+    QList<RenderJob> renders_;
+    int nextRender_{},runningRender_{};
+    QProcess* exportWorker_{};
+    void startRender();
+    void endRender(bool success);
     bool exportInProgress_{false};
 #ifdef MONTADUO_HAS_MEDIA
     struct ScrubGraph;

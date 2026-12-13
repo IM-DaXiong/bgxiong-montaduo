@@ -61,6 +61,35 @@
 
 namespace montaduo::media {
 namespace {
+// The bundled avformat consumer packs the final planar AAC samples with
+// a short stride but submits 1024 samples to the encoder. Complete that
+// block in interleaved form before the consumer separates channels.
+int padAacTail(mlt_frame frame,void** buffer,mlt_audio_format* fmt,int* rate,int* channels,int* samples) {
+    auto filter=static_cast<mlt_filter>(mlt_frame_pop_audio(frame));
+    auto props=MLT_FILTER_PROPERTIES(filter);
+    const auto rc=mlt_frame_get_audio(frame,buffer,fmt,rate,channels,samples);
+    if (rc || !*buffer || *samples<=0) return rc;
+    const auto left=mlt_properties_get_int(props,"remaining");
+    mlt_properties_set_int(props,"remaining",left-1);
+    const int residual=(mlt_properties_get_int(props,"residual")+*samples)%1024;
+    mlt_properties_set_int(props,"residual",residual);
+    if (left!=1 || !residual) return rc;
+    const int n=*samples+1024-residual;
+    const int stride=mlt_audio_format_size(*fmt,1,1);
+    if (stride<=0 || *channels<1 || *channels>64) return 1;
+    const int bytes=n * stride * (*channels);
+    auto* padded=static_cast<unsigned char*>(mlt_pool_alloc(bytes));
+    if (!padded) return 1;
+    std::memset(padded,0,bytes);
+    if (*fmt==mlt_audio_float || *fmt==mlt_audio_s32) {
+        for (int c=0;c<*channels;++c)
+            std::memcpy(padded+c*n*stride,static_cast<unsigned char*>(*buffer)+c**samples*stride,*samples*stride);
+    } else std::memcpy(padded,*buffer,(*samples) * stride * (*channels));
+    *buffer=padded;
+    *samples=n;
+    return mlt_frame_set_audio(frame,padded,*fmt,bytes,mlt_pool_release);
+}
+
 // Apply the envelope to the decoded samples. No optional MLT volume plugin required.
 int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* rate, int* channels, int* samples) {
     auto filter = static_cast<mlt_filter>(mlt_frame_pop_audio(frame));
@@ -70,14 +99,16 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
     const int rc = mlt_frame_get_audio(frame, buffer, fmt, rate, channels, samples);
     if (rc || !*buffer || *samples <= 0) return rc;
     const double gain = mlt_properties_get_double(props, "amplitude");
+    const double pan=mlt_properties_get_double(props,"pan");
     const double length = mlt_properties_get_double(props, "lengthFrames");
     const double fadeIn = mlt_properties_get_double(props, "attack");
     const double fadeOut = mlt_properties_get_double(props, "release");
     for (int i = 0; i < *samples; ++i) {
         const double x = offset + double(i) / *samples;
-        const double level = gain * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
+        const double envelope = gain * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
                                   * (fadeOut > 0 ? std::clamp((length - x) / fadeOut, 0., 1.) : 1.);
         for (int c = 0; c < *channels; ++c) {
+            const double level=envelope*(*channels<2?1.0:c==0?1-std::max(0.,pan):c==1?1+std::min(0.,pan):1.0);
             const int k = (*fmt == mlt_audio_float || *fmt == mlt_audio_s32) ? c * *samples + i : i * *channels + c;
             if (*fmt == mlt_audio_f32le || *fmt == mlt_audio_float)
                 static_cast<float*>(*buffer)[k] *= static_cast<float>(level);
@@ -755,11 +786,13 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             }
             const double gain = clip.audio.gainDb + track.gainDb;
             const bool muted = clip.audio.muted || track.muted || (solo && !track.solo);
-            if (muted || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
+            const double pan=std::clamp(clip.audio.pan+track.pan,-1.,1.);
+            if (muted || pan!=0 || gain != 0.0 || clip.audio.fadeInFrames || clip.audio.fadeOutFrames) {
                 auto vol = mlt_filter_new();
                 if (!vol) ++failed;
                 else {
                     auto p = MLT_FILTER_PROPERTIES(vol);
+                    mlt_properties_set_double(p,"pan",pan);
                     mlt_properties_set_double(p, "amplitude", muted ? 0. : std::pow(10., gain / 20.));
                     mlt_properties_set_double(p, "start", double(start));
                     mlt_properties_set_double(p, "lengthFrames", double(clip.timeline.duration()));
@@ -984,6 +1017,56 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         }
     } staged{stage / output.filename()};
     auto* profile = reinterpret_cast<mlt_profile>(profile_);
+    const auto ext=output.extension().string();
+    if (ext==".wav" || ext==".png") {
+        std::error_code ec;
+        if (ext==".png") {
+#ifdef MONTADUO_STILL_IMAGE
+            std::vector<uint8_t> pixels;
+            int w{},h{};
+            if (!getFrameRgb(beginFrame,w,h,pixels) || w<=0 || h<=0) { report.notes="frame unavailable";return report; }
+            const auto path=QString::fromStdString(pathToUtf8(staged.path));
+            if (!QImage(pixels.data(),w,h,3*w,QImage::Format_RGB888).save(path,"PNG") ||
+                QImage(path).size()!=QSize(w,h)) { report.notes="frame validation failed"; return report; }
+            report.width=w;
+            report.height=h;
+#else
+            report.notes="still image module unavailable";
+            return report;
+#endif
+        } else {
+            const auto count=mulDivRound(endFrame-beginFrame,48000LL*profile->frame_rate_den,profile->frame_rate_num);
+            if (count<=0 || count>(UINT32_MAX-36)/4) {report.notes="WAV exceeds RIFF size";return report;}
+            std::ofstream stream(staged.path,std::ios::binary);
+            auto put=[&](uint32_t n,int bytes=4){for (int i=0;i<bytes;++i) stream.put(char((n>>(8*i))&255));};
+            stream.write("RIFF",4);put(uint32_t(36+count*4));stream.write("WAVEfmt ",8);
+            put(16);put(1,2);put(2,2);put(48000);put(192000);put(4,2);put(16,2);
+            stream.write("data",4);put(uint32_t(count*4));
+            int64_t written=0;
+            for (int64_t i=beginFrame; i<endFrame && stream; ++i) {
+                int rate{},channels{};
+                std::vector<int16_t> pcm;
+                if (!getAudioS16(i,rate,channels,pcm) || rate!=48000 || channels<1 || pcm.empty()) {
+                    report.notes="audio decode failed"; return report;
+                }
+                const auto limit=mulDivRound(i-beginFrame+1,48000LL*profile->frame_rate_den,profile->frame_rate_num);
+                const auto n=limit-written;
+                if (std::abs(int64_t(pcm.size()/channels)-n)>1) {report.notes="invalid audio frame duration";return report;}
+                for (int64_t k=0;k<n;++k) for (int c=0;c<2;++c)
+                    put(uint16_t(pcm[std::min<int64_t>(k,pcm.size()/channels-1)*channels+std::min(channels-1,c)]),2);
+                written=limit;
+            }
+            stream.close();
+            if (!stream || written!=count || std::filesystem::file_size(staged.path,ec)!=uint64_t(44+count*4) || ec) {
+                report.notes="incomplete WAV";return report;
+            }
+            report.sampleRate=48000;
+        }
+        std::filesystem::rename(staged.path,output,ec);
+        if (ec) {report.notes="destination in use";return report;}
+        report.frameCount=ext==".png"?1:int(endFrame-beginFrame);
+        return report;
+    }
     mlt_consumer consumer = mlt_factory_consumer(profile, "avformat", nullptr);
     if (!consumer) {
         report.notes = "avformat consumer unavailable";
@@ -1002,11 +1085,35 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "frequency", 48000);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "channels", 2);
     auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    // A cut has a zero-based consumer clock. Applying the source offset a
+    // second time at the consumer discards the leading frames.
+    auto cut=mlt_producer_cut(producer,mlt_position(beginFrame),mlt_position(endFrame-1));
+    if (!cut) {mlt_consumer_close(consumer);report.notes="cannot prepare range";return report;}
+    struct CutGuard {mlt_producer p;~CutGuard(){mlt_producer_close(p);}} cutGuard{cut};
+    producer=cut;
+    auto padding=mlt_filter_new();
+    if (!padding) {mlt_consumer_close(consumer);report.notes="AAC padding unavailable";return report;}
+    mlt_properties_set_int(MLT_FILTER_PROPERTIES(padding),"remaining",int(endFrame-beginFrame));
+    padding->process=[](mlt_filter filter,mlt_frame frame) {
+        mlt_frame_push_audio(frame,filter);
+        mlt_frame_push_audio(frame,reinterpret_cast<void*>(padAacTail));
+        return frame;
+    };
+    if (mlt_producer_attach(producer,padding)) {
+        mlt_filter_close(padding);
+        mlt_consumer_close(consumer);
+        report.notes="cannot attach AAC padding";
+        return report;
+    }
+    struct PaddingGuard {
+        mlt_producer producer;
+        mlt_filter filter;
+        ~PaddingGuard() { mlt_producer_detach(producer,filter); mlt_filter_close(filter); }
+    } paddingGuard{producer,padding};
     mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "eof", "pause");
-    mlt_producer_seek(producer, static_cast<mlt_position>(beginFrame));
-    mlt_producer_set_in_and_out(producer, static_cast<mlt_position>(beginFrame), static_cast<mlt_position>(endFrame - 1));
-    mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer), "in", static_cast<mlt_position>(beginFrame));
-    mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer), "out", static_cast<mlt_position>(endFrame - 1));
+    mlt_producer_seek(producer,0);
+    mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer),"in",0);
+    mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer),"out",mlt_position(endFrame-beginFrame-1));
     if (mlt_consumer_connect(consumer, MLT_PRODUCER_SERVICE(producer)) || mlt_consumer_start(consumer)) {
         mlt_consumer_close(consumer);
         report.notes = "cannot start encoder";
@@ -1254,15 +1361,23 @@ bool Engine::getAudioS16(int64_t frame, int& sampleRate, int& channels, std::vec
     mlt_audio_format afmt = mlt_audio_s16;
     int freq = 48000;
     int ch = 2;
-    int fps = 24;
-    if (profile && profile->frame_rate_den > 0) fps = std::max(1, profile->frame_rate_num / profile->frame_rate_den);
-    int samples = freq / fps;
-    if (mlt_frame_get_audio(fr, &audio, &afmt, &freq, &ch, &samples) != 0 || !audio || samples <= 0) {
+    const double fps=double(profile->frame_rate_num)/profile->frame_rate_den;
+    int samples=mlt_audio_calculate_frame_samples(float(fps),freq,frame);
+    if (mlt_frame_get_audio(fr,&audio,&afmt,&freq,&ch,&samples) || !audio || samples<=0 || ch<1) {
         mlt_frame_close(fr);
         return false;
     }
-    auto* s16 = reinterpret_cast<const int16_t*>(audio);
-    pcm.assign(s16, s16 + static_cast<size_t>(samples) * static_cast<size_t>(std::max(1, ch)));
+    const size_t count=size_t(samples)*ch;
+    if (afmt==mlt_audio_s16) {
+        auto* s16=static_cast<const int16_t*>(audio);
+        pcm.assign(s16,s16+count);
+    } else if (afmt==mlt_audio_f32le || afmt==mlt_audio_float) {
+        pcm.resize(count);
+        for (int i=0;i<samples;++i) for (int c=0;c<ch;++c) {
+            const auto sample=static_cast<float*>(audio)[afmt==mlt_audio_float?c*samples+i:i*ch+c];
+            pcm[i*ch+c]=int16_t(std::clamp(sample*32768.f,-32768.f,32767.f));
+        }
+    } else { mlt_frame_close(fr); return false; }
     sampleRate = freq;
     channels = ch;
     mlt_frame_close(fr);

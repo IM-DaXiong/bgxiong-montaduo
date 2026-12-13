@@ -1,5 +1,7 @@
 #include "CommandApply.h"
 #include <sstream>
+#include <cmath>
+#include <charconv>
 #include <unordered_set>
 
 namespace montaduo {
@@ -403,6 +405,11 @@ ApplyOutcome applySetAudio(Sequence seq, const SetAudioParams& cmd, int index) {
     auto* clip = requireClip(o.sequence, cmd.clipId, o.error, index, &track);
     if (!clip) return fail(std::move(o.sequence), o.error);
     if (!ensureUnlocked(*track, o.error, index)) return fail(std::move(o.sequence), o.error);
+    const auto& a=cmd.audio;
+    if (!std::isfinite(a.gainDb) || !std::isfinite(a.pan) || a.pan<-1 || a.pan>1 ||
+        a.fadeInFrames<0 || a.fadeOutFrames<0 || a.fadeInFrames>clip->timeline.duration() ||
+        a.fadeOutFrames>clip->timeline.duration())
+        return fail(std::move(o.sequence),{index,"invalid_envelope","请检查声像和淡入淡出帧数"});
     clip->audio = cmd.audio;
     pushChange(o, "setAudioParams", cmd.clipId, clip->timeline, clip->timeline, track->trackId);
     o.ok = true;
@@ -452,6 +459,15 @@ ApplyOutcome editTrack(Sequence seq,const EditTrack& cmd,int index) {
     const auto& action=cmd.action;
     const bool flag=cmd.value=="1";
     if (action=="rename" && cmd.value.size()<=256) track->name=cmd.value;
+    else if (action=="pan") {
+        if (!ensureUnlocked(*track,result.error,index)) return fail(std::move(seq),result.error);
+        double v{};
+        const auto* end=cmd.value.data()+cmd.value.size();
+        auto parsed=std::from_chars(cmd.value.data(),end,v);
+        if (parsed.ec!=std::errc{} || parsed.ptr!=end || !std::isfinite(v) || v<-1 || v>1)
+            return fail(std::move(seq),{index,"invalid_pan","声像必须在 -1 至 1 之间"});
+        track->pan=v;
+    }
     else if (action=="remove" || action=="up" || action=="down") {
         if (!ensureUnlocked(*track,result.error,index)) return fail(std::move(seq),result.error);
         if (action=="remove") {

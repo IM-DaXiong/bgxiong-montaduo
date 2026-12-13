@@ -26,6 +26,7 @@ Sequence sequenceFromJson(const nlohmann::json& document)
             track.target=row.value("target",false);
             track.locked = row.at("locked");
             track.muted = row.at("muted");
+            track.pan=row.value("pan",0.0);
             track.gainDb = row.at("gainDb");
             for (const auto& item : row.at("clips")) {
                 const auto& image = item.at("transform");
@@ -38,7 +39,7 @@ Sequence sequenceFromJson(const nlohmann::json& document)
                 clip.sourceStart = sourceTimeFromJson(item.at("sourceStart"));
                 clip.sourceEnd = sourceTimeFromJson(item.at("sourceEnd"));
                 clip.transform = {image.at("scale"), image.at("rotationDeg"), image.at("x"), image.at("y")};
-                clip.audio = {audio.at("gainDb"), audio.at("fadeInFrames"), audio.at("fadeOutFrames"), audio.at("muted")};
+                clip.audio = {audio.at("gainDb"), audio.at("fadeInFrames"), audio.at("fadeOutFrames"), audio.at("muted"),audio.value("pan",0.0)};
                 if (item.contains("groupId")) clip.groupId=item.at("groupId").template get<Id>();
                 clip.pictureOnly = item.value("pictureOnly", false);
                 clip.enabled = item.at("enabled");
@@ -121,7 +122,7 @@ Command commandFromJson(const nlohmann::json& j) {
         const auto& a = j.at("audio");
         return SetAudioParams{j.at("clipId").get<std::string>(),
                               AudioParams{a.at("gainDb").get<double>(), a.at("fadeInFrames").get<int64_t>(),
-                                          a.at("fadeOutFrames").get<int64_t>(), a.at("muted").get<bool>()}};
+                                          a.at("fadeOutFrames").get<int64_t>(), a.at("muted").get<bool>(),a.value("pan",0.0)}};
     }
     if (op == "setTrackLock") return SetTrackLock{j.at("trackId").get<std::string>(), j.at("locked").get<bool>()};
     if (op == "setTrackMute") return SetTrackMute{j.at("trackId").get<std::string>(), j.at("muted").get<bool>()};

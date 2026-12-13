@@ -19,7 +19,7 @@ inline nlohmann::json toJson(const Transform& t) {
     return {{"scale", t.scale}, {"rotationDeg", t.rotationDeg}, {"x", t.x}, {"y", t.y}};
 }
 inline nlohmann::json toJson(const AudioParams& a) {
-    return {{"gainDb", a.gainDb}, {"fadeInFrames", a.fadeInFrames}, {"fadeOutFrames", a.fadeOutFrames}, {"muted", a.muted}};
+    return {{"gainDb", a.gainDb}, {"fadeInFrames", a.fadeInFrames}, {"fadeOutFrames", a.fadeOutFrames}, {"muted", a.muted},{"pan",a.pan}};
 }
 inline nlohmann::json toJson(const Clip& c) {
     nlohmann::json j = {{"clipId", c.clipId},
@@ -45,7 +45,7 @@ inline nlohmann::json toJson(const Track& t) {
             {"name",t.name},{"hidden",t.hidden},{"solo",t.solo},{"target",t.target},
             {"locked", t.locked},
             {"muted", t.muted},
-            {"gainDb", t.gainDb},
+            {"gainDb", t.gainDb},{"pan",t.pan},
             {"clips", clips}};
 }
 inline nlohmann::json toJson(const Sequence& s) {

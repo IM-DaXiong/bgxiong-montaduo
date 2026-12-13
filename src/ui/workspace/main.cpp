@@ -2060,7 +2060,29 @@ int main(int argc, char* argv[]) {
         auto second=render(tmp.filePath("after.mp4"));
         std::cout << "frames=240 pcmBytes=" << first.size() << " same=" << (first==second)
                   << " revision=" << backend.revision() << std::endl;
-        return first==second && backend.revision()==revision ? 0 : 174;
+        if (first!=second || backend.revision()!=revision) return 174;
+        backend.setPlayhead(24);backend.markProgram(false);
+        backend.setPlayhead(47);backend.markProgram(true);
+        const auto wave=tmp.filePath("range.wav"),image=tmp.filePath("still.png");
+        QFile old(wave);
+        if (!old.open(QIODevice::WriteOnly) || old.write("old")!=3) return 175;
+        old.close();
+        if (!backend.exportMediaFile(image) || !backend.exportMediaFile(wave,true) || backend.exportMediaFile(wave,true)) return 176;
+        const auto job=backend.exportJobs().last().toMap()["id"].toInt();
+        backend.manageExport(job,"cancel");
+        auto drain=[&] {
+            QElapsedTimer deadline;deadline.start();
+            while (backend.exporting() && deadline.elapsed()<60000) {
+                app.processEvents(QEventLoop::AllEvents,20);QThread::msleep(5);
+            }
+            return !backend.exporting();
+        };
+        if (!drain() || QImage(image).isNull() || QFileInfo(wave).size()!=3) return 177;
+        backend.clearProgramMarks();
+        backend.manageExport(job,"retry");
+        if (!drain() || QFileInfo(wave).size()!=192044) return 178;
+        std::cout<<"PASS PNG, frozen WAV range, queued cancel, preserve and retry"<<std::endl;
+        return 0;
     }
     if (arguments.contains("--self-test-transport")) {
         QTemporaryDir tmp;
@@ -2146,6 +2168,8 @@ int main(int argc, char* argv[]) {
         if (!trackState.contains("主镜头") || !trackState.contains("\"solo\":true")
             || !trackState.contains("\"hidden\":true") || !trackState.contains("\"target\":true")) return 171;
         if (!backend.editTrack("V1","hidden","0") || !backend.editTrack("A1","solo","0")) return 172;
+        if (!backend.setMix(true,"A1",-6,0.5,false,0,0) || !backend.sequenceJson().contains("\"pan\":0.5")
+            || !backend.undo()) return 173;
         backend.setPlayhead(235);
         backend.togglePlay();
         wait(650);

@@ -20,6 +20,59 @@ Rectangle {
     property var pendingClipEdit: null
     property var editingTrack: ({})
     MdDialog {
+        id: mix
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        property bool trackMode: false
+        property string key: ""
+        heading: trackMode ? "轨道混音" : "片段混音"
+        function load(item,track) {
+            trackMode=track
+            key=track ? item.trackId : item.clipId
+            const values=track ? item : item.audio
+            gain.text=String(Math.round(values.gainDb*100)/100)
+            panInput.text=String(Math.round((values.pan||0)*100))
+            muted.checked=!!values.muted
+            fadeIn.text=String(values.fadeInFrames||0)
+            fadeOut.text=String(values.fadeOutFrames||0)
+            open()
+        }
+        onOpened: applyMix.forceActiveFocus()
+        component NumberInput: TextField {
+            Layout.preferredWidth: 80
+            selectByMouse: true
+            color: backend.displaySkin.text
+            background: Rectangle { color: backend.displaySkin.bgSunken; radius: 4; border.color: backend.displaySkin.border }
+        }
+        contentItem: ColumnLayout {
+            spacing: 10
+            RowLayout {
+                Text { text: "增益 dB"; color: backend.displaySkin.text }
+                NumberInput { id: gain; validator: DoubleValidator { bottom: -96; top: 24; decimals: 2; locale: "C" } }
+                Text { text: "声像 %"; color: backend.displaySkin.text }
+                NumberInput { id: panInput; validator: IntValidator { bottom: -100; top: 100 } }
+            }
+            RowLayout {
+                visible: !mix.trackMode
+                Text { text: "淡入帧数"; color: backend.displaySkin.text }
+                NumberInput { id: fadeIn; validator: IntValidator { bottom: 0 } }
+                Text { text: "淡出帧数"; color: backend.displaySkin.text }
+                NumberInput { id: fadeOut; validator: IntValidator { bottom: 0 } }
+            }
+            RowLayout {
+                MdButton { id: muted; checkable: true; text: checked?"取消静音":"静音"; flat: !checked }
+                MdButton { text: "复位"; onClicked: { gain.text=panInput.text=fadeIn.text=fadeOut.text="0"; muted.checked=false } }
+                Item { Layout.fillWidth: true }
+                MdButton {
+                    id: applyMix
+                    text: "确定"
+                    enabled: gain.acceptableInput && panInput.acceptableInput && fadeIn.acceptableInput && fadeOut.acceptableInput
+                    onClicked: if (backend.setMix(mix.trackMode,mix.key,Number(gain.text),Number(panInput.text)/100,muted.checked,Number(fadeIn.text),Number(fadeOut.text))) mix.close()
+                }
+            }
+        }
+    }
+    MdDialog {
         id: trackSettings
         parent: Overlay.overlay
         anchors.centerIn: parent
@@ -49,6 +102,7 @@ Rectangle {
                 MdButton { text: trackSettings.row.locked?"解锁":"锁定"; onClicked: { backend.setTrackLocked(trackSettings.row.trackId,!trackSettings.row.locked); trackSettings.close() } }
             }
             RowLayout {
+                MdButton { text: "混音"; onClicked: { trackSettings.close(); mix.load(root.editingTrack,true) } }
                 MdButton { text: "上移"; onClicked: trackSettings.change("up","") }
                 MdButton { text: "下移"; onClicked: trackSettings.change("down","") }
                 MdButton { text: "添加同类轨"; onClicked: { backend.invokeAction(trackSettings.row.kind==="video"?"track.addVideo":"track.addAudio"); trackSettings.close() } }
@@ -614,6 +668,7 @@ Rectangle {
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
+                                MenuItem { text: "片段混音"; enabled: !!backend.selectedClipId; onTriggered: mix.load(JSON.parse(backend.selectedClipJson),false) }
                                 MenuItem { text: "全选   Ctrl+A"; onTriggered: backend.invokeAction("edit.selectAll") }
                                 MenuItem { text: "复制   Ctrl+C"; onTriggered: backend.invokeAction("edit.copy") }
                                 MenuItem { text: "剪切   Ctrl+X"; onTriggered: backend.invokeAction("edit.cut") }

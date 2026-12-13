@@ -1634,6 +1634,15 @@ bool Backend::setClipTransform(double scale, double rotationDeg, double x, doubl
     return commitOps({montaduo::SetTransform{target->clipId, montaduo::Transform{scale, rotationDeg, x, y}}}, "Transform");
 }
 
+bool Backend::setMix(bool track,const QString& id,double db,double pan,bool mute,int fadeIn,int fadeOut) {
+    if (!session_ || id.isEmpty() || !std::isfinite(db) || !std::isfinite(pan) ||
+        db < -96 || db>24 || pan<-1 || pan>1) return false;
+    const auto key=id.toStdString();
+    if (track) return commitOps({montaduo::SetTrackGain{key,db},montaduo::SetTrackMute{key,mute},
+                                montaduo::EditTrack{key,"pan",std::to_string(pan)}},QStringLiteral("轨道混音"));
+    return commitOps({montaduo::SetAudioParams{key,{db,fadeIn,fadeOut,mute,pan}}},QStringLiteral("片段混音"));
+}
+
 bool Backend::setClipGain(double gainDb) {
     if (!session_) return false;
     auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
@@ -1644,6 +1653,7 @@ bool Backend::setClipGain(double gainDb) {
     }
     auto audio = target->audio;
     audio.gainDb = gainDb;
+    audio.muted = gainDb<=-60.;
     return commitOps({montaduo::SetAudioParams{target->clipId, audio}}, "Gain");
 }
 
@@ -2453,6 +2463,8 @@ bool Backend::isInternalManagedPath(const QString& path) const {
 
 QString Backend::mapProjectError(const QString& detail) const {
     const auto d = detail.toLower();
+    if (d.startsWith("package missing media") || d.startsWith("package changed media"))
+        return QStringLiteral("工程包未生成，请重新链接缺失或已变化的素材后再试。%1").arg(detail.section(": ",1));
     if (d.contains("missing project.montaduo"))
         return QStringLiteral("所选目录不是剪辑工程（缺少 project.montaduo）。请选择含工程库的文件夹，或改用「新建工程」。");
     if (d.contains("refusing to overwrite") || d.contains("already in progress"))
@@ -4318,17 +4330,17 @@ void Backend::relinkPrompt() {
     }));
 }
 
-void Backend::saveCopyPrompt() {
+void Backend::saveCopyPrompt(bool portable) {
     if (!session_ || canvasBusy()) return;
-    const auto path = nativePickFolder(L"另存工程副本");
+    const auto path = nativePickFolder(portable ? L"选择存放工程包的上级目录" : L"另存工程副本");
     if (path.isEmpty()) return;
     const auto norm = normalizeProjectDir(path);
     QString error;
     if (!preflightDirectory(SwitchPurpose::CreateDir,norm,&error)) { refresh(error); return; }
-    saveCopyAsync(norm,false);
+    saveCopyAsync(portable ? QDir(norm).filePath("Montaduo-"+QDateTime::currentDateTime().toString("yyyyMMdd-hhmmss")) : norm,false,portable);
 }
 
-void Backend::saveCopyAsync(const QString& norm, bool leaving) {
+void Backend::saveCopyAsync(const QString& norm, bool leaving, bool portable) {
     if (!session_ || canvasBusy()) return;
     const auto target = session_;
     const auto rev = revision();
@@ -4355,9 +4367,10 @@ void Backend::saveCopyAsync(const QString& norm, bool leaving) {
         savedCanvasMediaEdits_=edits;
         finishCanvasChange();
     });
-    job->setFuture(QtConcurrent::run([target,norm,leaving]() -> QString {
+    job->setFuture(QtConcurrent::run([target,norm,leaving,portable]() -> QString {
         try {
             auto path = montaduo::pathFromUtf8(norm.toStdString());
+            if (portable) { target->store().package(path); return {}; }
             target->store().saveAs(path);
             if (leaving) {
                 auto saved = montaduo::project::ProjectStore::open(path);
@@ -4518,23 +4531,23 @@ bool Backend::copyAgentHandoff()
 }
 
 #ifdef _WIN32
-static QString nativeExportPath(bool video)
+static QString nativeExportPath(bool video,const QString& format={})
 {
     std::wstring buf(32768, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
-    ofn.lpstrFilter = video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
+    ofn.lpstrFilter = format=="png"?L"PNG (*.png)\0*.png\0":format=="wav"?L"WAV (*.wav)\0*.wav\0":video ? L"MP4 (*.mp4)\0*.mp4\0" : L"JSON (*.json)\0*.json\0";
     ofn.nFilterIndex = 1;
     ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST;
     ofn.lpstrTitle = L"\u5bfc\u51fa\u5de5\u7a0b";
-    ofn.lpstrDefExt = video ? L"mp4" : L"json";
+    ofn.lpstrDefExt = format=="png"?L"png":format=="wav"?L"wav":video ? L"mp4" : L"json";
     if (!GetSaveFileNameW(&ofn)) return {};
     return QString::fromWCharArray(buf.c_str());
 }
 #else
-static QString nativeExportPath(bool) { return {}; }
+static QString nativeExportPath(bool,const QString& = {}) { return {}; }
 #endif
 
 bool Backend::exportProjectFile(const QString& path)
@@ -4578,41 +4591,59 @@ bool Backend::exportProjectPrompt()
     return exportProjectFile(path);
 }
 
-bool Backend::exportMediaPrompt()
+bool Backend::exportMediaPrompt(const QString& format,bool range)
 {
 #ifdef MONTADUO_HAS_MEDIA
-    if (exportInProgress_) return false;
+    if (format!="mp4" && format!="wav" && format!="png") return false;
     if (!session_ || session_->store().sequenceIds().empty()) {
         refresh(QStringLiteral("请先打开工程"));
         return false;
     }
-    return exportMediaFile(nativeExportPath(true));
+    auto path=nativeExportPath(true,format);
+    if (path.isEmpty()) return false;
+    if (QFileInfo(path).suffix().toLower()!=format) { refresh(QStringLiteral("请选择匹配的文件扩展名")); return false; }
+    return exportMediaFile(path,range);
 #else
     return false;
 #endif
 }
 
-bool Backend::exportMediaFile(const QString& path) {
+bool Backend::exportMediaFile(const QString& path,bool range) {
 #ifdef MONTADUO_HAS_MEDIA
-    if (exportInProgress_ || !session_ || session_->store().sequenceIds().empty()) return false;
+    if (!session_ || session_->store().sequenceIds().empty()) return false;
     if (path.isEmpty()) return false;
     auto& store = session_->store();
     const auto revision = store.currentRevision();
     const auto sequence = store.loadSequence(store.sequenceIds().front());
+    const auto format=QFileInfo(path).suffix().toLower();
+    const bool still=format=="png";
+    const int first=still?playhead_:range?programIn_:0;
+    const int last=still?playhead_+1:range?programOut_:programLength_;
+    if (first<0 || last<=first || last>programLength_) {refresh(QStringLiteral("请先选择有效的时间线范围"));return false;}
+    if (format!="png" && format!="mp4" && format!="wav") return false;
+    for (const auto& job:renders_) if ((job.status=="queued" || job.status=="running")
+        && QFileInfo(job.path).absoluteFilePath().compare(QFileInfo(path).absoluteFilePath(),Qt::CaseInsensitive)==0) {
+        refresh(QStringLiteral("该文件已在队列中，请选择其他文件名"));return false;
+    }
+    QStringList offline;
     nlohmann::json media = nlohmann::json::object();
     const auto add = [&](const auto& tracks) {
         for (const auto& track : tracks) {
             for (const auto& clip : track.clips) {
                 if (!clip.enabled || media.contains(clip.assetVersionId)) continue;
                 const auto record = store.getAsset(clip.assetVersionId);
-                if (!record) continue;
+                if (!record || !record->originalPath || !QFileInfo::exists(QString::fromStdString(*record->originalPath))) {
+                    offline<<QString::fromStdString(record?record->alias:clip.assetVersionId);continue;
+                }
                 if (record->originalPath) media[clip.assetVersionId] = {
+                    {"sha256",record->sha256.value_or("")},
                     {"path",*record->originalPath},{"kind",record->kindName()},{"hasAudio",!record->kind || record->hasAudio}};
             }
         }
     };
     add(sequence.videoTracks);
     add(sequence.audioTracks);
+    if (!offline.empty()) {refresh(QStringLiteral("请重新链接 ")+offline.join("、"));return false;}
     if (media.empty() || revision != store.currentRevision()) {
         refresh(QStringLiteral("请补齐时间线素材后重试导出"));
         return false;
@@ -4625,53 +4656,96 @@ bool Backend::exportMediaFile(const QString& path) {
             return false;
         }
     }
-    const auto snapshot = QByteArray::fromStdString(nlohmann::json{
-        {"sequence", montaduo::toJson(sequence)}, {"media", media}
+    const auto snapshot=QByteArray::fromStdString(nlohmann::json{
+        {"sequence",montaduo::toJson(sequence)},{"media",media},{"beginFrame",first},{"endFrame",last}
     }.dump());
-    auto* worker = new QProcess(this);
-    // QTemporaryFile::close may keep its native handle open for reuse on
-    // Windows. Give the encoder an unoccupied file in a private directory.
-    auto temporary = std::make_shared<QTemporaryDir>(QFileInfo(path).absolutePath()+"/.render-XXXXXX");
-    if (!temporary->isValid()) {
-        worker->deleteLater();
-        refresh(QStringLiteral("无法在所选目录写入成片"));
-        return false;
+    renders_.append(RenderJob{++nextRender_,path,snapshot,revision,"queued"});
+    exportInProgress_=true;
+    emit exportChanged();
+    refresh(QStringLiteral("已加入导出队列"));
+    QTimer::singleShot(0,this,&Backend::startRender);
+    return true;
+#else
+    return false;
+#endif
+}
+
+QVariantList Backend::exportJobs() const {
+    QVariantList jobs;
+    for (const auto& j:renders_) jobs.append(QVariantMap{{"id",j.id},{"file",QFileInfo(j.path).fileName()},
+        {"revision",j.revision},{"state",j.status}});
+    return jobs;
+}
+
+void Backend::manageExport(int id,const QString& action) {
+    for (auto& j:renders_) if (j.id==id) {
+        if (action=="folder") QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(j.path).absolutePath()));
+        if (action=="cancel" && j.status=="running") {
+            j.canceled=true;
+            if (exportWorker_) exportWorker_->kill();
+        } else if (action=="cancel" && j.status=="queued") {j.status="canceled";j.canceled=true;}
+        else if (action=="retry" && (j.status=="failed" || j.status=="canceled")) {
+            for (const auto& job:renders_) if ((job.status=="queued" || job.status=="running") &&
+                QFileInfo(job.path).absoluteFilePath().compare(QFileInfo(j.path).absoluteFilePath(),Qt::CaseInsensitive)==0) return;
+            j.status="queued";
+            j.canceled=false;
+            exportInProgress_=true;
+        }
+        emit exportChanged();
+        QTimer::singleShot(0,this,&Backend::startRender);
+        return;
     }
-    const auto staged = temporary->filePath("result.mp4");
-    exportInProgress_ = true;
-    refresh(QStringLiteral("正在导出成片"));
-    connect(worker, &QProcess::started, worker, [worker, snapshot]() {
+}
+
+void Backend::endRender(bool success) {
+    for (auto& job:renders_) if (job.id==runningRender_) {
+        job.status=job.canceled?"canceled":success?"done":"failed";
+        if (success) job.snapshot.clear();
+        break;
+    }
+    if (exportWorker_) exportWorker_->deleteLater();
+    exportWorker_=nullptr;
+    runningRender_=0;
+    exportInProgress_=std::any_of(renders_.cbegin(),renders_.cend(),[](const auto& j){return j.status=="queued";});
+    emit exportChanged();
+    refresh(success?QStringLiteral("已导出成片"):QStringLiteral("导出已停止，请检查队列"));
+    QTimer::singleShot(0,this,&Backend::startRender);
+}
+
+void Backend::startRender() {
+    if (runningRender_) return;
+    auto it=std::find_if(renders_.begin(),renders_.end(),[](const auto& j){return j.status=="queued";});
+    if (it==renders_.end()) { exportInProgress_=false;return; }
+    const auto path=it->path;
+    const auto snapshot=it->snapshot;
+    runningRender_=it->id;
+    it->status="running";
+    auto* worker=exportWorker_=new QProcess(this);
+    auto temporary=std::make_shared<QTemporaryDir>(QFileInfo(path).absolutePath()+"/.render-XXXXXX");
+    if (!temporary->isValid()) {endRender(false);return;}
+    const auto staged=temporary->filePath("result."+QFileInfo(path).suffix().toLower());
+    connect(worker,&QProcess::started,worker,[worker,snapshot]{
         worker->write(snapshot);
         worker->closeWriteChannel();
     });
-    connect(worker, &QProcess::errorOccurred, this, [this, worker](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart) return;
-        exportInProgress_ = false;
-        refresh(QStringLiteral("无法启动成片导出组件"));
-        worker->deleteLater();
+    connect(worker,&QProcess::errorOccurred,this,[this,worker](QProcess::ProcessError error) {
+        if (worker==exportWorker_ && error==QProcess::FailedToStart) endRender(false);
     });
-    connect(worker, &QProcess::finished, this, [this, worker, path, staged, temporary](int code, QProcess::ExitStatus status) {
-        exportInProgress_ = false;
-        bool promoted = false;
-        if (code == 0 && status == QProcess::NormalExit && QFileInfo(staged).size() > 0) {
-#ifdef _WIN32
-            promoted = MoveFileExW(staged.toStdWString().c_str(), path.toStdWString().c_str(), MOVEFILE_REPLACE_EXISTING);
-#else
-            promoted = QFile::rename(staged, path);
-#endif
+    connect(worker,&QProcess::finished,this,[this,worker,path,staged,temporary](int code,QProcess::ExitStatus status) {
+        if (worker!=exportWorker_) return;
+        bool promoted=false;
+        const auto found=std::find_if(renders_.cbegin(),renders_.cend(),[this](const auto& j){return j.id==runningRender_;});
+        if (found!=renders_.cend() && !found->canceled && code==0 && status==QProcess::NormalExit && QFileInfo(staged).size()>0) {
+            std::error_code ec;
+            std::filesystem::rename(montaduo::pathFromUtf8(staged.toStdString()),montaduo::pathFromUtf8(path.toStdString()),ec);
+            promoted=!ec;
         }
-        if (!promoted) qWarning().noquote() << worker->readAllStandardOutput() << worker->readAllStandardError();
-        refresh(promoted ? QStringLiteral("已导出成片") : QStringLiteral("成片导出失败，请检查媒体和保存目录"));
-        worker->deleteLater();
+        if (!promoted) qWarning().noquote()<<worker->readAllStandardOutput()<<worker->readAllStandardError();
+        endRender(promoted);
     });
     worker->setWorkingDirectory(QCoreApplication::applicationDirPath());
-    worker->start(QCoreApplication::applicationDirPath() + "/montaduo-cli.exe",
-                  {"export-snapshot", "-", staged});
-    return true;
-#else
-    refresh(QStringLiteral("当前安装缺少成片导出组件"));
-    return false;
-#endif
+    worker->start(QCoreApplication::applicationDirPath()+"/montaduo-cli.exe",{"export-snapshot","-",staged});
+    emit exportChanged();
 }
 
 bool Backend::previewClipTransform(double scale, double rotationDeg, double x, double y)
@@ -4701,6 +4775,7 @@ bool Backend::previewClipGain(double gainDb)
     auto* clip = montaduo::findClip(seq, selectedClipId_.toStdString());
     if (!clip) return false;
     clip->audio.gainDb = gainDb;
+    clip->audio.muted=gainDb<=-60.;
     if (!media_->buildGraph(seq)) return false;
     pullFrames();
     return true;

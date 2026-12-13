@@ -33,10 +33,12 @@ with tempfile.TemporaryDirectory() as folder:
             result=call(action,"-",data=batch)
             assert result["ok"]
         return result["undoToken"]
-    def measure(label,trackMute=False,embedded=False,**audio):
+    def measure(label,trackMute=False,embedded=False,trackPan=0,solo=False,**audio):
         seq=call("dump-sequence")["sequence"]
         seq.update(width=320,height=240)
         seq["audioTracks"][0]["muted"]=trackMute
+        seq["audioTracks"][0]["pan"]=trackPan
+        seq["videoTracks"][0]["solo"]=solo
         seq["audioTracks"][0]["clips"][0]["audio"].update(audio)
         if embedded:
             video = seq["videoTracks"][0]["clips"][0]
@@ -64,7 +66,17 @@ with tempfile.TemporaryDirectory() as folder:
         pcm=run("ffmpeg","-v","error","-i",root/(label+".mp4"),"-vn","-ac","1","-ar","48000",
                 "-f","f32le","-").stdout
         return array.array("f",pcm)
-    for name in ("mute","trackmute"):
+    measure("solo-video",solo=True)
+    measure("pan-left",pan=-1)
+    measure("pan-right",trackPan=1)
+    for name,channel in [("pan-left",0),("pan-right",1)]:
+        pcm=run("ffmpeg","-v","error","-i",root/(name+".mp4"),"-vn","-ac","2","-ar","48000",
+                "-f","f32le","-").stdout
+        stereo=array.array("f",pcm)
+        peaks=[max(map(abs,stereo[i::2])) for i in range(2)]
+        print(name,peaks,flush=True)
+        assert peaks[channel]>.01 and peaks[1-channel]<.001
+    for name in ("mute","trackmute","solo-video"):
         assert not any(mono(name)), name
     reference=mono("linked")
     ramp=mono("fade")
@@ -146,6 +158,20 @@ with tempfile.TemporaryDirectory() as folder:
     expected=list(range(12,36))+list(range(24))+list(range(60,108))
     assert numbers==expected, (len(numbers),[(i,a,b) for i,(a,b) in enumerate(zip(numbers,expected)) if a!=b][:8])
     print("PASS all 96 source frame IDs, invalid targets and preservation")
+    import wave
+    for ext in ("png","wav","mp4"):
+        output=root/("range."+ext)
+        run(cli,"export-snapshot","-",output,data=dict(snapshot,beginFrame=24,endFrame=48))
+        if ext=="wav":
+            with wave.open(str(output)) as wav:
+                assert (wav.getnchannels(),wav.getframerate(),wav.getnframes())==(2,48000,48000)
+                assert any(wav.readframes(48000))
+        else:
+            decoded=run("ffmpeg","-v","error","-i",output,"-vf","scale=8:1:flags=neighbor",
+                        "-pix_fmt","gray","-f","rawvideo","-").stdout
+            ids=[sum((v>128)<<k for k,v in enumerate(decoded[i:i+8])) for i in range(0,len(decoded),8)]
+            assert ids==expected[24:25 if ext=="png" else 48],ids
+    print("PASS PNG/WAV/MP4 nonzero range")
     for pos,end in [(0,24),(72,96),(0,96)]:
         project=root/f"cut-{pos}-{end}"
         call("create","demo","Demo")
