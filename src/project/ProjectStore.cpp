@@ -79,6 +79,20 @@ nlohmann::json receiptJson(const CommitResult& result, const EditBatch& batch) {
 }  // namespace
 
 
+static void ensureBin(sqlite3* db) {
+    check(sqlite3_exec(db, R"SQL(
+        CREATE INDEX IF NOT EXISTS ix_intent_asset ON intent(asset_version_id,revision);
+        CREATE INDEX IF NOT EXISTS ix_generation_asset ON generation(asset_version_id);
+        CREATE INDEX IF NOT EXISTS ix_token_asset ON short_token(asset_version_id);
+        CREATE INDEX IF NOT EXISTS ix_clip_asset ON clip(asset_version_id);
+        CREATE TABLE IF NOT EXISTS bin_state (
+            id TEXT PRIMARY KEY REFERENCES asset_version(asset_version_id) ON DELETE CASCADE,
+            folder TEXT NOT NULL DEFAULT '', favorite INTEGER NOT NULL DEFAULT 0,
+            removed INTEGER NOT NULL DEFAULT 0
+        );
+    )SQL", nullptr,nullptr,nullptr),db,"bin metadata");
+}
+
 void ensureHistory(sqlite3* db) {
     check(sqlite3_exec(db,
                        "CREATE TABLE IF NOT EXISTS history_stack ("
@@ -211,6 +225,7 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     check(sqlite3_step(seq.get()), store.db_.get(), "sequence");
     check(sqlite3_exec(store.db_.get(), defaultTracksSql(sequenceId).c_str(), nullptr, nullptr, nullptr), store.db_.get(),
           "tracks");
+    ensureBin(store.db_.get());
     ensureHistory(store.db_.get());
     montaduo::application::ensureRoughCutSchema(store.db_.get());
     tx.commit();
@@ -263,6 +278,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
     } else {
         montaduo::application::ensureRoughCutSchema(store.db_.get());
     }
+    ensureBin(store.db_.get());
     loadHistory(store.db_.get(), store.undo_, store.redo_);
     return store;
 }
@@ -682,29 +698,55 @@ void ProjectStore::saveUndoLocked(sqlite3* /*db*/, int64_t revisionBefore, const
     while (static_cast<int>(undo_.size()) > kUndoLimit) undo_.erase(undo_.begin());
 }
 
-static void applyAliasExtrasLocked(sqlite3* db, ProjectStore& store, const nlohmann::json& snap) {
+static nlohmann::json binState(sqlite3* db, const Id& id) {
+    auto stmt=prepare(db,"SELECT a.alias,b.folder,b.favorite,b.removed FROM asset_version a LEFT JOIN bin_state b "
+                         "ON b.id=a.asset_version_id WHERE a.asset_version_id=?");
+    bindText(stmt.get(),1,id);
+    if (sqlite3_step(stmt.get())!=SQLITE_ROW) throw std::runtime_error("素材不存在");
+    return {{"assetVersionId",id},{"alias",columnText(stmt.get(),0)},{"folder",columnText(stmt.get(),1)},
+            {"favorite",sqlite3_column_int(stmt.get(),2)},{"removed",sqlite3_column_int(stmt.get(),3)}};
+}
+
+static void applyAliasExtrasLocked(sqlite3* db, const nlohmann::json& snap) {
     if (!snap.contains("_extras") || !snap["_extras"].contains("aliases")) return;
     for (const auto& item : snap["_extras"]["aliases"]) {
-        const auto id = item.at("assetVersionId").get<std::string>();
-        const auto alias = item.at("alias").get<std::string>();
-        auto rec = store.getAsset(id);
-        if (!rec) continue;
-        rec->alias = alias;
-        store.upsertAsset(*rec);
-        (void)db;
+        const auto id=item.at("assetVersionId").get<Id>();
+        const auto alias=item.at("alias").get<std::string>();
+        if (item.contains("folder")) {
+            auto stmt=prepare(db,"INSERT OR REPLACE INTO bin_state(id,folder,favorite,removed) VALUES(?,?,?,?)");
+            bindText(stmt.get(),1,id);
+            bindText(stmt.get(),2,item.at("folder").get<std::string>());
+            bindInt64(stmt.get(),3,item.at("favorite").get<int>());
+            bindInt64(stmt.get(),4,item.at("removed").get<int>());
+            check(sqlite3_step(stmt.get()),db,"bin edit");
+        }
+        if (binState(db,id).at("alias")==alias) continue;
+        for (auto sql:{"UPDATE asset_version SET alias=? WHERE asset_version_id=?",
+                       "UPDATE source_node SET alias=? WHERE source_node_id=(SELECT source_node_id FROM asset_version WHERE asset_version_id=? AND is_current=1)",
+                       "UPDATE asset_fts SET alias=? WHERE asset_version_id=?"}) {
+            auto stmt=prepare(db,sql);
+            bindText(stmt.get(),1,std::string_view(sql).starts_with("UPDATE asset_fts")?normalizeText(alias):alias);
+            bindText(stmt.get(),2,id);
+            check(sqlite3_step(stmt.get()),db,"rename");
+        }
+        auto del=prepare(db,"DELETE FROM short_token WHERE asset_version_id=? AND field='alias'");
+        bindText(del.get(),1,id);
+        check(sqlite3_step(del.get()),db,"remove alias tokens");
+        auto ins=prepare(db,"INSERT OR IGNORE INTO short_token VALUES(?,?,'alias')");
+        for (const auto& tok:shortTokens(normalizeText(alias))) {
+            sqlite3_reset(ins.get());
+            bindText(ins.get(),1,tok);
+            bindText(ins.get(),2,id);
+            check(sqlite3_step(ins.get()),db,"alias token");
+        }
     }
 }
 
-static nlohmann::json currentAliasExtras(ProjectStore& store, const nlohmann::json& snap) {
-    nlohmann::json extras = nlohmann::json::object();
-    if (!snap.contains("_extras") || !snap["_extras"].contains("aliases")) return extras;
-    nlohmann::json arr = nlohmann::json::array();
-    for (const auto& item : snap["_extras"]["aliases"]) {
-        const auto id = item.at("assetVersionId").get<std::string>();
-        auto rec = store.getAsset(id);
-        arr.push_back({{"assetVersionId", id}, {"alias", rec ? rec->alias : item.value("alias", std::string{})}});
-    }
-    extras["aliases"] = std::move(arr);
+static nlohmann::json currentAliasExtras(sqlite3* db, const nlohmann::json& snap) {
+    nlohmann::json extras=nlohmann::json::object();
+    if (snap.contains("_extras") && snap["_extras"].contains("aliases"))
+        for (const auto& item:snap["_extras"]["aliases"])
+            extras["aliases"].push_back(binState(db,item.at("assetVersionId").get<Id>()));
     return extras;
 }
 
@@ -742,13 +784,13 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     bindText(rev.get(), 4, "undo");
     check(sqlite3_step(rev.get()), db_.get(), "undo revision");
     auto liveSnap = toJson(live);
-    auto redoExtras = currentAliasExtras(*this, before);
+    auto redoExtras = currentAliasExtras(db_.get(), before);
     if (!redoExtras.empty()) liveSnap["_extras"] = redoExtras;
     redo_.push_back(UndoState{current, liveSnap.dump(), requestId});
     undo_.pop_back();
     persistHistory(db_.get(), undo_, redo_);
+    applyAliasExtrasLocked(db_.get(), before);
     tx.commit();
-    applyAliasExtrasLocked(db_.get(), *this, before);
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
@@ -779,13 +821,13 @@ CommitResult ProjectStore::redo(const Id& /*undoToken*/, const Id& requestId) {
     bindText(rev.get(), 4, "redo");
     check(sqlite3_step(rev.get()), db_.get(), "redo revision");
     auto liveSnap = toJson(live);
-    auto undoExtras = currentAliasExtras(*this, snap);
+    auto undoExtras = currentAliasExtras(db_.get(), snap);
     if (!undoExtras.empty()) liveSnap["_extras"] = undoExtras;
     undo_.push_back(UndoState{current, liveSnap.dump(), requestId});
     redo_.pop_back();
     persistHistory(db_.get(), undo_, redo_);
+    applyAliasExtrasLocked(db_.get(), snap);
     tx.commit();
-    applyAliasExtrasLocked(db_.get(), *this, snap);
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
@@ -795,48 +837,57 @@ CommitResult ProjectStore::redo(const Id& /*undoToken*/, const Id& requestId) {
 
 
 CommitResult ProjectStore::commitAlias(const Id& assetVersionId, const std::string& alias, const Id& requestId) {
+    return editBin({assetVersionId},"rename",alias,requestId);
+}
+
+CommitResult ProjectStore::editBin(const std::vector<Id>& selected,const std::string& action,
+                                   const std::string& value,const Id& requestId) {
     std::lock_guard lock(*mutex_);
     CommitResult result;
-    auto rec = getAsset(assetVersionId);
-    if (!rec) {
-        result.error = OperationError{-1, "asset_not_found", assetVersionId};
+    auto fail=[&](const std::string& code,const std::string& msg) {
+        result.error=OperationError{-1,code,msg};
         return result;
-    }
-    if (rec->alias == alias) {
-        result.ok = true;
-        result.newRevision = currentRevision();
-        return result;
-    }
-    const auto ids = sequenceIds();
-    if (ids.empty()) {
-        result.error = OperationError{-1, "sequence_not_found", "no sequence"};
-        return result;
-    }
-    Sequence before = readSequence(db_.get(), ids.front());
-    nlohmann::json extras = {{"aliases", nlohmann::json::array({
-        {{"assetVersionId", assetVersionId}, {"alias", rec->alias}}
-    })}};
-
+    };
+    const auto ids=sequenceIds();
+    if (ids.empty() || selected.empty()) return fail("no_selection","请先选择素材");
     Transaction tx(db_.get());
-    const auto next = before.revision + 1;
-    rec->alias = alias;
-    // Update alias inside this transaction (do not call upsertAsset, which starts its own).
-    auto stmt = prepare(db_.get(), "UPDATE asset_version SET alias=? WHERE asset_version_id=?");
-    bindText(stmt.get(), 1, alias);
-    bindText(stmt.get(), 2, assetVersionId);
-    check(sqlite3_step(stmt.get()), db_.get(), "alias asset_version");
-    if (rec->sourceNodeId) {
-        auto node = prepare(db_.get(), "UPDATE source_node SET alias=? WHERE source_node_id=?");
-        bindText(node.get(), 1, alias);
-        bindText(node.get(), 2, *rec->sourceNodeId);
-        check(sqlite3_step(node.get()), db_.get(), "alias source_node");
+    Sequence before=readSequence(db_.get(),ids.front());
+    nlohmann::json extras, changes;
+    std::unordered_set<Id> seen;
+    for (const auto& id:selected) {
+        if (!seen.insert(id).second) continue;
+        if (!getAssetUnlocked(id)) return fail("asset_not_found",id);
+        auto state=binState(db_.get(),id), old=state;
+        if (action=="rename" && !value.empty())
+            state["alias"]=selected.size()==1?value:value+"-"+std::to_string(seen.size());
+        else if (action=="folder") state["folder"]=value;
+        else if (action=="favorite") state["favorite"]=value=="1"?1:0;
+        else if (action=="restore") state["removed"]=0;
+        else if (action=="remove") {
+            auto used=prepare(db_.get(),"SELECT track_id,timeline_begin FROM clip WHERE asset_version_id=? ORDER BY timeline_begin");
+            bindText(used.get(),1,id);
+            std::string refs;
+            while (sqlite3_step(used.get())==SQLITE_ROW)
+                refs+=" "+columnText(used.get(),0)+"@"+std::to_string(sqlite3_column_int64(used.get(),1));
+            if (!refs.empty()) return fail("asset_in_use",state.at("alias").get<std::string>()+" 已被引用"+refs);
+            state["removed"]=1;
+        } else return fail("invalid_action","请检查操作与名称");
+        if (state==old) continue;
+        extras["aliases"].push_back(old);
+        changes["_extras"]["aliases"].push_back(state);
     }
-    indexAssetLocked(db_.get(), *rec);
+    const auto next=before.revision+1;
+    if (extras.empty()) {
+        result.ok=true;
+        result.newRevision=before.revision;
+        return result;
+    }
+    applyAliasExtrasLocked(db_.get(),changes);
     auto rev = prepare(db_.get(), "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
     bindInt64(rev.get(), 1, next);
     bindText(rev.get(), 2, nowIso());
     bindText(rev.get(), 3, requestId);
-    bindText(rev.get(), 4, "rename_asset");
+    bindText(rev.get(), 4, action=="rename"?"rename_asset":"bin_"+action);
     check(sqlite3_step(rev.get()), db_.get(), "alias revision");
     auto seq = before;
     seq.revision = next;
@@ -976,15 +1027,7 @@ std::optional<AssetVersionRecord> ProjectStore::getAsset(const Id& assetVersionI
     return getAssetUnlocked(assetVersionId);
 }
 
-std::optional<AssetVersionRecord> ProjectStore::getAssetUnlocked(const Id& assetVersionId) const {
-    auto stmt = prepare(db_.get(),
-                        "SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,"
-                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,i.kind,i.has_audio,i.sample_rate,i.channels "
-                        "FROM asset_version a LEFT JOIN media_object m ON m.media_object_id=a.media_object_id "
-                        "LEFT JOIN asset_media_info i ON i.asset_version_id=a.asset_version_id "
-                        "WHERE a.asset_version_id=?");
-    bindText(stmt.get(), 1, assetVersionId);
-    if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
+static AssetVersionRecord readBinAsset(const StmtPtr& stmt, const std::filesystem::path& root_) {
     AssetVersionRecord r;
     r.assetVersionId = columnText(stmt.get(), 0);
     if (sqlite3_column_type(stmt.get(), 1) != SQLITE_NULL) r.sourceNodeId = columnText(stmt.get(), 1);
@@ -1006,12 +1049,98 @@ std::optional<AssetVersionRecord> ProjectStore::getAssetUnlocked(const Id& asset
     if (sqlite3_column_type(stmt.get(), 11) != SQLITE_NULL) r.byteSize = sqlite3_column_int64(stmt.get(), 11);
     if (sqlite3_column_type(stmt.get(), 12) != SQLITE_NULL) r.relativePath = columnText(stmt.get(), 12);
     if (sqlite3_column_type(stmt.get(), 13) != SQLITE_NULL) r.originalPath = columnText(stmt.get(), 13);
+    if (sqlite3_column_count(stmt.get())>18) {
+        if (sqlite3_column_type(stmt.get(),18)!=SQLITE_NULL) r.keywords=columnText(stmt.get(),18);
+        if (sqlite3_column_type(stmt.get(),19)!=SQLITE_NULL) r.mood=columnText(stmt.get(),19);
+        if (sqlite3_column_type(stmt.get(),20)!=SQLITE_NULL) r.intent=columnText(stmt.get(),20);
+        if (sqlite3_column_type(stmt.get(),21)!=SQLITE_NULL) r.shotIndex=sqlite3_column_int(stmt.get(),21);
+    }
     if (r.relativePath) {
         const auto retained = root_ / montaduo::pathFromUtf8(*r.relativePath);
-        if (std::filesystem::is_regular_file(retained))
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(retained,ec))
             r.originalPath = montaduo::pathToUtf8(retained);
     }
     return r;
+}
+
+std::optional<AssetVersionRecord> ProjectStore::getAssetUnlocked(const Id& assetVersionId) const {
+    auto stmt = prepare(db_.get(),
+                        "SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,"
+                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,i.kind,i.has_audio,i.sample_rate,i.channels "
+                        "FROM asset_version a LEFT JOIN media_object m ON m.media_object_id=a.media_object_id "
+                        "LEFT JOIN asset_media_info i ON i.asset_version_id=a.asset_version_id "
+                        "WHERE a.asset_version_id=?");
+    bindText(stmt.get(), 1, assetVersionId);
+    if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
+    return readBinAsset(stmt,root_);
+}
+
+std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const nlohmann::json& filters) const {
+    std::lock_guard lock(*mutex_);
+    const auto limit=query.limit, offset=std::max(0,query.offset);
+    const bool ranked=!normalizeText(query.text).empty();
+    nlohmann::json matches=nlohmann::json::array();
+    if (ranked) {
+        query.limit=-1;
+        query.offset=0;
+        for (const auto& hit:search(query)) matches.push_back(hit.assetVersionId);
+        if (matches.empty()) return {};
+    }
+    std::string sql=R"SQL(
+        SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,
+          a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,
+          i.kind,i.has_audio,i.sample_rate,i.channels,t.keywords,t.mood,t.synopsis,s.shot_index,
+          b.folder,b.favorite,(SELECT count(*) FROM clip c WHERE c.asset_version_id=a.asset_version_id) AS refs
+        FROM asset_version a
+        LEFT JOIN media_object m USING(media_object_id)
+        LEFT JOIN asset_media_info i USING(asset_version_id)
+        LEFT JOIN source_node s USING(source_node_id)
+        LEFT JOIN bin_state b ON b.id=a.asset_version_id
+        LEFT JOIN intent t ON t.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id
+                                      ORDER BY x.revision DESC,x.rowid DESC LIMIT 1)
+    )SQL";
+    if (ranked) sql+=" JOIN json_each(?1) r ON r.value=a.asset_version_id ";
+    sql+=" WHERE COALESCE(b.removed,0)=?2 ";
+    if (query.scope=="current") sql+=" AND a.is_current=1";
+    if (query.scope=="history") sql+=" AND a.is_current=0";
+    if (filters.value("favorite",false)) sql+=" AND b.favorite=1";
+    if (filters.value("used",false)) sql+=" AND refs>0";
+    sql+=R"SQL(
+        AND (?3='' OR i.kind=?3)
+        AND (?4='' OR b.folder=?4)
+        AND (?5='' OR s.shot_index=CAST(?5 AS INTEGER))
+        AND (?6='' OR instr(t.keywords,?6)>0)
+        AND (?7='' OR a.duration_ticks*1.0*a.time_base_num/a.time_base_den>=CAST(?7 AS REAL))
+        AND (?8='' OR a.duration_ticks*1.0*a.time_base_num/a.time_base_den<=CAST(?8 AS REAL))
+    )SQL";
+    sql+=ranked ? " ORDER BY r.key" : " ORDER BY COALESCE(s.shot_index,100000),a.alias,a.asset_version_id";
+    const bool offline=filters.value("offline",false);
+    sql+=" LIMIT ?9 OFFSET ?10";
+    auto stmt=prepare(db_.get(),sql);
+    if (ranked) bindText(stmt.get(),1,matches.dump());
+    bindInt64(stmt.get(),2,filters.value("removed",false));
+    int param=3;
+    for (auto key:{"kind","folder","shot","tag","min","max"})
+        bindText(stmt.get(),param++,filters.value(key,std::string{}));
+    bindInt64(stmt.get(),9,offline?-1:limit);
+    bindInt64(stmt.get(),10,offline?0:offset);
+    std::vector<BinItem> result;
+    int skipped=0;
+    while (limit<0 || int(result.size())<limit) {
+        const int rc=sqlite3_step(stmt.get());
+        check(rc,db_.get(),"bin page");
+        if (rc==SQLITE_DONE) break;
+        auto a=readBinAsset(stmt,root_);
+        if (offline) {
+            std::error_code ec;
+            if (a.originalPath && std::filesystem::is_regular_file(pathFromUtf8(*a.originalPath),ec)) continue;
+            if (skipped++<offset) continue;
+        }
+        result.push_back({std::move(a),columnText(stmt.get(),22),sqlite3_column_int(stmt.get(),23)!=0,
+                          sqlite3_column_int(stmt.get(),24)});
+    }
+    return result;
 }
 
 void ProjectStore::indexAssetLocked(sqlite3* db, const AssetVersionRecord& record, bool replace) {
@@ -1195,8 +1324,9 @@ std::vector<SearchHit> ProjectStore::search(const SearchQuery& query) const {
         }
         return score;
     };
-    std::sort(hits.begin(), hits.end(), [&](const SearchHit& a, const SearchHit& b) {
-        const auto ra = rank(a), rb = rank(b);
+    for (auto& hit:hits) hit.score=rank(hit);
+    std::sort(hits.begin(), hits.end(), [](const SearchHit& a, const SearchHit& b) {
+        const auto ra = a.score, rb = b.score;
         if (ra != rb) return ra > rb;
         if (a.shotIndex.value_or(INT_MAX)!=b.shotIndex.value_or(INT_MAX)) return a.shotIndex.value_or(INT_MAX)<b.shotIndex.value_or(INT_MAX);
         return a.assetVersionId < b.assetVersionId;

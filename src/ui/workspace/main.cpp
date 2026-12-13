@@ -1095,6 +1095,22 @@ static int runBinSelfTest(Backend& backend) {
         std::cout << "current bin did not list imported assets\n";
         return 24;
     }
+    auto page=[&](QString filters,int limit=50,int offset=0,QString text={}) {
+        return QJsonDocument::fromJson(backend.binJson("current",text,limit,offset,filters).toUtf8()).array();
+    };
+    QStringList pair;
+    for (int i:{0,1}) pair<<current.at(i).toObject().value("assetVersionId").toString();
+    if (page("{}",1,1).first()!=current.at(1) || !page("{}",1,999).empty()
+        || page(R"({"kind":"video"})").size()!=2 || !page(R"({"offline":true})").empty()
+        || !backend.editBin(pair,"folder","样片") || !backend.editBin(pair,"favorite","1")
+        || page(R"({"folder":"样片","favorite":true})").size()!=2
+        || !backend.editBin(pair,"rename","测试别名") || page("{}",5,0,"测试").size()!=2
+        || !backend.undo() || !page("{}",5,0,"测试").empty()
+        || !backend.redo() || page("{}",5,0,"测试").size()!=2
+        || !backend.editBin(pair,"remove") || page(R"({"removed":true})").size()!=2
+        || !backend.undo() || page("{}").size()!=current.size()
+        || !backend.redo() || page(R"({"removed":true})").size()!=2
+        || !backend.editBin(pair,"restore") || page("{}").size()!=current.size()) return 141;
     if (!backend.arrangeByShot()) {
         std::cout << "arrangeByShot failed: " << backend.statusText().toStdString() << "\n";
         return 25;
@@ -1107,6 +1123,8 @@ static int runBinSelfTest(Backend& backend) {
         std::cout << "arrangeByShot did not place clips\n";
         return 25;
     }
+    if (backend.editBin(pair,"remove") || page("{}").size()!=current.size()
+        || page(R"({"used":true})").size()<2) return 142;
     // Drop a distinct asset later on the timeline so it does not silently overwrite occupied frames.
     const auto lastId = current.last().toObject().value("assetVersionId").toString();
     if (!backend.dropOnTimeline(lastId, 400, {})) {
@@ -2087,6 +2105,30 @@ int main(int argc, char* argv[]) {
         if (!backend.importFiles({files.filePath("pulse.wav")})
             || !backend.dropOnTimeline(backend.selectedAssetId(),240,"A1")) return 159;
         backend.activateMonitor("program");
+        backend.activateMonitor("source");
+        backend.setSourcePlayhead(10);
+        if (!backend.setMarkIn()) return 143;
+        backend.setSourcePlayhead(19);
+        if (!backend.setMarkOut()) return 143;
+        backend.activateMonitor("program");
+        backend.setPlayhead(60);
+        if (!backend.markProgram(false)) return 144;
+        backend.setPlayhead(89);
+        if (!backend.markProgram(true) || backend.programIn()!=60 || backend.programOut()!=90
+            || backend.markIn()!=10 || backend.markOut()!=20) return 145;
+        backend.monitorOptions(true,2,0,true);
+        backend.togglePlay();
+        wait(1500);
+        if (!backend.playing() || backend.playhead()<60 || backend.playhead()>=90) return 146;
+        backend.pause();
+        backend.setPlayhead(60);
+        backend.markProgram(true);
+        backend.togglePlay();
+        wait(200);
+        if (!backend.playing() || backend.playhead()!=60) return 147;
+        backend.pause();
+        backend.clearProgramMarks();
+        if (backend.programOut()!=0 || backend.markOut()!=20) return 148;
         backend.setPlayhead(235);
         backend.togglePlay();
         wait(650);

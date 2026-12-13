@@ -17,7 +17,9 @@ Item {
     }
     readonly property int endFrame: program ? timelineEnd : sourceEnd
     readonly property bool focusedDeck: backend.activeMonitor === (program ? "program" : "source")
-    readonly property bool marked: !program && backend.hasSourceMarks && backend.markOut > backend.markIn
+    readonly property int rangeBegin: program ? backend.programIn : backend.markIn
+    readonly property int rangeEnd: program ? backend.programOut : backend.markOut
+    readonly property bool marked: (program || backend.hasSourceMarks) && rangeEnd > rangeBegin
     onMarkedChanged: if (!marked && cycle === 2) { cycle = 0; applyOptions() }
     function jump(position) {
         root.activated()
@@ -105,12 +107,12 @@ Item {
                     spacing: deckInfo.width < 360 ? 2 : 5
                     height: 28
                     Item {
-                        visible: !root.program
+                        visible: true
                         width: 28
                         height: 28
                         MdTransportButton {
                             anchors.fill: parent
-                            visible: !root.program
+                            visible: true
                             kind: "in"
                             actionId: "source.markIn"
                             onClicked: { root.activated(); backend.invokeAction("source.markIn") }
@@ -133,12 +135,12 @@ Item {
                         onClicked: { root.activated(); backend.invokeAction("play.stepForward") }
                     }
                     Item {
-                        visible: !root.program
+                        visible: true
                         width: 28
                         height: 28
                         MdTransportButton {
                             anchors.fill: parent
-                            visible: !root.program
+                            visible: true
                             kind: "out"
                             actionId: "source.markOut"
                             onClicked: { root.activated(); backend.invokeAction("source.markOut") }
@@ -186,8 +188,8 @@ Item {
                 spacing: 3
                 MdButton { text: "首"; pixelSize: 11; enabled: root.endFrame>=0; onClicked: root.jump(0) }
                 MdButton { text: "尾"; pixelSize: 11; enabled: root.endFrame>=0; onClicked: root.jump(root.endFrame) }
-                MdButton { text: "到入点"; pixelSize: 11; visible: root.marked; onClicked: root.jump(backend.markIn) }
-                MdButton { text: "到出点"; pixelSize: 11; visible: root.marked; onClicked: root.jump(backend.markOut-1) }
+                MdButton { text: "到入点"; pixelSize: 11; visible: root.marked; onClicked: root.jump(root.rangeBegin) }
+                MdButton { text: "到出点"; pixelSize: 11; visible: root.marked; onClicked: root.jump(root.rangeEnd-1) }
                 Item { Layout.fillWidth: true }
                 Text {
                     text: root.tc(root.endFrame+1)
@@ -284,7 +286,7 @@ Item {
                     pixelSize: 12
                     onClicked: { root.activated(); backend.invokeAction(actionId) }
                 }
-                MdButton { visible: root.marked; text: "清除标记"; pixelSize: 12; onClicked: backend.clearMarks() }
+                MdButton { visible: root.marked; text: "清除标记"; pixelSize: 12; onClicked: root.program ? backend.clearProgramMarks() : backend.clearMarks() }
             }
             Item {
                 id: seekRow
@@ -308,27 +310,27 @@ Item {
                         color: backend.displaySkin.seekTrack
                     }
                     Rectangle {
-                        visible: !root.program
+                        visible: root.marked
                         anchors.verticalCenter: parent.verticalCenter
                         height: 4
                         radius: 2
-                        width: Math.max(2, ((backend.markOut - 1 - backend.markIn) / Math.max(1, sourceMarks.dur)) * parent.width)
-                        x: (backend.markIn / Math.max(1, sourceMarks.dur)) * parent.width
+                        width: Math.max(2, ((root.rangeEnd - 1 - root.rangeBegin) / Math.max(1, sourceMarks.dur)) * parent.width)
+                        x: (root.rangeBegin / Math.max(1, sourceMarks.dur)) * parent.width
                         color: backend.displaySkin.accentFill
                         opacity: 0.35
                     }
                     Rectangle {
-                        visible: !root.program
+                        visible: root.marked
                         width: 2
                         height: parent.height
-                        x: (backend.markIn / Math.max(1, sourceMarks.dur)) * parent.width
+                        x: (root.rangeBegin / Math.max(1, sourceMarks.dur)) * parent.width
                         color: backend.displaySkin.accentFill
                     }
                     Rectangle {
-                        visible: !root.program
+                        visible: root.marked
                         width: 2
                         height: parent.height
-                        x: (Math.max(0,backend.markOut-1) / Math.max(1, sourceMarks.dur)) * parent.width
+                        x: (Math.max(0,root.rangeEnd-1) / Math.max(1, sourceMarks.dur)) * parent.width
                         color: backend.displaySkin.accentFill
                     }
                 }

@@ -40,6 +40,8 @@ class Backend : public QObject {
     Q_PROPERTY(int sourcePlayhead READ sourcePlayhead NOTIFY sourcePlayheadChanged)
     Q_PROPERTY(double sourceFps READ sourceFps NOTIFY selectionChanged)
     Q_PROPERTY(bool hasSourceMarks READ hasSourceMarks NOTIFY marksChanged)
+    Q_PROPERTY(int programIn READ programIn NOTIFY marksChanged)
+    Q_PROPERTY(int programOut READ programOut NOTIFY marksChanged)
     Q_PROPERTY(int markIn READ markIn NOTIFY marksChanged)
     Q_PROPERTY(int markOut READ markOut NOTIFY marksChanged)
     Q_PROPERTY(int shuttleRate READ shuttleRate NOTIFY playingChanged)
@@ -82,6 +84,10 @@ public:
     int playhead() const { return playhead_; }
     int sourcePlayhead() const { return sourcePlayhead_; }
     bool hasSourceMarks() const { return marked_; }
+    int programIn() const { return programIn_; }
+    int programOut() const { return programOut_; }
+    Q_INVOKABLE bool markProgram(bool out);
+    Q_INVOKABLE void clearProgramMarks();
     int markIn() const { return markIn_; }
     int markOut() const { return markOut_; }
     int shuttleRate() const { return shuttleRate_; }
@@ -153,10 +159,13 @@ public:
     Q_INVOKABLE bool importPrompt();
     Q_INVOKABLE bool importFiles(const QStringList& paths);
     Q_INVOKABLE bool importUrls(const QVariant& urls);
-    Q_INVOKABLE QString binJson(const QString& scope = QStringLiteral("all"), const QString& text = {}) const;
+    Q_INVOKABLE QString binJson(const QString& scope = QStringLiteral("all"), const QString& text = {},
+                                  int limit=-1, int offset=0, const QString& filters=QStringLiteral("{}")) const;
+    Q_INVOKABLE bool editBin(const QStringList& ids, const QString& action, const QString& value={});
     Q_INVOKABLE QString assetThumbUrl(const QString& assetVersionId);
     Q_INVOKABLE QString assetThumbPath(const QString& assetVersionId) const;
     Q_INVOKABLE QString ensureBinThumbs();
+    Q_INVOKABLE void requestThumb(const QString& id, bool visible);
     Q_INVOKABLE void minimizeMainWindow();
     Q_INVOKABLE void closeMainWindow();
     Q_INVOKABLE bool dropOnTimeline(const QString& assetId, int atFrame, const QString& trackId = {});
@@ -241,6 +250,7 @@ public:
     bool grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm);
 
 signals:
+    void thumbReady(const QString& id,const QString& url);
     void projectChanged();
     void playingChanged();
     void recoveryChanged();
@@ -273,6 +283,10 @@ private:
     void publishMonitorFrame(bool program, QImage frame);
     QString thumbCacheDir() const;
     QString cachedThumbUrl(const montaduo::project::AssetVersionRecord& rec) const;
+    QHash<QString,int> thumbUsers_;
+    QStringList thumbQueue_;
+    bool thumbRunning_{};
+    void nextThumb();
     bool writeAssetThumb(const montaduo::project::AssetVersionRecord& rec);
     void applyShuttleTimer();
     bool commitOps(std::vector<montaduo::Command> ops, const QString& label,
@@ -359,6 +373,7 @@ private:
     int frameSlot(int index) const;
     montaduo::SourceTime sourceBoundary(int frame, bool exclusive) const;
     bool marked_ = false;
+    int programIn_{}, programOut_{};
     int markIn_{0};
     int markOut_{0};
     int shuttleRate_{0};

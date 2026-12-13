@@ -81,6 +81,7 @@ struct SearchHit {
     std::string alias;
     std::vector<std::string> fields;
     std::optional<int> shotIndex;
+    int score{};
 };
 
 struct SearchQuery {
@@ -144,6 +145,14 @@ public:
     void upsertAsset(const AssetVersionRecord& record);
     std::optional<AssetVersionRecord> getAsset(const Id& assetVersionId) const;
     std::vector<SearchHit> search(const SearchQuery& query) const;
+    struct BinItem {
+        AssetVersionRecord asset;
+        std::string folder;
+        bool favorite{};
+        int refs{};
+    };
+    std::vector<BinItem> binPage(SearchQuery query, const nlohmann::json& filters) const;
+    CommitResult editBin(const std::vector<Id>& ids, const std::string& action, const std::string& value, const Id& requestId);
     void rebuildIndex();
 
     void upsertAnalysis(const AnalysisRecord& record);

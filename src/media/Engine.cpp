@@ -1121,6 +1121,12 @@ bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uin
     return ok;
 }
 
+bool Engine::prepareSource(int width,int height,Rational rate) {
+    if (!ok_ || profile_ || tractor_ || width<=0 || height<=0 || rate.num<=0 || rate.den<=0) return false;
+    profile_=makeProfile(width,height,int(rate.num),int(rate.den));
+    return profile_!=nullptr;
+}
+
 bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                               int maxW, int maxH, Rational rate) {
 #ifdef MONTADUO_STILL_IMAGE

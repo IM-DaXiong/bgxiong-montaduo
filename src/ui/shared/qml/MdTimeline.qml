@@ -357,8 +357,7 @@ Rectangle {
                                     color: selected ? backend.displaySkin.clipSelected : (audioClip ? backend.displaySkin.clipAudio : backend.displaySkin.clipVideo)
                                     border.color: backend.displaySkin.clipBorder
                                     border.width: backend.selectedClipId === clipRect.clipData.clipId ? 1 : 0
-                                    readonly property int previewWidth: Math.max(96, Math.min(480,
-                                        (clipData.timeline.end - clipData.timeline.begin) * 2))
+                                    readonly property int previewWidth: width <= 96 ? 96 : width <= 192 ? 192 : width <= 384 ? 384 : 768
                                     Image {
                                         id: clipPreview
                                         objectName: "clipPreview"

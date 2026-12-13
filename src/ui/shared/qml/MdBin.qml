@@ -18,8 +18,107 @@ Rectangle {
     signal assetDragFinished(point scenePosition, string assetId, string alias, int duration)
     signal assetDragCanceled()
 
-    function refreshHits() {
-        try { hits = JSON.parse(backend.binJson(root.scope, query.text || "") || "[]").filter(row => !root.mediaFilter || row.mediaKind === root.mediaFilter) } catch (e) { hits = [] }
+    property int page: 0
+    property bool hasNext: false
+    property var selected: []
+    property var filters: ({})
+    function refreshHits(target = 0) {
+        let opts = Object.assign({}, filters, {kind: mediaFilter})
+        let rows = JSON.parse(backend.binJson(scope, query.text, 61, target*60, JSON.stringify(opts)))
+        if (!rows.length && target > 0) { refreshHits(target-1); return }
+        page = target
+        hasNext = rows.length > 60
+        hits = rows.slice(0,60)
+        selected = selected.filter(id => hits.some(item => item.assetVersionId === id))
+    }
+    function choose(id, modifiers) {
+        let ids = selected.slice()
+        if ((modifiers & Qt.ShiftModifier) && ids.length) {
+            let a = hits.findIndex(r => r.assetVersionId === ids[0])
+            let b = hits.findIndex(r => r.assetVersionId === id)
+            ids = hits.slice(Math.min(a,b),Math.max(a,b)+1).map(r => r.assetVersionId)
+        } else if (modifiers & Qt.ControlModifier) {
+            ids = ids.includes(id) ? ids.filter(k => k !== id) : ids.concat([id])
+        } else ids = [id]
+        selected = ids
+        if (ids.length) backend.selectAsset(ids.includes(id) ? id : ids[0])
+    }
+    function act(action, value = "") {
+        if (backend.editBin(selected, action, value)) manage.close()
+    }
+    Timer { id: searchDelay; interval: 160; onTriggered: root.refreshHits() }
+    component BinField: TextField {
+        Layout.fillWidth: true
+        color: backend.displaySkin.text
+        placeholderTextColor: backend.displaySkin.textMuted
+        background: Rectangle { radius: 4; color: backend.displaySkin.bgSunken; border.color: backend.displaySkin.border }
+    }
+    MdDialog {
+        id: manage
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        heading: "素材管理 · 已选 " + root.selected.length
+        onOpened: apply.forceActiveFocus()
+        contentItem: ColumnLayout {
+            spacing: 8
+            RowLayout {
+                MdButton { id: fav; text: "仅收藏"; checkable: true; flat: !checked }
+                MdButton { id: used; text: "已用"; checkable: true; flat: !checked }
+                MdButton { id: offline; text: "离线"; checkable: true; flat: !checked }
+                MdButton { id: removed; text: "已移出"; checkable: true; flat: !checked }
+            }
+            RowLayout {
+                BinField { id: folder; placeholderText: "分组" }
+                BinField { id: tag; placeholderText: "标签" }
+                BinField { id: shot; placeholderText: "镜号"; validator: IntValidator { bottom: 0 } }
+            }
+            RowLayout {
+                BinField { id: minSec; placeholderText: "最短秒数"; validator: DoubleValidator { bottom: 0 } }
+                BinField { id: maxSec; placeholderText: "最长秒数"; validator: DoubleValidator { bottom: 0 } }
+                MdButton {
+                    id: apply
+                    text: "应用筛选"
+                    onClicked: {
+                        root.filters = { favorite:fav.checked, used:used.checked, offline:offline.checked, removed:removed.checked,
+                            folder:folder.text.trim(), shot:shot.text, tag:tag.text.trim(), min:minSec.text, max:maxSec.text }
+                        root.refreshHits()
+                        manage.close()
+                    }
+                }
+            }
+            RowLayout {
+                visible: root.selected.length > 0
+                BinField { id: batchName; placeholderText: "别名或分组名称" }
+                MdButton { text: "改别名"; enabled: batchName.text.trim().length>0; onClicked: root.act("rename",batchName.text) }
+                MdButton { text: "设分组"; onClicked: root.act("folder",batchName.text) }
+            }
+            RowLayout {
+                visible: root.selected.length > 0
+                MdButton { text: "收藏"; onClicked: root.act("favorite","1") }
+                MdButton { text: "取消收藏"; onClicked: root.act("favorite","0") }
+                MdButton { text: "定位文件"; enabled: root.selected.length===1; onClicked: root.act("locate") }
+                MdButton { text: "查找引用"; onClicked: { backend.editBin(root.selected,"refs",""); manage.close() } }
+            }
+            RowLayout {
+                MdButton {
+                    visible: root.selected.length > 0
+                    text: root.filters.removed ? "恢复到素材箱" : "移出素材箱"
+                    onClicked: { root.act(root.filters.removed?"restore":"remove"); manage.close() }
+                }
+                Item { Layout.fillWidth: true }
+                MdButton {
+                    text: "清除筛选"
+                    onClicked: {
+                        fav.checked = used.checked = offline.checked = removed.checked = false
+                        folder.text = tag.text = shot.text = minSec.text = maxSec.text = query.text = ""
+                        root.mediaFilter = ""
+                        root.filters = {}
+                        root.refreshHits()
+                        manage.close()
+                    }
+                }
+            }
+        }
     }
 
     component AssetDragArea: MouseArea {
@@ -47,7 +146,7 @@ Rectangle {
         }
         onReleased: function(mouse) {
             if (!ghost.shown) {
-                if (containsMouse) backend.selectAsset(tile.assetId)
+                if (containsMouse) root.choose(tile.assetId,mouse.modifiers)
                 return
             }
             ghost.shown = false
@@ -159,7 +258,7 @@ Rectangle {
             placeholderTextColor: backend.displaySkin.textMuted
             color: backend.displaySkin.text
             font.pixelSize: 13
-            onTextChanged: root.refreshHits()
+            onTextChanged: searchDelay.restart()
             background: Rectangle {
                 color: backend.displaySkin.bgSunken
                 radius: 5
@@ -171,7 +270,10 @@ Rectangle {
             Layout.fillWidth: true
             Layout.topMargin: 8
             Layout.bottomMargin: 4
-            Text { text: "节点别名"; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
+            MdButton { text: "管理"; implicitWidth: 44; flat: true; onClicked: manage.open() }
+            MdButton { text: "‹"; visible: root.page>0; implicitWidth: 22; onClicked: root.refreshHits(root.page-1) }
+            Text { visible: root.page>0 || root.hasNext; text: (root.page+1).toString(); color: backend.displaySkin.textMuted }
+            MdButton { text: "›"; visible: root.hasNext; implicitWidth: 22; onClicked: root.refreshHits(root.page+1) }
             Item { Layout.fillWidth: true }
             Text { text: root.hits.length + " 项"; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
             MdButton {
@@ -218,7 +320,7 @@ Rectangle {
                 property string assetId: modelData.assetVersionId || ""
                 width: ListView.view.width
                 height: 52
-                color: backend.selectedAssetId === row.assetId ? backend.displaySkin.selectedRow : (index % 2 ? backend.displaySkin.bgTrack : backend.displaySkin.bgSunken)
+                color: (root.selected.length ? root.selected.includes(row.assetId) : backend.selectedAssetId === row.assetId) ? backend.displaySkin.selectedRow : (index % 2 ? backend.displaySkin.bgTrack : backend.displaySkin.bgSunken)
                 Row {
                     anchors.fill: parent
                     anchors.leftMargin: 7
@@ -233,7 +335,15 @@ Rectangle {
                         Image {
                             objectName: "binThumb"
                             anchors.fill: parent
-                            source: modelData.thumbUrl || (row.assetId ? backend.assetThumbUrl(row.assetId) : "")
+                            id: thumb
+                            readonly property string key: row.assetId
+                            source: modelData.thumbUrl || ""
+                            Component.onCompleted: backend.requestThumb(key,true)
+                            Component.onDestruction: if (backend) backend.requestThumb(key,false)
+                            Connections {
+                                target: backend
+                                function onThumbReady(id,url) { if (id===thumb.key) thumb.source=url }
+                            }
                             fillMode: Image.PreserveAspectCrop
                             asynchronous: true
                             cache: true
@@ -321,7 +431,7 @@ Rectangle {
                 property string assetId: modelData.assetVersionId || ""
                 width: cardView.cardWidth
                 height: cardView.cellHeight - cardView.cardGap
-                color: backend.selectedAssetId === card.assetId ? backend.displaySkin.clipVideo : backend.displaySkin.bgTrack
+                color: (root.selected.length ? root.selected.includes(card.assetId) : backend.selectedAssetId === card.assetId) ? backend.displaySkin.clipVideo : backend.displaySkin.bgTrack
                 border.color: backend.displaySkin.border
                 radius: 4
                 Column {
@@ -335,7 +445,15 @@ Rectangle {
                         Image {
                             objectName: "binThumb"
                             anchors.fill: parent
-                            source: modelData.thumbUrl || (card.assetId ? backend.assetThumbUrl(card.assetId) : "")
+                            id: thumb
+                            readonly property string key: card.assetId
+                            source: modelData.thumbUrl || ""
+                            Component.onCompleted: backend.requestThumb(key,true)
+                            Component.onDestruction: if (backend) backend.requestThumb(key,false)
+                            Connections {
+                                target: backend
+                                function onThumbReady(id,url) { if (id===thumb.key) thumb.source=url }
+                            }
                             fillMode: Image.PreserveAspectCrop
                             asynchronous: true
                             cache: true
@@ -379,5 +497,5 @@ Rectangle {
         if (v) root.viewMode = ("" + v === "card" || "" + v === "cards") ? "card" : "list"
         refreshHits()
     }
-    Connections { target: backend; function onProjectChanged() { root.refreshHits() } function onSelectionChanged() { } }
+    Connections { target: backend; function onProjectChanged() { root.refreshHits(root.page) } function onSelectionChanged() { } }
 }

@@ -22,6 +22,7 @@
 #include <QTemporaryFile>
 #include <QStandardPaths>
 #include <QDir>
+#include <QDesktopServices>
 #include <QDateTime>
 #include <QColor>
 #include <cmath>
@@ -291,6 +292,11 @@ void Backend::rebuildEngine(bool deferProgram) {
     scrubGraph_->paths = std::move(map);
     scrubGraph_->length = maxFrames;
     programLength_ = int(std::min<int64_t>(INT_MAX,maxFrames));
+    if (programOut_>programLength_) {
+        programOut_=programLength_;
+        if (programIn_>=programOut_) programIn_=programOut_=monitor_[1].loop=0;
+        emit marksChanged();
+    }
     auto& ranges = scrubGraph_->videoRanges;
     for (const auto& track : scrubGraph_->sequence.videoTracks) {
         for (const auto& clip : track.clips) {
@@ -550,6 +556,7 @@ void Backend::activateProject(std::shared_ptr<montaduo::application::Session> ne
         }
     }
     sourceLength_ = programLength_ = 0;
+    programIn_=programOut_=monitor_[1].loop=0;
     marked_ = false;
     monitor_[0].loop = 0;
     playhead_ = sourcePlayhead_ = markIn_ = markOut_ = 0;
@@ -580,13 +587,6 @@ bool Backend::openProject(const QString& path) {
     try {
         activateProject(montaduo::application::SessionRegistry::instance().openExisting(
             montaduo::pathFromUtf8(path.toStdString())));
-        try {
-            ensureBinThumbs();
-        } catch (const std::exception& thumbEx) {
-            refresh(QStringLiteral("工程已打开，缩略图刷新失败：%1").arg(QString::fromUtf8(thumbEx.what())));
-            emit projectChanged();
-            return true;
-        }
         return true;
     } catch (const std::exception& ex) {
         refresh(mapProjectError(QString::fromUtf8(ex.what())));
@@ -659,7 +659,7 @@ void Backend::selectOutputDevice(const QString& name) {
 }
 
 void Backend::monitorOptions(bool program, int loop, int volume, bool muted) {
-    if (loop==2 && (program || !marked_)) loop=0;
+    if (loop==2 && (program ? programOut_<=programIn_ : !marked_)) loop=0;
     auto& option = monitor_[program];
     bool restart = option.loop != loop;
     option = {loop, std::clamp(volume, 0, 100), muted};
@@ -668,6 +668,29 @@ void Backend::monitorOptions(bool program, int loop, int volume, bool muted) {
 #ifdef MONTADUO_HAS_MEDIA
     else if (listener_) listener_->setListenVolume(option.level());
 #endif
+}
+
+bool Backend::markProgram(bool out) {
+    if (playhead_<0 || playhead_>=programLength_) return false;
+    if (out) {
+        programOut_=playhead_+1;
+        if (programIn_>=programOut_) programIn_=0;
+    } else {
+        programIn_=playhead_;
+        if (programOut_<=programIn_) programOut_=programLength_;
+    }
+    emit marksChanged();
+    if (playing_ && activeMonitor_=="program" && monitor_[1].loop==2) applyShuttleTimer();
+    return true;
+}
+
+void Backend::clearProgramMarks() {
+    programIn_=programOut_=0;
+    if (monitor_[1].loop==2) {
+        monitor_[1].loop=0;
+        if (playing_ && activeMonitor_=="program") applyShuttleTimer();
+    }
+    emit marksChanged();
 }
 
 void Backend::clearMarks() {
@@ -690,9 +713,12 @@ void Backend::applyShuttleTimer() {
     const bool program = activeMonitor_ == "program";
     auto& pos = program ? playhead_ : sourcePlayhead_;
     const auto& option = monitor_[program];
-    const bool range = !program && option.loop == 2 && markOut_ > markIn_;
-    clockBegin_ = range ? markIn_ : 0;
-    clockEnd_ = range ? std::min(markOut_, sourceLength_) : program ? programLength_ : sourceLength_;
+    const int first=program ? programIn_ : markIn_;
+    const int last=program ? programOut_ : markOut_;
+    const int duration=program ? programLength_ : sourceLength_;
+    const bool range=option.loop==2 && last>first && first<duration;
+    clockBegin_=range ? first : 0;
+    clockEnd_=range ? std::min(last,duration) : duration;
     if (!session_ || !shuttleRate_ || clockEnd_ <= clockBegin_) {
         playing_ = false;
         shuttleRate_ = 0;
@@ -785,7 +811,7 @@ void Backend::tickPlayback() {
     }
 #endif
     const qint64 length = clockEnd_ - clockBegin_;
-    if (monitor_[program].loop && length > 1)
+    if (monitor_[program].loop && length > 0)
         next = clockBegin_ + ((next - clockBegin_) % length + length) % length;
     const bool done = next >= clockEnd_ || next < clockBegin_;
     const int target = int(std::clamp<qint64>(next, clockBegin_, clockEnd_-1));
@@ -1583,8 +1609,8 @@ bool Backend::invokeAction(const QString& actionId) {
     if (command == "pressL") { pressL(); return true; }
     if (command == "stepBack") { step(-1); return true; }
     if (command == "stepForward") { step(1); return true; }
-    if (command == "setMarkIn") return setMarkIn();
-    if (command == "setMarkOut") return setMarkOut();
+    if (command == "setMarkIn") return activeMonitor_=="program" ? markProgram(false) : setMarkIn();
+    if (command == "setMarkOut") return activeMonitor_=="program" ? markProgram(true) : setMarkOut();
     if (command == "splitAtPlayhead") return splitAtPlayhead();
     if (command == "undo") return undo();
     if (command == "redo") return redo();
@@ -2763,7 +2789,6 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
             if (batch->count) {
                 if (!*cancel) selectAsset(batch->lastId);
                 rebuildEngine();
-                ensureBinThumbs();
                 pullFrames();
             }
             if (*cancel) refresh(QStringLiteral("已停止导入，保留 %1 项").arg(batch->count));
@@ -2812,7 +2837,6 @@ bool Backend::importFiles(const QStringList& paths) {
     canvasMediaEdits_ += n;
     selectAsset(lastId);
     rebuildEngine();
-    ensureBinThumbs();
     pullFrames();
     refresh(QStringLiteral("已导入 %1 项到素材箱").arg(n));
     return true;
@@ -2847,9 +2871,10 @@ QJsonObject loadThumbIndex(const QString& dir) {
 
 void saveThumbIndex(const QString& dir, const QJsonObject& obj) {
     QDir().mkpath(dir);
-    QFile f(thumbIndexPath(dir));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    QSaveFile f(thumbIndexPath(dir));
+    if (!f.open(QIODevice::WriteOnly)) return;
     f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    f.commit();
 }
 
 QJsonObject sourceFingerprint(const QString& mediaPath, const QString& sha256 = {}) {
@@ -2914,8 +2939,8 @@ QString Backend::assetThumbPath(const QString& assetVersionId) const {
     return QFileInfo::exists(png) ? png : QString{};
 }
 
-bool Backend::writeAssetThumb(const montaduo::project::AssetVersionRecord& rec) {
-    if (!session_ || rec.assetVersionId.empty()) return false;
+static bool generateThumb(const montaduo::project::AssetVersionRecord& rec, const QString& dir,
+                          montaduo::Rational fps,const QString& accent) {
     QString mediaPath;
     if (rec.originalPath) mediaPath = QString::fromStdString(*rec.originalPath);
     if (mediaPath.isEmpty() || !QFileInfo::exists(mediaPath)) return false;
@@ -2923,17 +2948,19 @@ bool Backend::writeAssetThumb(const montaduo::project::AssetVersionRecord& rec) 
     img.fill(QColor("#090a0c"));
     bool painted = false;
 #ifdef MONTADUO_HAS_MEDIA
-    if (media_ && media_->ok()) {
+    montaduo::media::Engine engine;
+    auto* media_=&engine;
+    if (engine.prepareSource(kBinThumbW,kBinThumbH,fps)) {
         const auto fsPath = std::filesystem::path(mediaPath.toStdWString());
         if (looksAudioPath(mediaPath)) {
             std::vector<float> peaks;
             const int buckets = kBinThumbW;
-            int64_t endFr = rec.frames({session_->store().frameRateNum(),session_->store().frameRateDen()});
-                            if (endFr <= 1) endFr = 24 * 60 * 10;
-                            if (media_->getMediaAudioPeaks(fsPath, 0, endFr, buckets, peaks) && !peaks.empty()) {
+            int64_t endFr = rec.frames(fps);
+            if (endFr <= 0) return false;
+            if (media_->getMediaAudioPeaks(fsPath, 0, endFr, buckets, peaks) && !peaks.empty()) {
                 img.fill(QColor("#1a1d22"));
                 QPainter p(&img);
-                p.setPen(QPen(QColor(skinToken("accent")), 1));
+                p.setPen(QPen(QColor(accent), 1));
                 const int mid = kBinThumbH / 2;
                 for (int x = 0; x < static_cast<int>(peaks.size()) && x < kBinThumbW; ++x) {
                     const int amp = std::max(1, static_cast<int>(peaks[static_cast<size_t>(x)] * (kBinThumbH / 2.0)));
@@ -2966,18 +2993,72 @@ bool Backend::writeAssetThumb(const montaduo::project::AssetVersionRecord& rec) 
     }
 #endif
     if (!painted) return false;
-    const auto dir = thumbCacheDir();
     QDir().mkpath(dir);
     const auto id = QString::fromStdString(rec.assetVersionId);
-    const auto fileName = id + ".png";
+    const auto hash=computeFileSha(mediaPath);
+    const auto config=id+"|"+hash+"|"+QString::fromStdString(fps.toString())+"|"+QString::number(kBinThumbW)+"|"+accent;
+    const auto fileName=QString::fromLatin1(QCryptographicHash::hash(config.toUtf8(),QCryptographicHash::Sha256).toHex())+".png";
     const auto png = dir + "/" + fileName;
-    if (!img.save(png, "PNG") || QFileInfo(png).size() < 32) return false;
+    QSaveFile output(png);
+    if (!output.open(QIODevice::WriteOnly) || !img.save(&output,"PNG") || !output.commit()) return false;
+    QLockFile guard(dir+"/index.lock");
+    if (!guard.tryLock(1000)) return false;
     auto idx = loadThumbIndex(dir);
-    auto entry = sourceFingerprint(mediaPath, computeFileSha(mediaPath));
+    auto entry = sourceFingerprint(mediaPath, hash);
     entry.insert("file", fileName);
     idx.insert(id, entry);
     saveThumbIndex(dir, idx);
     return true;
+}
+
+bool Backend::writeAssetThumb(const montaduo::project::AssetVersionRecord& rec) {
+    if (!session_ || rec.assetVersionId.empty()) return false;
+    return generateThumb(rec,thumbCacheDir(),{session_->store().frameRateNum(),session_->store().frameRateDen()},skinToken("accent"));
+}
+
+void Backend::requestThumb(const QString& id,bool visible) {
+    if (id.isEmpty()) return;
+    if (!visible) {
+        if (thumbUsers_.value(id)<=1) {
+            thumbUsers_.remove(id);
+            thumbQueue_.removeAll(id);
+        } else --thumbUsers_[id];
+        return;
+    }
+    if (++thumbUsers_[id]==1) {
+        thumbQueue_.append(id);
+        QTimer::singleShot(0,this,&Backend::nextThumb);
+    }
+}
+
+void Backend::nextThumb() {
+    if (thumbRunning_ || !session_) return;
+    while (!thumbQueue_.isEmpty()) {
+        const auto id=thumbQueue_.takeFirst();
+        const auto rec=session_->store().getAsset(id.toStdString());
+        if (!rec || !thumbUsers_.contains(id)) continue;
+        auto url=cachedThumbUrl(*rec);
+        if (!url.isEmpty()) { emit thumbReady(id,url); continue; }
+        const auto dir=thumbCacheDir();
+        const auto accent=skinToken("accent");
+        const montaduo::Rational fps{session_->store().frameRateNum(),session_->store().frameRateDen()};
+        auto* task=new QFutureWatcher<bool>(this);
+        thumbRunning_=true;
+        connect(task,&QFutureWatcher<bool>::finished,this,[=,this] {
+            thumbRunning_=false;
+            task->deleteLater();
+            if (task->result() && session_ && dir==thumbCacheDir() && thumbUsers_.contains(id)) {
+                const auto latest=session_->store().getAsset(id.toStdString());
+                if (latest && latest->originalPath==rec->originalPath && latest->sha256==rec->sha256)
+                    emit thumbReady(id,cachedThumbUrl(*latest));
+            }
+            nextThumb();
+        });
+        task->setFuture(QtConcurrent::run([rec,dir,fps,accent] {
+            try { return generateThumb(*rec,dir,fps,accent); } catch (...) { return false; }
+        }));
+        break;
+    }
 }
 
 QString Backend::assetThumbUrl(const QString& assetVersionId) {
@@ -3052,19 +3133,64 @@ QString Backend::ensureBinThumbs() {
     return QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact));
 }
 
-QString Backend::binJson(const QString& scope, const QString& text) const {
+bool Backend::editBin(const QStringList& ids,const QString& action,const QString& value) {
+    if (!session_ || ids.empty()) return false;
+    try {
+        auto& store=session_->store();
+        if (action=="locate") {
+            auto file=store.getAsset(ids.front().toStdString());
+            if (file && file->originalPath) {
+                const QFileInfo info(QString::fromStdString(*file->originalPath));
+                if (info.exists() && QDesktopServices::openUrl(QUrl::fromLocalFile(info.absolutePath()))) return true;
+            }
+            refresh(QStringLiteral("找不到文件，请重新链接"));
+            return false;
+        }
+        if (action=="refs") {
+            auto seq=store.loadSequence(store.sequenceIds().front());
+            QStringList refs;
+            for (const auto* tracks:{&seq.videoTracks,&seq.audioTracks})
+                for (const auto& track:*tracks) for (const auto& c:track.clips) {
+                    if (!ids.contains(QString::fromStdString(c.assetVersionId))) continue;
+                    if (refs.empty()) {
+                        setPlayhead(int(c.timeline.begin));
+                        selectClip(QString::fromStdString(c.clipId));
+                    }
+                    refs << QString::fromStdString(track.trackId)+"@"+QString::number(c.timeline.begin);
+                }
+            refresh(refs.empty()?QStringLiteral("未在时间线使用"):refs.join("  "));
+            return !refs.empty();
+        }
+        std::vector<montaduo::Id> keys;
+        for (const auto& id:ids) keys.push_back(id.toStdString());
+        auto r=store.editBin(keys,action.toStdString(),value.trimmed().toStdString(),QUuid::createUuid().toString().toStdString());
+        if (r.ok && action=="remove" && ids.contains(selectedAssetId_)) selectAsset({});
+        refresh(r.ok?QStringLiteral("已更新素材箱"):QString::fromStdString(r.error->message));
+        return r.ok;
+    } catch (const std::exception& ex) { refresh(QString::fromUtf8(ex.what())); return false; }
+}
+
+QString Backend::binJson(const QString& scope, const QString& text,int limit,int offset,const QString& filters) const {
     QJsonArray arr;
     if (!session_) return QStringLiteral("[]");
     montaduo::project::SearchQuery q;
     q.text = text.toStdString();
     q.scope = scope.isEmpty() ? "all" : scope.toStdString();
-    q.limit = -1;
-    for (const auto& hit : session_->store().search(q)) {
+    q.limit=limit;
+    q.offset=offset;
+    const auto opts=nlohmann::json::parse(filters.toStdString(),nullptr,false);
+    if (!opts.is_object()) return "[]";
+    const montaduo::Rational fps{session_->store().frameRateNum(),session_->store().frameRateDen()};
+    for (const auto& item:session_->store().binPage(q,opts)) {
         QJsonObject o;
-        o.insert("assetVersionId", QString::fromStdString(hit.assetVersionId));
-        o.insert("alias", QString::fromStdString(hit.alias));
-        if (hit.shotIndex) o.insert("shotIndex", *hit.shotIndex);
-        if (auto rec = session_->store().getAsset(hit.assetVersionId)) {
+        const auto* rec=&item.asset;
+        o.insert("assetVersionId",QString::fromStdString(rec->assetVersionId));
+        o.insert("alias",QString::fromStdString(rec->alias));
+        o.insert("favorite",item.favorite);
+        o.insert("folder",QString::fromStdString(item.folder));
+        o.insert("references",item.refs);
+        if (rec->shotIndex) o.insert("shotIndex",*rec->shotIndex);
+        {
             o.insert("isCurrent", rec->isCurrent);
             o.insert("mediaKind",QString::fromStdString(rec->kindName()));
             o.insert("hasAudio",rec->kind ? QJsonValue(rec->hasAudio) : QJsonValue(QJsonValue::Null));
@@ -3074,7 +3200,7 @@ QString Backend::binJson(const QString& scope, const QString& text) const {
             if (rec->keywords) o.insert("keywords", QString::fromStdString(*rec->keywords));
             if (rec->mood) o.insert("mood", QString::fromStdString(*rec->mood));
             if (rec->intent) o.insert("intent", QString::fromStdString(*rec->intent));
-            o.insert("durationFrames", rec->frames({session_->store().frameRateNum(),session_->store().frameRateDen()}));
+            o.insert("durationFrames", rec->frames(fps));
             const auto thumb = cachedThumbUrl(*rec);
             if (!thumb.isEmpty()) o.insert("thumbUrl", thumb);
         }
@@ -3125,7 +3251,9 @@ bool Backend::arrangeByShot() {
     q.scope = "current";
     q.limit = -1;
     auto candidates=[&] {
-        auto rows=store.search(q);
+        std::vector<montaduo::project::SearchHit> rows;
+        for (const auto& item:store.binPage(q,nlohmann::json::object()))
+            rows.push_back({item.asset.assetVersionId,item.asset.alias,{},item.asset.shotIndex});
         std::erase_if(rows,[&](const auto& hit) {
             const auto r=store.getAsset(hit.assetVersionId);
             return !r || !r->originalPath || !QFileInfo::exists(QString::fromStdString(*r->originalPath))
@@ -3329,7 +3457,6 @@ bool Backend::openCanvasFile(const QString& path)
         if (next->store().importCanvas(nlohmann::json::parse(bytes.constBegin(), bytes.constEnd())) == 0) return false;
         if (session_ == next) {
             rebuildEngine();
-            ensureBinThumbs();
             refresh(QStringLiteral("已更新画布素材"));
         } else {
             activateProject(std::move(next));
@@ -3994,7 +4121,6 @@ void Backend::relinkPrompt() {
             ++canvasMediaEdits_;
             indexedSource_.clear();
             rebuildEngine();
-            ensureBinThumbs();
             pullFrames();
         }
         refresh(result.first ? QStringLiteral("已重连 %1 项离线素材").arg(result.first)
@@ -4124,7 +4250,6 @@ bool Backend::openHostCanvas(const QString& path)
             const int count = target->store().importCanvas(json);
             if (session_ == target) {
                 rebuildEngine();
-                ensureBinThumbs();
                 refresh(QStringLiteral("已导入 %1 个画布版本").arg(count));
             }
         } catch (const std::exception& error) {
@@ -4164,7 +4289,6 @@ bool Backend::importCanvasFile(const QString& path)
         if (!label.isEmpty() && QFileInfo(projectPath()).absolutePath() != canvasProjectsPath())
             canvasName_ = label;
         rebuildEngine();
-        ensureBinThumbs();
         refresh(QStringLiteral("已导入 %1 个画布版本").arg(n));
         emit projectChanged();
         emit selectionChanged();
@@ -4411,11 +4535,11 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height)
     const auto rec = session_->store().getAsset(clip->assetVersionId);
     QString mediaPath;
     if (rec && rec->originalPath) mediaPath = QString::fromStdString(*rec->originalPath);
-    const auto keySrc = clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
+    const auto keySrc = QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
         + QString::number(clip->sourceStart.pts) + "|" + QString::number(clip->sourceEnd.pts) + "|"
         + QString::number(width) + "x" + QString::number(height) + "|" + mediaPath;
     const auto digest = QCryptographicHash::hash(keySrc.toUtf8(), QCryptographicHash::Sha1).toHex();
-    const auto dir = QDir::temp().filePath("montaduo-clip-preview");
+    const auto dir = QDir(thumbCacheDir()).filePath("strips");
     QDir().mkpath(dir);
     const auto outPath = dir + "/" + digest + ".png";
     if (QFileInfo::exists(outPath) && QFileInfo(outPath).size() > 32)
@@ -4427,8 +4551,8 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height)
 #ifdef MONTADUO_HAS_MEDIA
     if (media_ && media_->ok() && !mediaPath.isEmpty() && QFileInfo::exists(mediaPath)) {
         const auto fsPath = std::filesystem::path(mediaPath.toStdWString());
-        const int64_t src0 = clip->sourceStart.pts;
-        const int64_t src1 = std::max(src0 + 1, clip->sourceEnd.pts);
+        const int64_t src0 = montaduo::ticksToProjectFrame(clip->sourceStart.pts,clip->sourceStart.timeBase,seq.frameRate);
+        const int64_t src1 = std::max(src0 + 1, montaduo::ticksToProjectFrame(clip->sourceEnd.pts,clip->sourceEnd.timeBase,seq.frameRate));
         if (audioClip) {
             const int buckets = std::max(8, width);
             std::vector<float> peaks;
@@ -4446,13 +4570,13 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height)
             }
         } else {
             const int tileW = std::max(16, height * 16 / 9);
-            const int tiles = std::max(1, width / tileW);
+            const int tiles = std::max(1, (width + tileW - 1) / tileW);
             QPainter p(&img);
             for (int i = 0; i < tiles; ++i) {
                 const int64_t fr = src0 + ((src1 - src0 - 1) * i) / std::max(1, tiles);
                 int w = 0, h = 0;
                 std::vector<uint8_t> rgb;
-                if (!media_->getMediaFrameRgb(fsPath, fr, w, h, rgb, tileW, height)) continue;
+                if (!media_->getMediaFrameRgb(fsPath, fr, w, h, rgb, tileW, height,seq.frameRate)) continue;
                 QImage tile = QImage(rgb.data(), w, h, w * 3, QImage::Format_RGB888).copy();
                 p.drawImage(QRect(i * tileW, 0, tileW, height), tile);
             }
