@@ -249,14 +249,31 @@ Item {
                     Popup {
                         id: volumePopup
                         y: -height
-                        width: 160
-                        x: Math.min(0,root.width-160-parent.mapToItem(root,0,0).x)
+                        width: Math.min(root.width,320)
+                        x: Math.min(0,root.width-width-parent.mapToItem(root,0,0).x)
+                        property var devices: []
+                        onAboutToShow: devices = [""].concat(Array.from(backend.outputDevices()))
                         background: Rectangle { color: backend.displaySkin.mediaMatte; radius: 4 }
-                        contentItem: Slider {
-                            Accessible.name: "监听音量"
-                            from: 0; to: 100
-                            value: level.value
-                            onMoved: { level.value = value; level.moved() }
+                        contentItem: ColumnLayout {
+                            Slider {
+                                Accessible.name: "监听音量"
+                                Layout.fillWidth: true
+                                from: 0; to: 100
+                                value: level.value
+                                onMoved: { level.value = value; level.moved() }
+                            }
+                            Repeater {
+                                model: volumePopup.devices
+                                MdButton {
+                                    required property string modelData
+                                    Layout.fillWidth: true
+                                    Layout.maximumWidth: volumePopup.availableWidth
+                                    text: modelData || "系统默认输出"
+                                    primary: backend.outputDevice === modelData
+                                    pixelSize: 11
+                                    onClicked: { backend.selectOutputDevice(modelData); volumePopup.close() }
+                                }
+                            }
                         }
                     }
                 }

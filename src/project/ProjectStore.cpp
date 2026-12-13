@@ -19,6 +19,7 @@
 #include "application/RoughCutRun.h"
 #include "Schema.h"
 #include "SearchNormalize.h"
+#include <unordered_set>
 #include <chrono>
 #include <thread>
 #include <fstream>
@@ -122,7 +123,9 @@ void loadHistory(sqlite3* db, std::vector<UndoState>& undo, std::vector<UndoStat
 }
 
 ProjectStore ProjectStore::create(const std::filesystem::path& directory, const std::string& projectId,
-                                  const std::string& name, Rational frameRate) {
+                                  const std::string& name, Rational frameRate, int width, int height) {
+    if (width<16 || height<16 || width>8192 || height>8192 || width%2 || height%2)
+        throw std::invalid_argument("Unsupported project dimensions");
     std::error_code ec;
     std::filesystem::create_directories(directory, ec);
     const auto dbPath = directory / "project.montaduo";
@@ -178,8 +181,8 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     bindInt64(stmt.get(), 4, kSchemaVersion);
     bindInt64(stmt.get(), 5, rate.num);
     bindInt64(stmt.get(), 6, rate.den);
-    bindInt64(stmt.get(), 7, 1920);
-    bindInt64(stmt.get(), 8, 1080);
+    bindInt64(stmt.get(), 7, width);
+    bindInt64(stmt.get(), 8, height);
     bindInt64(stmt.get(), 9, 48000);
     bindInt64(stmt.get(), 10, 2);
     bindText(stmt.get(), 11, "Rec.709");
@@ -200,8 +203,8 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     bindText(seq.get(), 2, "Sequence 1");
     bindInt64(seq.get(), 3, rate.num);
     bindInt64(seq.get(), 4, rate.den);
-    bindInt64(seq.get(), 5, 1920);
-    bindInt64(seq.get(), 6, 1080);
+    bindInt64(seq.get(), 5, width);
+    bindInt64(seq.get(), 6, height);
     bindInt64(seq.get(), 7, 48000);
     bindInt64(seq.get(), 8, 2);
     bindText(seq.get(), 9, "Rec.709");
@@ -867,6 +870,11 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
 }
 
 void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& record) {
+    auto existing=prepare(db,"SELECT 1 FROM asset_version WHERE asset_version_id=?");
+    bindText(existing.get(),1,record.assetVersionId);
+    const int state=sqlite3_step(existing.get());
+    check(state,db,"lookup version before indexing");
+    existing.reset();
     if (record.sourceNodeId) {
         auto node = prepare(db,
                             "INSERT INTO source_node(source_node_id,source_kind,host_project_id,canvas_id,episode_id,origin_id,alias,shot_index) "
@@ -960,7 +968,7 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
         bindText(gen.get(), 4, nowIso());
         check(sqlite3_step(gen.get()), db, "generation");
     }
-    indexAssetLocked(db, record);
+    indexAssetLocked(db,record,state==SQLITE_ROW);
 }
 
 std::optional<AssetVersionRecord> ProjectStore::getAsset(const Id& assetVersionId) const {
@@ -1006,10 +1014,15 @@ std::optional<AssetVersionRecord> ProjectStore::getAssetUnlocked(const Id& asset
     return r;
 }
 
-void ProjectStore::indexAssetLocked(sqlite3* db, const AssetVersionRecord& record) {
-    auto del = prepare(db, "DELETE FROM asset_fts WHERE asset_version_id=?");
-    bindText(del.get(), 1, record.assetVersionId);
-    check(sqlite3_step(del.get()), db, "fts delete");
+void ProjectStore::indexAssetLocked(sqlite3* db, const AssetVersionRecord& record, bool replace) {
+    if (replace) {
+        auto del = prepare(db, "DELETE FROM asset_fts WHERE asset_version_id=?");
+        bindText(del.get(), 1, record.assetVersionId);
+        check(sqlite3_step(del.get()), db, "fts delete");
+        auto clear = prepare(db, "DELETE FROM short_token WHERE asset_version_id=?");
+        bindText(clear.get(), 1, record.assetVersionId);
+        check(sqlite3_step(clear.get()), db, "short_token clear");
+    }
     auto ins = prepare(db, "INSERT INTO asset_fts(asset_version_id,alias,keywords,mood,characters,intent,prompt) "
                            "VALUES(?,?,?,?,?,?,?)");
     bindText(ins.get(), 1, record.assetVersionId);
@@ -1020,9 +1033,6 @@ void ProjectStore::indexAssetLocked(sqlite3* db, const AssetVersionRecord& recor
     bindText(ins.get(), 6, normalizeText(record.intent.value_or("")));
     bindText(ins.get(), 7, normalizeText(record.prompt.value_or("")));
     check(sqlite3_step(ins.get()), db, "fts insert");
-    auto clear = prepare(db, "DELETE FROM short_token WHERE asset_version_id=?");
-    bindText(clear.get(), 1, record.assetVersionId);
-    check(sqlite3_step(clear.get()), db, "short_token clear");
     auto tok = prepare(db, "INSERT OR IGNORE INTO short_token(token,asset_version_id,field) VALUES(?,?,?)");
     auto addField = [&](const std::string& field, const std::string& raw) {
         if (raw.empty()) return;
@@ -1078,7 +1088,7 @@ std::vector<SearchHit> ProjectStore::search(const SearchQuery& query) const {
             "FROM asset_version a LEFT JOIN source_node s ON s.source_node_id=a.source_node_id";
         if (query.scope == "current") sql += " WHERE a.is_current=1";
         else if (query.scope == "history") sql += " WHERE a.is_current=0";
-        sql += " ORDER BY COALESCE(s.shot_index, 100000), a.alias LIMIT ? OFFSET ?";
+        sql += " ORDER BY COALESCE(s.shot_index, 100000), a.alias, a.asset_version_id LIMIT ? OFFSET ?";
         auto stmt = prepare(db_.get(), sql);
         sqlite3_bind_int64(stmt.get(), 1, query.limit);
         sqlite3_bind_int64(stmt.get(), 2, query.offset);
@@ -1113,14 +1123,9 @@ std::vector<SearchHit> ProjectStore::search(const SearchQuery& query) const {
     // Collect candidate ids that match every term (AND).
     std::optional<std::vector<std::string>> candidates;
     auto intersect = [&](const std::vector<std::string>& ids) {
-        if (!candidates) {
-            candidates = ids;
-            return;
-        }
-        std::vector<std::string> next;
-        for (const auto& id : *candidates)
-            if (std::find(ids.begin(), ids.end(), id) != ids.end()) next.push_back(id);
-        *candidates = std::move(next);
+        std::unordered_set<std::string> matches(ids.begin(),ids.end());
+        if (!candidates) candidates.emplace(matches.begin(),matches.end());
+        else std::erase_if(*candidates,[&](const auto& id){ return !matches.contains(id); });
     };
 
     for (const auto& term : terms) {
@@ -1150,13 +1155,14 @@ std::vector<SearchHit> ProjectStore::search(const SearchQuery& query) const {
     }
 
     if (!candidates) return hits;
-    for (const auto& id : *candidates) {
-        auto stmt = prepare(db_.get(),
+    auto stmt = prepare(db_.get(),
                             "SELECT a.alias, a.is_current, s.shot_index, i.keywords, i.mood, i.characters, i.synopsis, g.prompt "
                             "FROM asset_version a LEFT JOIN source_node s ON s.source_node_id=a.source_node_id "
                             "LEFT JOIN intent i ON i.asset_version_id=a.asset_version_id "
                             "LEFT JOIN generation g ON g.asset_version_id=a.asset_version_id "
                             "WHERE a.asset_version_id=?" + whereScope);
+    for (const auto& id : *candidates) {
+        sqlite3_reset(stmt.get());
         bindText(stmt.get(), 1, id);
         if (sqlite3_step(stmt.get()) != SQLITE_ROW) continue;
         SearchHit hit;
@@ -1192,7 +1198,7 @@ std::vector<SearchHit> ProjectStore::search(const SearchQuery& query) const {
     std::sort(hits.begin(), hits.end(), [&](const SearchHit& a, const SearchHit& b) {
         const auto ra = rank(a), rb = rank(b);
         if (ra != rb) return ra > rb;
-        if (a.shotIndex && b.shotIndex && *a.shotIndex != *b.shotIndex) return *a.shotIndex < *b.shotIndex;
+        if (a.shotIndex.value_or(INT_MAX)!=b.shotIndex.value_or(INT_MAX)) return a.shotIndex.value_or(INT_MAX)<b.shotIndex.value_or(INT_MAX);
         return a.assetVersionId < b.assetVersionId;
     });
     if (query.offset > 0 && query.offset < static_cast<int>(hits.size()))

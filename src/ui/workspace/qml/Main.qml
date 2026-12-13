@@ -160,10 +160,30 @@ ApplicationWindow {
                         id: projectMenu
                         y: projectCrumb.height
                         width: 280
-                        onAboutToShow: backend.refreshRecentProjects()
-                        Action { text: "新建工程"; onTriggered: backend.createProjectPrompt("") }
+                        property var points: []
+                        onAboutToShow: { backend.refreshRecentProjects(); points = backend.recoveryPoints() }
+                        Action { text: "新建工程"; onTriggered: projectFormat.open() }
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
                         Action { text: "另存工程副本"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt() }
+                        Action { text: "重连离线素材"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.relinkPrompt() }
+                        Action { text: "创建恢复点"; enabled: backend.projectPath.length>0; onTriggered: backend.saveRecoveryPoint() }
+                        MdMenu {
+                            title: "从恢复点另存"
+                            enabled: projectMenu.points.length>0
+                            Instantiator {
+                                model: projectMenu.points
+                                delegate: MenuItem {
+                                    required property string modelData
+                                    text: Qt.formatDateTime(new Date(Date.UTC(+modelData.slice(1,5),+modelData.slice(5,7)-1,
+                                        +modelData.slice(7,9),+modelData.slice(9,11),+modelData.slice(11,13),
+                                        +modelData.slice(13,15))),"yyyy-MM-dd hh:mm:ss")
+                                    onTriggered: backend.recoverCopy(modelData)
+                                }
+                                onObjectAdded: function(index, object) { recoveryMenu.insertItem(index,object) }
+                                onObjectRemoved: function(index, object) { recoveryMenu.removeItem(object) }
+                            }
+                            id: recoveryMenu
+                        }
                         MenuSeparator { }
                         Instantiator {
                             id: recentInstantiator
@@ -181,7 +201,7 @@ ApplicationWindow {
                                     }
                                 }
                             }
-                            onObjectAdded: function(index, object) { projectMenu.insertItem(3 + index, object) }
+                            onObjectAdded: function(index, object) { projectMenu.insertItem(7 + index, object) }
                             onObjectRemoved: function(index, object) { projectMenu.removeItem(object) }
                         }
                         MenuItem {
@@ -546,6 +566,73 @@ ApplicationWindow {
         function onCanvasCloseApproved() {
             root.closeApproved = true
             root.close()
+        }
+    }
+
+    MdDialog {
+        id: projectFormat
+        heading: "新建工程"
+        width: Math.min(root.width-32,480)
+        anchors.centerIn: parent
+        property int format: 0
+        property int rate: 1
+        readonly property var formats: [[1920,1080],[1080,1920],[1080,1080],[1280,720],[3840,2160]]
+        readonly property var rates: [[24000,1001],[24,1],[25,1],[30000,1001],[30,1],[50,1],[60,1]]
+        onAboutToShow: { format=0; rate=1 }
+        onOpened: createButton.forceActiveFocus()
+        ColumnLayout {
+            width: projectFormat.availableWidth
+            spacing: 12
+            Text { text: "画面尺寸"; color: backend.displaySkin.text }
+            GridLayout {
+                columns: 3
+                Repeater {
+                    model: projectFormat.formats
+                    MdButton {
+                        required property var modelData
+                        required property int index
+                        Layout.fillWidth: true
+                        text: modelData[0]+" × "+modelData[1]
+                        primary: index===projectFormat.format
+                        onClicked: projectFormat.format=index
+                    }
+                }
+            }
+            Text { text: "帧率"; color: backend.displaySkin.text }
+            GridLayout {
+                columns: 4
+                Repeater {
+                    model: ["23.976","24","25","29.97","30","50","60"]
+                    MdButton {
+                        required property string modelData
+                        required property int index
+                        Layout.fillWidth: true
+                        text: modelData
+                        primary: index===projectFormat.rate
+                        onClicked: projectFormat.rate=index
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                MdButton {
+                    text: "跟随视频"
+                    onClicked: { projectFormat.close(); backend.createFromVideo() }
+                }
+                Item { Layout.fillWidth: true }
+                MdButton { text: "取消"; onClicked: projectFormat.close() }
+                MdButton {
+                    id: createButton
+                    primary: true
+                    text: "确定"
+                    onClicked: {
+                        const size=projectFormat.formats[projectFormat.format]
+                        const fps=projectFormat.rates[projectFormat.rate]
+                        projectFormat.close()
+                        backend.createWithFormat(size[0],size[1],fps[0],fps[1])
+                    }
+                }
+            }
         }
     }
 

@@ -45,7 +45,8 @@ void ProjectStore::checkpoint() {
     sqlite3_wal_checkpoint_v2(db_.get(), nullptr, SQLITE_CHECKPOINT_FULL, nullptr, nullptr);
 }
 
-void ProjectStore::saveAs(const std::filesystem::path& destination) {
+static void copySnapshot(const std::filesystem::path& root_, const std::filesystem::path& source,
+                         const std::filesystem::path& destination, bool media) {
     const auto dest = std::filesystem::absolute(destination);
     if (std::filesystem::exists(dest) && std::filesystem::exists(root_) &&
         std::filesystem::equivalent(dest, root_)) {
@@ -59,12 +60,15 @@ void ProjectStore::saveAs(const std::filesystem::path& destination) {
     if (std::filesystem::exists(target) ||
         (std::filesystem::exists(dest / "media") && !std::filesystem::is_empty(dest / "media")))
         throw std::runtime_error("Destination already contains a project or media");
-    std::filesystem::create_directories(dest / "media");
-    std::filesystem::create_directories(dest / "exports");
+    std::filesystem::create_directories(dest);
+    if (media) {
+        std::filesystem::create_directories(dest / "media");
+        std::filesystem::create_directories(dest / "exports");
+    }
     // A private WAL reader pins a single revision. The application connection
     // and the writer mutex remain available throughout the backup.
     sqlite3* raw = nullptr;
-    const int opened = sqlite3_open_v2(pathToUtf8(root_ / "project.montaduo").c_str(),
+    const int opened = sqlite3_open_v2(pathToUtf8(source).c_str(),
         &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
     DbPtr reader(raw);
     check(opened,reader.get(),"open project snapshot");
@@ -90,8 +94,11 @@ void ProjectStore::saveAs(const std::filesystem::path& destination) {
         verify.reset();
         check(sqlite3_wal_checkpoint_v2(output.get(),nullptr,SQLITE_CHECKPOINT_TRUNCATE,nullptr,nullptr),
               output.get(),"flush project copy");
+        if (!media)
+            check(sqlite3_exec(output.get(),"PRAGMA journal_mode=DELETE",nullptr,nullptr,nullptr),
+                  output.get(),"finalize recovery database");
         output.reset();
-        copyTree(root_ / "media",dest / "media");
+        if (media) copyTree(root_ / "media",dest / "media");
         if (std::filesystem::exists(target)) throw std::runtime_error("Project destination changed");
         std::filesystem::rename(copy,target);
     } catch (...) {
@@ -102,6 +109,21 @@ void ProjectStore::saveAs(const std::filesystem::path& destination) {
     }
     std::error_code cleanup;
     std::filesystem::remove(pending,cleanup);
+}
+
+void ProjectStore::saveAs(const std::filesystem::path& destination) {
+    copySnapshot(root_,root_/"project.montaduo",destination,true);
+}
+
+void ProjectStore::saveRecovery(const std::filesystem::path& destination) {
+    copySnapshot(root_,root_/"project.montaduo",destination,false);
+}
+
+void ProjectStore::restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    if (!std::filesystem::equivalent(source.parent_path().parent_path(),root_/".recovery") ||
+        source.filename()!="project.montaduo" || std::filesystem::is_symlink(source))
+        throw std::runtime_error("Invalid recovery point");
+    copySnapshot(root_,source,destination,true);
 }
 
 int ProjectStore::collectMedia() {
@@ -155,45 +177,58 @@ int ProjectStore::collectMedia() {
 }
 
 int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
+    if (!std::filesystem::is_directory(searchRoot)) return 0;
+    struct Offline { std::string id, hash, original, relative; int64_t size; };
+    std::vector<Offline> records;
+    {
+        std::lock_guard lock(*mutex_);
+        auto rows=prepare(db_.get(),"SELECT media_object_id,sha256,original_path,relative_path,byte_size FROM media_object WHERE length(sha256)=64");
+        while (sqlite3_step(rows.get())==SQLITE_ROW)
+            records.push_back({columnText(rows.get(),0),columnText(rows.get(),1),columnText(rows.get(),2),
+                               columnText(rows.get(),3),sqlite3_column_int64(rows.get(),4)});
+    }
+    auto offline=[&](const Offline& r) {
+        return (r.original.empty() || !std::filesystem::is_regular_file(pathFromUtf8(r.original))) &&
+            (r.relative.empty() || !std::filesystem::is_regular_file(root_/pathFromUtf8(r.relative)));
+    };
+    std::erase_if(records,[&](const auto& record){return !offline(record);});
+    if (records.empty()) return 0;
+    std::unordered_set<int64_t> sizes;
+    std::unordered_set<std::string> hashes;
+    for (const auto& r:records) { sizes.insert(r.size); hashes.insert(r.hash); }
+    std::unordered_map<std::string,std::filesystem::path> candidates;
+    for (const auto& entry:std::filesystem::recursive_directory_iterator(searchRoot,
+            std::filesystem::directory_options::skip_permission_denied)) {
+        if (entry.is_symlink() || !entry.is_regular_file()) continue;
+        if (!sizes.contains(0) && !sizes.contains(int64_t(entry.file_size()))) continue;
+        auto hash=sha256File(entry.path());
+        if (!hashes.contains(hash)) continue;
+        auto& path=candidates[hash];
+        if (path.empty() || entry.path()<path) path=std::filesystem::absolute(entry.path());
+    }
+    // Never relink on a file name alone. Identical content also preserves stream identity.
+    std::vector<Offline> confirmed;
+    for (const auto& r:records) {
+        auto it=candidates.find(r.hash);
+        if (it==candidates.end() || !offline(r) || sha256File(it->second)!=r.hash) continue;
+        confirmed.push_back(r);
+    }
     std::lock_guard lock(*mutex_);
-    if (!std::filesystem::exists(searchRoot)) return 0;
-    std::unordered_map<std::string, std::filesystem::path> byHash;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(searchRoot)) {
-        if (!entry.is_regular_file()) continue;
-        const auto ext = entry.path().extension().string();
-        std::string lower = ext;
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lower != ".mp4" && lower != ".mov" && lower != ".mkv" && lower != ".wav" && lower != ".mp3" && lower != ".aac" &&
-            lower != ".m4a" && lower != ".png" && lower != ".jpg" && lower != ".jpeg")
-            continue;
-        const auto sha = sha256File(entry.path());
-        if (!sha.empty()) byHash[sha] = entry.path();
-    }
     Transaction tx(db_.get());
-    auto stmt = prepare(db_.get(), "SELECT media_object_id, sha256, original_path, relative_path, available FROM media_object");
-    std::vector<std::pair<std::string, std::string>> updates;
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
-        const auto id = columnText(stmt.get(), 0);
-        const auto sha = columnText(stmt.get(), 1);
-        const auto original = columnText(stmt.get(), 2);
-        const auto relative = columnText(stmt.get(), 3);
-        bool missing = true;
-        if (!relative.empty() && std::filesystem::exists(root_ / relative)) missing = false;
-        if (!original.empty() && std::filesystem::exists(montaduo::pathFromUtf8(original))) missing = false;
-        if (!missing) continue;
-        auto it = byHash.find(sha);
-        if (it == byHash.end()) continue;
-        updates.emplace_back(id, montaduo::pathToUtf8(it->second));
-    }
-    stmt.reset();
-    for (const auto& [id, path] : updates) {
-        auto upd = prepare(db_.get(), "UPDATE media_object SET original_path=?, available=1 WHERE media_object_id=?");
-        bindText(upd.get(), 1, path);
-        bindText(upd.get(), 2, id);
-        check(sqlite3_step(upd.get()), db_.get(), "relink");
+    int count=0;
+    for (const auto& r:confirmed) {
+        auto upd=prepare(db_.get(),"UPDATE media_object SET original_path=?,available=1 WHERE media_object_id=? AND sha256=? "
+            "AND coalesce(original_path,'')=? AND coalesce(relative_path,'')=?");
+        bindText(upd.get(),1,pathToUtf8(candidates.at(r.hash)));
+        bindText(upd.get(),2,r.id);
+        bindText(upd.get(),3,r.hash);
+        bindText(upd.get(),4,r.original);
+        bindText(upd.get(),5,r.relative);
+        check(sqlite3_step(upd.get()),db_.get(),"relink");
+        count+=sqlite3_changes(db_.get());
     }
     tx.commit();
-    return static_cast<int>(updates.size());
+    return count;
 }
 
 void validateCanvas(const nlohmann::json& s, bool live) {
@@ -416,9 +451,11 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
             if (previous) {
                 record.alias = previous->alias;
                 if (!mixed) {
-                    record.durationTicks = previous->durationTicks;
-                    record.timeBase = previous->timeBase;
-                    record.width=previous->width; record.height=previous->height;
+                    if (!record.kind) {
+                        record.durationTicks = previous->durationTicks;
+                        record.timeBase = previous->timeBase;
+                        record.width=previous->width; record.height=previous->height;
+                    }
                     if (previous->kind) {
                         auto keep=prepare(db_.get(),"UPDATE asset_version SET is_current=? WHERE asset_version_id=?");
                         bindInt64(keep.get(),1,record.isCurrent);bindText(keep.get(),2,record.assetVersionId);
@@ -530,6 +567,8 @@ int ProjectStore::seedIndex(int count, const std::string& prefix) {
     const std::vector<std::string> moods = {"紧张", "温暖", "tense", "warm", "空镜", "night"};
     const std::vector<std::string> words = {"雨夜", "对白", "closeup", "跟拍", "insert", "逆光"};
     int added = 0;
+    std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
     for (int i = 1; i <= count; ++i) {
         AssetVersionRecord rec;
         rec.assetVersionId = prefix + padIndex(i);
@@ -542,9 +581,10 @@ int ProjectStore::seedIndex(int count, const std::string& prefix) {
         rec.shotIndex = i;
         rec.episodeId = "ep-" + padIndex((i / 200) + 1, 2);
         rec.sourceNodeId = "sn-" + rec.assetVersionId;
-        upsertAsset(rec);
+        upsertAssetUnlocked(db_.get(),rec);
         added++;
     }
+    tx.commit();
     return added;
 }
 

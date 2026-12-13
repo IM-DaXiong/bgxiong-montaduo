@@ -118,6 +118,9 @@ Backend::Backend(QObject* parent) : QObject(parent) {
         }
     });
     agentPoll_.start();
+    auto* recovery = new QTimer(this);
+    connect(recovery,&QTimer::timeout,this,[this]{ saveRecoveryPoint(true); });
+    recovery->start(120000);
     auditionTimer_.setSingleShot(true);
     connect(&auditionTimer_, &QTimer::timeout, this, &Backend::pause);
     playTimer_.setTimerType(Qt::PreciseTimer);
@@ -260,6 +263,19 @@ void Backend::rebuildEngine(bool deferProgram) {
     };
     for (const auto& t : seq.videoTracks) add(t);
     for (const auto& t : seq.audioTracks) add(t);
+    if (selectedAssetId_.isEmpty() && sourceMedia_.empty()) {
+        montaduo::project::SearchQuery candidates;
+        candidates.scope="current";
+        candidates.limit=32;
+        for (const auto& item : store.search(candidates)) {
+            auto record=store.getAsset(item.assetVersionId);
+            if (!record || !record->originalPath ||
+                !QFileInfo(QString::fromStdString(*record->originalPath)).isFile()) continue;
+            selectedAssetId_=QString::fromStdString(item.assetVersionId);
+            emit selectionChanged();
+            break;
+        }
+    }
     if (!selectedAssetId_.isEmpty()) {
         if (auto rec = store.getAsset(selectedAssetId_.toStdString())) {
             if (rec->originalPath && !rec->originalPath->empty()) sourceMedia_ = montaduo::pathFromUtf8(*rec->originalPath);
@@ -411,7 +427,7 @@ QImage Backend::blankProgramFrame() {
     return {};
 }
 
-void Backend::pullFrames() {
+void Backend::pullFrames(bool playback) {
 #ifdef MONTADUO_HAS_MEDIA
     ++scrubContext_;
     pendingProgramScrub_ = pendingSourceScrub_ = false;
@@ -424,11 +440,17 @@ void Backend::pullFrames() {
     ensureProgramGraph();
     int w = 0, h = 0;
     std::vector<uint8_t> rgb;
+    // During transport only the active monitor advances. Reopening the stationary
+    // source (especially a waveform on disk) here can block the device clock.
+    if (!playback || activeMonitor_ == "program") {
     const bool blank = scrubGraph_ && !scrubGraph_->pictureRangeAt(playhead_);
     programFrame_ = blank ? blankProgramFrame() : QImage{};
     programBlank_ = blank;
-    if (!blank && programGraphReady_ && media_->getFrameRgb(playhead_, w, h, rgb))
+    if (!blank && programGraphReady_ && media_->getFrameRgb(playhead_, w, h, rgb, playback ? 960 : 0))
         programFrame_ = rgbToImage(w, h, rgb);
+    publishMonitorFrame(true, programFrame_);
+    }
+    if (!playback || (activeMonitor_ == "source" && selectedMediaKind()!="audio")) {
     if (selectedMediaKind()=="audio") {
         sourceFrame_=QImage(QUrl(assetThumbUrl(selectedAssetId_)).toLocalFile());
     } else if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb, 0, 0, sourceRate_)) {
@@ -437,8 +459,8 @@ void Backend::pullFrames() {
         sourceFrame_ = blankProgramFrame();
     }
     if (sourceFrame_.isNull()) sourceFrame_ = blankProgramFrame();
-    publishMonitorFrame(true, programFrame_);
     publishMonitorFrame(false, sourceFrame_);
+    }
     framesReady_ = !programFrame_.isNull();
     emit framesChanged();
     } catch (const std::exception& ex) {
@@ -509,6 +531,8 @@ void Backend::activateProject(std::shared_ptr<montaduo::application::Session> ne
     indexedSource_.clear();
     ++indexRequest_;
     session_ = std::move(next);
+    lastRecoveryRevision_=-1;
+    lastRecoveryEdits_=-1;
     agentMonitor_.setSession(session_);
     canvasName_ = name;
     {
@@ -541,10 +565,10 @@ void Backend::activateProject(std::shared_ptr<montaduo::application::Session> ne
     refresh(QStringLiteral("就绪"));
 }
 
-bool Backend::createProject(const QString& path, const QString& id, const QString& name) {
+bool Backend::createProject(const QString& path, const QString& id, const QString& name,int width,int height,int num,int den) {
     try {
         activateProject(montaduo::application::SessionRegistry::instance().create(
-            montaduo::pathFromUtf8(path.toStdString()), id.toStdString(), name.toStdString(), montaduo::Rational{24, 1}));
+            montaduo::pathFromUtf8(path.toStdString()), id.toStdString(), name.toStdString(), montaduo::Rational{num,den},width,height));
         return true;
     } catch (const std::exception& ex) {
         refresh(mapProjectError(QString::fromUtf8(ex.what())));
@@ -619,6 +643,21 @@ void Backend::stop() {
     applyShuttleTimer();
 }
 
+QStringList Backend::outputDevices() const {
+    QStringList devices;
+#ifdef MONTADUO_HAS_MEDIA
+    for (const auto& device : montaduo::media::Engine::outputDevices())
+        devices.append(QString::fromStdString(device));
+#endif
+    return devices;
+}
+
+void Backend::selectOutputDevice(const QString& name) {
+    outputDevice_ = name;
+    emit outputDeviceChanged();
+    if (playing_) applyShuttleTimer();
+}
+
 void Backend::monitorOptions(bool program, int loop, int volume, bool muted) {
     if (loop==2 && (program || !marked_)) loop=0;
     auto& option = monitor_[program];
@@ -660,6 +699,12 @@ void Backend::applyShuttleTimer() {
         emit playingChanged();
         return;
     }
+    if (shuttleRate_<0 && pos==clockBegin_ && !option.loop) {
+        shuttleRate_=0;
+        playing_=false;
+        emit playingChanged();
+        return;
+    }
     if (pos < clockBegin_ || pos >= clockEnd_ || (shuttleRate_ > 0 && pos == clockEnd_-1)
         || (shuttleRate_ < 0 && pos == clockBegin_)) {
         pos = shuttleRate_ > 0 ? clockBegin_ : clockEnd_-1;
@@ -687,13 +732,14 @@ void Backend::applyShuttleTimer() {
             seq.audioTracks.push_back(audio);
             engine->setMediaInputs({{"input",{sourceMedia_,"audio",true}}});
         }
-        if (engine->ok() && engine->buildGraph(seq) && engine->listen(pos, clockBegin_, clockEnd_, option.loop != 0, option.level()))
+        if (engine->ok() && engine->buildGraph(seq) && engine->listen(pos, clockBegin_, clockEnd_, option.loop != 0, option.level(), outputDevice_.toStdString()))
             listener_ = std::move(engine);
+        else refresh(QStringLiteral("无法监听，请点击音量百分比重新选择输出设备"));
     }
 #endif
     clock_.restart();
     playing_ = true;
-    playTimer_.start(8);
+    playTimer_.start(4);
     emit playingChanged();
 }
 
@@ -729,6 +775,7 @@ void Backend::tickPlayback() {
             emit levelsChanged();
         } else {
             listener_.reset();
+            refresh(QStringLiteral("监听已中断，请点击音量百分比重新选择输出设备"));
             peaks_[0] = peaks_[1] = 0;
             emit levelsChanged();
             clockStart_ = pos;
@@ -745,7 +792,7 @@ void Backend::tickPlayback() {
     if (pos != target) {
         pos = target;
         if (program) emit playheadChanged(); else emit sourcePlayheadChanged();
-        pullFrames();
+        pullFrames(true);
     }
     if (done) pause();
 }
@@ -2376,6 +2423,7 @@ bool Backend::commitIndependentDirectory() {
         return false;
     const auto path = pendingSwitch_.targetPath;
     const bool remember = pendingSwitch_.rememberRecent;
+    const auto format = pendingSwitch_;
     const auto purpose = pendingSwitch_.purpose;
     clearPendingSwitch();
 
@@ -2399,7 +2447,9 @@ bool Backend::commitIndependentDirectory() {
     if (purpose == SwitchPurpose::CreateDir) {
         const auto name = QFileInfo(path).fileName();
         const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        ok = createProject(path, id, name.isEmpty() ? QStringLiteral("未命名工程") : name);
+        ok = createProject(path,id,name.isEmpty() ? QStringLiteral("未命名工程") : name,
+                           format.width,format.height,format.num,format.den);
+        if (ok && !format.media.isEmpty()) queuePaths(format.media);
     } else {
         ok = openProject(path);
     }
@@ -2466,7 +2516,7 @@ void Backend::askLeaveCanvasOrContinue() {
     continuePendingSwitch();
 }
 
-bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker) {
+bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker,int width,int height,int num,int den,QStringList media) {
     QString reason;
     if (pendingSwitch_.purpose != SwitchPurpose::None) {
         refresh(QStringLiteral("请先完成当前的工程切换或保存确认"));
@@ -2477,6 +2527,11 @@ bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& dir
         return false;
     }
     // Occupy intent before nested native dialog.
+    pendingSwitch_.width=width;
+    pendingSwitch_.height=height;
+    pendingSwitch_.num=num;
+    pendingSwitch_.den=den;
+    pendingSwitch_.media=std::move(media);
     pendingSwitch_.purpose = purpose;
     pendingSwitch_.targetPath.clear();
     pendingSwitch_.sourceRoot = projectPath();
@@ -2520,6 +2575,37 @@ bool Backend::beginUserDirectoryAction(SwitchPurpose purpose, const QString& dir
     pendingSwitch_.targetPath = path;
     askLeaveCanvasOrContinue();
     return true;
+}
+
+bool Backend::createWithFormat(int width,int height,int num,int den) {
+    if (num<=0 || den<=0 || double(num)/den>240) return false;
+    return beginUserDirectoryAction(SwitchPurpose::CreateDir,{},true,width,height,num,den);
+}
+
+void Backend::createFromVideo() {
+#ifdef MONTADUO_HAS_MEDIA
+    const auto files=nativeOpenMediaFiles();
+    if (files.isEmpty()) return;
+    auto* job=new QFutureWatcher<montaduo::media::SourceInfo>(this);
+    const auto serial=switchSerial_;
+    refresh(QStringLiteral("正在读取首条视频规格"));
+    connect(job,&QFutureWatcher<montaduo::media::SourceInfo>::finished,this,[=,this] {
+        auto info=job->result();
+        job->deleteLater();
+        if (serial!=switchSerial_) return;
+        if (!info.video || !info.frames || !info.width || !info.height) {
+            refresh(QStringLiteral("请选择可读取的视频"));
+            return;
+        }
+        if (std::abs(info.rotation)%180==90) std::swap(info.width,info.height);
+        beginUserDirectoryAction(SwitchPurpose::CreateDir,{},true,info.width,info.height,
+                                 int(info.fps.num),int(info.fps.den),files);
+    });
+    job->setFuture(QtConcurrent::run([file=files.first()] {
+        try { return montaduo::media::probeLocal(montaduo::pathFromUtf8(file.toStdString())); }
+        catch (...) { return montaduo::media::SourceInfo{}; }
+    }));
+#endif
 }
 
 bool Backend::createProjectPrompt(const QString& fallbackPath)
@@ -3806,6 +3892,120 @@ void Backend::finishCanvasChange() {
     continuePendingSwitch();
 }
 
+QStringList Backend::recoveryPoints() const {
+    if (!session_) return {};
+    QDir folder(QDir(projectPath()).filePath(".recovery"));
+    QStringList entries;
+    const QRegularExpression pattern("^r[0-9]{17}-[0-9a-f]{32}$");
+    for (const auto& item : folder.entryInfoList(QDir::Dirs|QDir::NoDotAndDotDot|QDir::NoSymLinks,QDir::Name|QDir::Reversed)) {
+        if (!pattern.match(item.fileName()).hasMatch()) continue;
+        QFileInfo db(QDir(item.filePath()).filePath("project.montaduo"));
+        if (db.isFile() && !db.isSymLink()) entries.push_back(item.fileName());
+    }
+    return entries;
+}
+
+void Backend::saveRecoveryPoint(bool automatic) {
+    if (!session_ || recoveryBusy_ || canvasBusy()) return;
+    const auto target = session_;
+    const auto rev = revision();
+    const auto edits = canvasMediaEdits_;
+    if (automatic && rev==lastRecoveryRevision_ && edits==lastRecoveryEdits_) return;
+    const auto id = "r" + QDateTime::currentDateTimeUtc().toString("yyyyMMddhhmmsszzz") + "-" +
+        QUuid::createUuid().toString(QUuid::Id128);
+    const auto root = QDir(projectPath()).filePath(".recovery");
+    if (QFileInfo(root).isSymLink()) return;
+    const auto directory = QDir(root).filePath(id);
+    auto* job = new QFutureWatcher<QString>(this);
+    recoveryBusy_ = true;
+    if (!automatic) refresh(QStringLiteral("正在创建恢复点"));
+    connect(job,&QFutureWatcher<QString>::finished,this,[=,this] {
+        auto error = job->result();
+        job->deleteLater();
+        recoveryBusy_ = false;
+        if (target!=session_) return;
+        if (!error.isEmpty()) { refresh(mapProjectError(error)); return; }
+        lastRecoveryRevision_=rev;
+        lastRecoveryEdits_=edits;
+        const auto points = recoveryPoints();
+        // Delete only the app-created database, never a directory tree or user media.
+        for (int i=5;i<points.size();++i) {
+            QDir old(QDir(root).filePath(points[i]));
+            if (old.entryList(QDir::AllEntries|QDir::NoDotAndDotDot|QDir::Hidden).size()!=1) continue;
+            if (old.remove("project.montaduo")) QDir(root).rmdir(points[i]);
+        }
+        if (!automatic) refresh(QStringLiteral("已创建恢复点"));
+        emit recoveryChanged();
+    });
+    job->setFuture(QtConcurrent::run([target,directory]() -> QString {
+        try {
+            target->store().saveRecovery(montaduo::pathFromUtf8(directory.toStdString()));
+            return {};
+        } catch (const std::exception& e) { return QString::fromUtf8(e.what()); }
+    }));
+}
+
+void Backend::recoverCopy(const QString& id, QString destination) {
+    if (!session_ || canvasBusy() || recoveryBusy_ || !recoveryPoints().contains(id)) return;
+    if (destination.isEmpty()) destination=nativePickFolder(L"将恢复点还原到新目录");
+    if (destination.isEmpty()) return;
+    const auto path = normalizeProjectDir(destination);
+    QString err;
+    if (!preflightDirectory(SwitchPurpose::CreateDir,path,&err)) { refresh(err); return; }
+    const auto source=QDir(projectPath()).filePath(".recovery/"+id+"/project.montaduo");
+    auto* job = new QFutureWatcher<QString>(this);
+    const auto target=session_;
+    recoveryBusy_=true;
+    refresh(QStringLiteral("正在恢复到新工程"));
+    connect(job,&QFutureWatcher<QString>::finished,this,[=,this] {
+        auto error=job->result();
+        job->deleteLater();
+        recoveryBusy_=false;
+        if (session_!=target) return;
+        if (!error.isEmpty()) { refresh(mapProjectError(error)); return; }
+        openProjectPrompt(path);
+    });
+    job->setFuture(QtConcurrent::run([target,source,path]() -> QString {
+        try {
+            target->store().restoreRecovery(montaduo::pathFromUtf8(source.toStdString()),
+                                            montaduo::pathFromUtf8(path.toStdString()));
+            return {};
+        } catch (const std::exception& e) { return QString::fromUtf8(e.what()); }
+    }));
+}
+
+void Backend::relinkPrompt() {
+    if (!session_ || canvasBusy()) return;
+    const auto root=nativePickFolder(L"查找与离线素材内容一致的文件");
+    if (root.isEmpty()) return;
+    auto target=session_;
+    canvasJob_=true;
+    emit canvasWorkflowChanged();
+    refresh(QStringLiteral("正在校验候选文件"));
+    auto* job=new QFutureWatcher<QPair<int,QString>>(this);
+    connect(job,&QFutureWatcher<QPair<int,QString>>::finished,this,[this,job,target] {
+        const auto result=job->result();
+        job->deleteLater();
+        canvasJob_=false;
+        emit canvasWorkflowChanged();
+        if (session_!=target) return;
+        if (!result.second.isEmpty()) { refresh(mapProjectError(result.second)); return; }
+        if (result.first) {
+            ++canvasMediaEdits_;
+            indexedSource_.clear();
+            rebuildEngine();
+            ensureBinThumbs();
+            pullFrames();
+        }
+        refresh(result.first ? QStringLiteral("已重连 %1 项离线素材").arg(result.first)
+                             : QStringLiteral("未找到匹配的离线素材，请选择包含原文件的目录"));
+    });
+    job->setFuture(QtConcurrent::run([target,root]() -> QPair<int,QString> {
+        try { return {target->store().relinkByHash(montaduo::pathFromUtf8(root.toStdString())),{}}; }
+        catch(const std::exception& e) { return {0,QString::fromUtf8(e.what())}; }
+    }));
+}
+
 void Backend::saveCopyPrompt() {
     if (!session_ || canvasBusy()) return;
     const auto path = nativePickFolder(L"另存工程副本");
@@ -4076,7 +4276,15 @@ bool Backend::exportMediaPrompt()
         refresh(QStringLiteral("请先打开工程"));
         return false;
     }
-    const auto path = nativeExportPath(true);
+    return exportMediaFile(nativeExportPath(true));
+#else
+    return false;
+#endif
+}
+
+bool Backend::exportMediaFile(const QString& path) {
+#ifdef MONTADUO_HAS_MEDIA
+    if (exportInProgress_ || !session_ || session_->store().sequenceIds().empty()) return false;
     if (path.isEmpty()) return false;
     auto& store = session_->store();
     const auto revision = store.currentRevision();
@@ -4099,18 +4307,27 @@ bool Backend::exportMediaPrompt()
         refresh(QStringLiteral("请补齐时间线素材后重试导出"));
         return false;
     }
+    const auto output=montaduo::pathFromUtf8(path.toStdString());
+    for (const auto& input : media) {
+        std::error_code ec;
+        if (std::filesystem::equivalent(output,montaduo::pathFromUtf8(input.at("path").get<std::string>()),ec)) {
+            refresh(QStringLiteral("请另选文件，不能覆盖原素材"));
+            return false;
+        }
+    }
     const auto snapshot = QByteArray::fromStdString(nlohmann::json{
         {"sequence", montaduo::toJson(sequence)}, {"media", media}
     }.dump());
     auto* worker = new QProcess(this);
-    auto* temporary = new QTemporaryFile(path + ".render-XXXXXX.mp4", worker);
-    if (!temporary->open()) {
+    // QTemporaryFile::close may keep its native handle open for reuse on
+    // Windows. Give the encoder an unoccupied file in a private directory.
+    auto temporary = std::make_shared<QTemporaryDir>(QFileInfo(path).absolutePath()+"/.render-XXXXXX");
+    if (!temporary->isValid()) {
         worker->deleteLater();
         refresh(QStringLiteral("无法在所选目录写入成片"));
         return false;
     }
-    const auto staged = temporary->fileName();
-    temporary->close();
+    const auto staged = temporary->filePath("result.mp4");
     exportInProgress_ = true;
     refresh(QStringLiteral("正在导出成片"));
     connect(worker, &QProcess::started, worker, [worker, snapshot]() {
@@ -4123,7 +4340,7 @@ bool Backend::exportMediaPrompt()
         refresh(QStringLiteral("无法启动成片导出组件"));
         worker->deleteLater();
     });
-    connect(worker, &QProcess::finished, this, [this, worker, path, staged](int code, QProcess::ExitStatus status) {
+    connect(worker, &QProcess::finished, this, [this, worker, path, staged, temporary](int code, QProcess::ExitStatus status) {
         exportInProgress_ = false;
         bool promoted = false;
         if (code == 0 && status == QProcess::NormalExit && QFileInfo(staged).size() > 0) {

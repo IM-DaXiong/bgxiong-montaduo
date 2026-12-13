@@ -53,13 +53,13 @@ public:
     }
 
     std::shared_ptr<Session> create(const std::filesystem::path& directory, const std::string& projectId,
-                                    const std::string& name, Rational frameRate) {
+                                    const std::string& name, Rational frameRate, int width=1920, int height=1080) {
         const auto key = pathToUtf8(std::filesystem::weakly_canonical(std::filesystem::absolute(directory)));
         std::lock_guard lock(mutex_);
         if (auto it = sessions_.find(key); it != sessions_.end()) {
             if (auto pinned = it->second.lock()) throw std::runtime_error("project already open: " + key);
         }
-        auto session = std::make_shared<Session>(project::ProjectStore::create(directory, projectId, name, frameRate));
+        auto session = std::make_shared<Session>(project::ProjectStore::create(directory, projectId, name, frameRate,width,height));
         sessions_[key] = session;
         return session;
     }

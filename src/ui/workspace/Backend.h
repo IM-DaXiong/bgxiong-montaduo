@@ -33,6 +33,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString sequenceJson READ sequenceJson NOTIFY projectChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
+    Q_PROPERTY(QString outputDevice READ outputDevice NOTIFY outputDeviceChanged)
     Q_PROPERTY(double leftPeak READ leftPeak NOTIFY levelsChanged)
     Q_PROPERTY(double rightPeak READ rightPeak NOTIFY levelsChanged)
     Q_PROPERTY(int playhead READ playhead NOTIFY playheadChanged)
@@ -95,7 +96,10 @@ public:
     QString programFrameUrl() const { return programUrl_; }
     QString sourceFrameUrl() const { return sourceUrl_; }
 
-    Q_INVOKABLE bool createProject(const QString& path, const QString& id, const QString& name);
+    Q_INVOKABLE bool createProject(const QString& path, const QString& id, const QString& name,
+                                   int width=1920,int height=1080,int num=24,int den=1);
+    Q_INVOKABLE bool createWithFormat(int width,int height,int num,int den);
+    Q_INVOKABLE void createFromVideo();
     Q_INVOKABLE bool openProject(const QString& path);
     Q_INVOKABLE bool createProjectPrompt(const QString& fallbackPath = {});
     Q_INVOKABLE bool openProjectPrompt(const QString& fallbackPath = {});
@@ -110,6 +114,10 @@ public:
     Q_INVOKABLE bool undo();
     Q_INVOKABLE bool redo();
     Q_INVOKABLE bool splitAtPlayhead();
+    Q_INVOKABLE QStringList recoveryPoints() const;
+    Q_INVOKABLE void saveRecoveryPoint(bool automatic=false);
+    Q_INVOKABLE void recoverCopy(const QString& id, QString destination={});
+    Q_INVOKABLE void relinkPrompt();
     Q_INVOKABLE void saveCopyPrompt();
     void saveCopyAsync(const QString& directory, bool leaving);
     Q_INVOKABLE bool saveAs(const QString& path);
@@ -156,6 +164,9 @@ public:
     Q_INVOKABLE bool arrangeByShot();
     Q_INVOKABLE bool renameAsset(const QString& assetVersionId, const QString& alias);
     Q_INVOKABLE QString assetAlias(const QString& assetVersionId) const;
+    QString outputDevice() const { return outputDevice_; }
+    Q_INVOKABLE QStringList outputDevices() const;
+    Q_INVOKABLE void selectOutputDevice(const QString& name);
     double leftPeak() const { return peaks_[0]; }
     double rightPeak() const { return peaks_[1]; }
     qint64 deviceSamples() const;
@@ -188,6 +199,8 @@ public:
     Q_INVOKABLE QString agentHandoffText() const;
     Q_INVOKABLE bool exportProjectPrompt();
     Q_INVOKABLE bool exportMediaPrompt();
+    bool exportMediaFile(const QString& path);
+    bool exporting() const { return exportInProgress_; }
     Q_INVOKABLE bool exportProjectFile(const QString& path);
     Q_INVOKABLE bool previewClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool previewClipGain(double gainDb);
@@ -230,6 +243,8 @@ public:
 signals:
     void projectChanged();
     void playingChanged();
+    void recoveryChanged();
+    void outputDeviceChanged();
     void levelsChanged();
     void playheadChanged();
     void sourcePlayheadChanged();
@@ -253,7 +268,7 @@ private:
     void activateProject(std::shared_ptr<montaduo::application::Session> next);
     void refresh(const QString& status);
     void rebuildEngine(bool deferProgram = false);
-    void pullFrames();
+    void pullFrames(bool playback = false);
     QImage blankProgramFrame();
     void publishMonitorFrame(bool program, QImage frame);
     QString thumbCacheDir() const;
@@ -279,8 +294,10 @@ private:
         quint64 serial{0};
         bool rememberRecent{false};
         bool savingContinuation{false};
+        int width=1920,height=1080,num=24,den=1;
+        QStringList media;
     };
-    bool beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker);
+    bool beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker, int width=1920,int height=1080,int num=24,int den=1,QStringList media={});
     bool preflightDirectory(SwitchPurpose purpose, const QString& path, QString* error) const;
     bool switchBlockedByBusy(QString* reason) const;
     void askLeaveCanvasOrContinue();
@@ -312,7 +329,8 @@ private:
     int savedCanvasRevision_{-1};
     int canvasMediaEdits_{0};
     int savedCanvasMediaEdits_{0};
-    bool canvasJob_{false};
+    bool canvasJob_{false}, recoveryBusy_{false};
+    qint64 lastRecoveryRevision_=-1, lastRecoveryEdits_=-1;
     QString appliedContentFingerprint_;
     int syncImportCalls_{0};
     int syncMediaCopyFiles_{0};
@@ -356,6 +374,7 @@ private:
     quint64 monitorFrameRevision_{0};
     QTimer playTimer_, auditionTimer_;
     QElapsedTimer clock_;
+    QString outputDevice_;
     double peaks_[2]{};
     qint64 playedSamples_ = 0;
     struct MonitorOptions {

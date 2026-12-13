@@ -112,7 +112,7 @@ struct UndoState {
 class ProjectStore {
 public:
     static ProjectStore create(const std::filesystem::path& directory, const std::string& projectId,
-                               const std::string& name = "Untitled", Rational frameRate = {24, 1});
+                               const std::string& name = "Untitled", Rational frameRate = {24, 1}, int width=1920, int height=1080);
     static ProjectStore open(const std::filesystem::path& directory);
     static std::string readCanvasProjectName(const std::filesystem::path& directory);
 
@@ -156,6 +156,8 @@ public:
     // Copy the consistent project (WAL checkpoint + sqlite backup + media/) to a new directory.
     // The open project is left untouched; subsequent writes stay on the original path.
     void saveAs(const std::filesystem::path& destination);
+    void saveRecovery(const std::filesystem::path& destination);
+    void restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination);
     int collectMedia();
     int relinkByHash(const std::filesystem::path& searchRoot);
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false,
@@ -177,7 +179,7 @@ private:
                         const nlohmann::json& extras = {});
     std::optional<AssetVersionRecord> getAssetUnlocked(const Id& id) const;
     void upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& record);
-    void indexAssetLocked(sqlite3* db, const AssetVersionRecord& record);
+    void indexAssetLocked(sqlite3* db, const AssetVersionRecord& record, bool replace=true);
     mutable std::unique_ptr<std::recursive_mutex> mutex_{std::make_unique<std::recursive_mutex>()};
     std::filesystem::path root_;
     Id projectId_;

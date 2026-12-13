@@ -546,7 +546,17 @@ float Engine::listenPeak(int channel) const {
     return s ? s->peaks[channel==1].load() : 0.f;
 }
 
-bool Engine::listen(int start, int begin, int end, bool loop, double volume) {
+std::vector<std::string> Engine::outputDevices() {
+    std::vector<std::string> names;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return names;
+    const int count = SDL_GetNumAudioDevices(0);
+    for (int i=0;i<count;++i)
+        if (const auto* name=SDL_GetAudioDeviceName(i,0)) names.emplace_back(name);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    return names;
+}
+
+bool Engine::listen(int start, int begin, int end, bool loop, double volume, const std::string& device) {
     stopListening();
     if (!tractor_ || !profile_ || start<begin || start>=end || !completeGraph_) return false;
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
@@ -561,7 +571,7 @@ bool Engine::listen(int start, int begin, int end, bool loop, double volume) {
     spec.format = AUDIO_F32SYS;
     spec.callback = MonitorStream::consume;
     spec.userdata = s.get();
-    s->device = SDL_OpenAudioDevice(nullptr,0,&spec,nullptr,0);
+    s->device = SDL_OpenAudioDevice(device.empty()?nullptr:device.c_str(),0,&spec,nullptr,0);
     if (!s->device) return false;
     auto producer = mlt_tractor_producer(static_cast<mlt_tractor>(tractor_));
     mlt_producer_seek(producer,start);
@@ -669,6 +679,11 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             if (it == media_.end()) {
                 ++missing;
                 log << " missing:" << clip.assetVersionId;
+                continue;
+            }
+            if (!std::filesystem::is_regular_file(it->second.path)) {
+                ++missing;
+                log << " offline:" << clip.assetVersionId;
                 continue;
             }
             const auto resource = posixPath(it->second.path);
@@ -936,14 +951,42 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         report.notes = "graph is missing media or a required effect";
         return report;
     }
-    std::filesystem::create_directories(output.parent_path());
+    if (output.empty() || beginFrame<0 || endFrame<=beginFrame ||
+        (std::filesystem::exists(output) && !std::filesystem::is_regular_file(output))) {
+        report.notes = "invalid export destination or range";
+        return report;
+    }
+    for (const auto& [id, input] : media_) {
+        std::error_code ec;
+        if (std::filesystem::equivalent(input.path,output,ec)) {
+            report.notes = "export would overwrite the source";
+            return report;
+        }
+    }
+    auto parent = std::filesystem::absolute(output).parent_path();
+    std::filesystem::create_directories(parent);
+    // A fresh directory on the destination volume keeps failed and partial
+    // encodes away from existing files, including CLI exports.
+    auto stage = parent / (".montaduo-export-" + std::to_string(std::random_device{}()));
+    if (!std::filesystem::create_directory(stage)) {
+        report.notes = "cannot reserve temporary export directory";
+        return report;
+    }
+    struct StagedOutput {
+        std::filesystem::path path;
+        ~StagedOutput() {
+            std::error_code ec;
+            std::filesystem::remove(path,ec);
+            std::filesystem::remove(path.parent_path(),ec);
+        }
+    } staged{stage / output.filename()};
     auto* profile = reinterpret_cast<mlt_profile>(profile_);
     mlt_consumer consumer = mlt_factory_consumer(profile, "avformat", nullptr);
     if (!consumer) {
         report.notes = "avformat consumer unavailable";
         return report;
     }
-    const auto target = posixPath(output);
+    const auto target = posixPath(staged.path);
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "target", target.c_str());
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vcodec", "libx264");
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "acodec", "aac");
@@ -983,7 +1026,7 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         return report;
     }
     std::error_code fileError;
-    if (std::filesystem::file_size(output, fileError) < 1024 || fileError) {
+    if (std::filesystem::file_size(staged.path, fileError) < 1024 || fileError) {
         report.notes = "MLT did not write a complete output file";
         return report;
     }
@@ -1018,6 +1061,11 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     }
     report.width = profile->width;
     report.height = profile->height;
+    std::filesystem::rename(staged.path,output,fileError);
+    if (fileError) {
+        report.notes = "cannot replace destination; close it or choose a different file";
+        return report;
+    }
     report.frameCount = static_cast<int>(expected);
     report.sampleRate = 48000;
     report.notes = "exported via MLT avformat; frame-id and pulse comparison is done by the Python checker";

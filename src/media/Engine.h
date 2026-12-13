@@ -80,7 +80,8 @@ public:
 
     using SourceInfo = montaduo::media::SourceInfo;
     SourceInfo probeMedia(const std::filesystem::path& path);
-    bool listen(int start, int begin, int end, bool loop, double volume);
+    static std::vector<std::string> outputDevices();
+    bool listen(int start, int begin, int end, bool loop, double volume, const std::string& device = {});
     void setListenVolume(double volume);
     int64_t listenSamples() const;
     int64_t lastPulse() const;
