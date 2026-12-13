@@ -2041,6 +2041,32 @@ int main(int argc, char* argv[]) {
         if (clips.isEmpty() || clips.first().toObject()["timeline"].toObject()["end"].toInt()!=241) return 192;
         return 0;
     }
+    if (arguments.contains("--self-test-rate-copy")) {
+        QTemporaryDir tmp;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"copy","Test",320,180,24,1) ||
+            !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 284;
+        backend.setPlayhead(48);
+        if (!backend.splitAtPlayhead() || !backend.setMarker(48,"second") ||
+            !backend.saveCaptions(QStringLiteral(R"([{"begin":24,"end":48,"text":"A"}])"),backend.revision())) return 285;
+        const auto rev=backend.revision();
+        if (backend.previewRate(30,1)["changes"].toStringList().size()!=4) return 286;
+        const auto dir=std::filesystem::path(tmp.path().toStdWString());
+        using Store=montaduo::project::ProjectStore;
+        auto source=Store::open(dir/"test");
+        try {source.saveRateCopy(dir/"bad",{30,1},rev-1);return 287;} catch (...) {}
+        if (std::filesystem::exists(dir/"bad")) return 288;
+        source.saveRateCopy(dir/"new",{30,1},rev);
+        auto copy=Store::open(dir/"new");
+        auto read=[&] {return copy.loadSequence(copy.sequenceIds().front());};
+        auto seq=read();
+        if (seq.frameRate.num!=30 || seq.videoTracks.front().clips[0].timeline.end!=60 ||
+            seq.audioTracks.front().clips[1].timeline.begin!=60 || seq.markers.at(0).frame!=60 ||
+            seq.captions.at(0).end!=60 || source.currentRevision()!=rev || copy.currentRevision()!=rev+1) return 289;
+        if (!copy.undo("","old").ok || read().frameRate.num!=24 || !copy.redo("","new").ok || read().frameRate.num!=30) return 290;
+        std::cout<<"PASS 24->30, linked cut, caption, marker, undo/redo, stale copy and original"<<std::endl;
+        return 0;
+    }
     if (arguments.contains("--self-test-latency")) {
         QTemporaryDir tmp;
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
@@ -2783,6 +2809,9 @@ int main(int argc, char* argv[]) {
             !QMetaObject::invokeMethod(dlg,"append",Q_ARG(QVariant,QVariant(false))) ||
             !capture("captions.png")) return 224;
         QMetaObject::invokeMethod(dlg,"close");
+        auto* rate=win->findChild<QObject*>("rateDialog");
+        if (!rate || !QMetaObject::invokeMethod(rate,"open") || !capture("rate.png")) return 291;
+        QMetaObject::invokeMethod(rate,"close");
         auto* roll=win->findChild<QObject*>("rollDialog");
         const auto clip=backend.selectedClipId();
         if (!roll || !backend.splitAtPlayhead()) return 275;

@@ -319,6 +319,7 @@ ApplicationWindow {
                         property var points: []
                         onAboutToShow: { backend.refreshRecentProjects(); points = backend.recoveryPoints() }
                         Action { text: "新建工程"; onTriggered: projectFormat.open() }
+                        Action { text: "更改帧率并另存"; enabled: !backend.canvasBusy && backend.projectPath.length>0; onTriggered: rateDialog.open() }
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
                         Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
                         Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
@@ -727,6 +728,67 @@ ApplicationWindow {
         }
     }
 
+    MdDialog {
+        id:rateDialog
+        objectName:"rateDialog"
+        heading:"更改帧率并另存"
+        anchors.centerIn:parent
+        width:Math.min(root.width-32,610)
+        property var report:({})
+        property int choice:0
+        function choose(index) {
+            choice=index
+            const fps=projectFormat.rates[index]
+            report=backend.previewRate(fps[0],fps[1])
+        }
+        onAboutToShow:choose(4)
+        contentItem:ColumnLayout {
+            RowLayout {
+                Repeater {
+                    model:projectFormat.rates
+                    MdButton {
+                        required property int index
+                        required property var modelData
+                        text:String(Math.round(1000*modelData[0]/modelData[1])/1000)
+                        primary:rateDialog.choice===index
+                        onClicked:rateDialog.choose(index)
+                    }
+                }
+            }
+            Text {
+                Layout.fillWidth:true
+                text:rateDialog.report.error || rateDialog.report.summary || ""
+                wrapMode:Text.Wrap
+                color:backend.displaySkin.text
+            }
+            ListView {
+                Layout.fillWidth:true
+                Layout.preferredHeight:Math.min(220,count*26)
+                clip:true
+                model:rateDialog.report.changes || []
+                ScrollBar.vertical:ScrollBar {}
+                delegate:Text {
+                    required property string modelData
+                    height:26
+                    text:modelData
+                    textFormat:Text.PlainText
+                    color:backend.displaySkin.text
+                }
+            }
+            RowLayout {
+                Layout.alignment:Qt.AlignRight
+                MdButton {text:"取消";onClicked:rateDialog.close()}
+                MdButton {
+                    text:"另存副本"
+                    enabled:rateDialog.report.revision===backend.revision && !backend.canvasBusy
+                    onClicked:{
+                        const fps=projectFormat.rates[rateDialog.choice]
+                        if (backend.copyRate(fps[0],fps[1],rateDialog.report.revision)) rateDialog.close()
+                    }
+                }
+            }
+        }
+    }
     MdDialog {
         id: projectFormat
         heading: "新建工程"

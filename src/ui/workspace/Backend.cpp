@@ -5083,6 +5083,54 @@ void Backend::relinkPrompt() {
     }));
 }
 
+QVariantMap Backend::previewRate(int num,int den) const {
+    if (!session_) return {};
+    try {
+        auto& store=session_->store();
+        auto seq=store.previewRate({num,den});
+        auto original=store.loadSequence(seq.sequenceId);
+        if (original.revision!=seq.revision) return {{"error","工程已变化，请重新预览"}};
+        QStringList changes;
+        for (const auto* group:{&original.videoTracks,&original.audioTracks}) {
+            for (const auto& track:*group) {
+                const auto* after=montaduo::findTrack(seq,track.trackId);
+                for (size_t i=0;i<track.clips.size();++i) {
+                    const auto& a=track.clips[i].timeline;
+                    const auto& b=after->clips.at(i).timeline;
+                    changes<<QString("%1   [%2, %3)  →  [%4, %5)").arg(QString::fromStdString(track.trackId))
+                        .arg(a.begin).arg(a.end).arg(b.begin).arg(b.end);
+                }
+            }
+        }
+        return {{"revision",int(seq.revision)},{"changes",changes},
+            {"summary",QString("%1/%2 → %3/%4 fps    %5 段    %6 条文字    %7 个标记")
+                .arg(original.frameRate.num).arg(original.frameRate.den).arg(num).arg(den)
+                .arg(changes.size()).arg(seq.captions.size()).arg(seq.markers.size())}};
+    } catch (const std::exception& e) {return {{"error",QString::fromUtf8(e.what())}};}
+}
+
+bool Backend::copyRate(int num,int den,int rev) {
+    if (!session_ || canvasBusy() || revision()!=rev) {refresh("请重新预览后再保存");return false;}
+    const auto target=session_;
+    const auto root=nativePickFolder(L"选择帧率副本的上级目录");
+    if (root.isEmpty() || session_!=target || canvasBusy()) return false;
+    const auto dest=QDir(root).filePath(QString("MontaDuo-%1-%2-%3").arg(num).arg(den)
+        .arg(QDateTime::currentDateTime().toString("yyyyMMdd-hhmmss")));
+    canvasJob_=true;emit canvasWorkflowChanged();
+    refresh("正在生成新帧率副本");
+    auto* job=new QFutureWatcher<QString>(this);
+    connect(job,&QFutureWatcher<QString>::finished,this,[=,this] {
+        const auto err=job->result();job->deleteLater();
+        canvasJob_=false;emit canvasWorkflowChanged();
+        if (session_==target) refresh(err.isEmpty()?"已另存帧率副本 "+dest:err);
+    });
+    job->setFuture(QtConcurrent::run([target,dest,num,den,rev]()->QString {
+        try {target->store().saveRateCopy(montaduo::pathFromUtf8(dest.toStdString()),{num,den},rev);return {};}
+        catch (const std::exception& e) {return QString::fromUtf8(e.what());}
+    }));
+    return true;
+}
+
 void Backend::saveCopyPrompt(bool portable) {
     if (!session_ || canvasBusy()) return;
     const auto path = nativePickFolder(portable ? L"选择存放工程包的上级目录" : L"另存工程副本");

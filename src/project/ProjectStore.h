@@ -165,6 +165,8 @@ public:
     // Copy the consistent project (WAL checkpoint + sqlite backup + media/) to a new directory.
     // The open project is left untouched; subsequent writes stay on the original path.
     void saveAs(const std::filesystem::path& destination);
+    Sequence previewRate(Rational rate) const;
+    void saveRateCopy(const std::filesystem::path& destination,Rational rate,int64_t expectedRevision);
     void saveRecovery(const std::filesystem::path& destination);
     void restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination);
     int package(const std::filesystem::path& destination);

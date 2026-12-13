@@ -145,6 +145,8 @@ public:
     Q_INVOKABLE void saveRecoveryPoint(bool automatic=false);
     Q_INVOKABLE void recoverCopy(const QString& id, QString destination={});
     Q_INVOKABLE void relinkPrompt();
+    Q_INVOKABLE QVariantMap previewRate(int num,int den) const;
+    Q_INVOKABLE bool copyRate(int num,int den,int revision);
     Q_INVOKABLE void saveCopyPrompt(bool portable = false);
     void saveCopyAsync(const QString& directory, bool leaving, bool portable = false);
     Q_INVOKABLE bool saveAs(const QString& path);

@@ -526,7 +526,7 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
     for (const auto* tracks : {&after.videoTracks, &after.audioTracks}) {
         for (const auto& track : *tracks) for (const auto& clip : track.clips) {
             const auto* old=findClip(before,clip.clipId);
-            if (old && *old==clip) continue;
+            if (old && *old==clip && before.frameRate==after.frameRate) continue;
             const auto asset=getAssetUnlocked(clip.assetVersionId);
             if (!asset || !asset->kind) continue;
             const bool audio=track.kind==TrackKind::Audio;
@@ -552,6 +552,95 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
         }
     }
     return std::nullopt;
+}
+
+Sequence ProjectStore::previewRate(Rational rate) const {
+    std::lock_guard lock(*mutex_);
+    const auto ids=sequenceIds();
+    if (ids.size()!=1 || rate.num<=0 || rate.den<=0 || rate.num>1000000 || rate.den>1000000)
+        throw std::runtime_error("请选择单时间线工程和有效帧率");
+    const auto before=readSequence(db_.get(),ids.front());
+    rate=rate.reduced();
+    if (rate==before.frameRate) throw std::runtime_error("请选择不同的目标帧率");
+    auto seq=before;
+    seq.frameRate=rate;
+    const auto num=mulDivChecked(rate.num,before.frameRate.den,1,false);
+    const auto den=mulDivChecked(rate.den,before.frameRate.num,1,false);
+    auto convert=[&](int64_t f) {
+        auto result=mulDivRound(f,num,den);
+        if (result<0 || result>INT32_MAX) throw std::runtime_error("换算后超过工程帧数限制");
+        return result;
+    };
+    for (auto* tracks:{&seq.videoTracks,&seq.audioTracks}) for (auto& t:*tracks) for (auto& c:t.clips) {
+        c.timeline={convert(c.timeline.begin),convert(c.timeline.end)};
+        if (c.timeline.duration()<=0) throw std::runtime_error("有片段会缩为零帧，请先调整剪点");
+        const auto len=c.timeline.duration();
+        auto fade=[&](int64_t n){return std::min(len,convert(n));};
+        c.audio.fadeInFrames=fade(c.audio.fadeInFrames);
+        c.audio.fadeOutFrames=fade(c.audio.fadeOutFrames);
+        c.transform.fadeIn=int(fade(c.transform.fadeIn));
+        c.transform.fadeOut=int(fade(c.transform.fadeOut));
+        int64_t prior=-1;
+        for (auto& key:c.transform.keys) {
+            key.frame=convert(key.frame);
+            if (key.frame<=prior) throw std::runtime_error("有关键帧会重合，请先调整间隔");
+            prior=key.frame;
+        }
+    }
+    for (auto& cue:seq.captions) {
+        cue.begin=convert(cue.begin);
+        cue.end=convert(cue.end);
+        if (cue.end<=cue.begin) throw std::runtime_error("字幕长度不足一帧，请先调整时间");
+    }
+    std::unordered_set<int64_t> marks;
+    for (auto& marker:seq.markers) {
+        marker.frame=convert(marker.frame);
+        if (!marks.insert(marker.frame).second) throw std::runtime_error("标记会重合，请先调整标记");
+    }
+    if (validateEdits(before,seq)) throw std::runtime_error("源区间与目标帧率无法无损对齐，请调整剪点或另选帧率");
+    return seq;
+}
+
+void ProjectStore::saveRateCopy(const std::filesystem::path& destination,Rational rate,int64_t expectedRevision) {
+    namespace fs=std::filesystem;
+    if (fs::exists(destination)) throw std::runtime_error("目标已存在，请选择新目录");
+    const auto stage=destination.parent_path()/(".rate-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(stage)) throw std::runtime_error("无法创建工程副本目录");
+    try {
+        saveAs(stage);
+        {
+            auto copy=ProjectStore::open(stage);
+            auto seq=copy.previewRate(rate);
+            if (seq.revision!=expectedRevision) throw std::runtime_error("工程已变化，请重新预览");
+            auto* db=copy.db_.get();
+            Transaction tx(db);
+            const auto before=copy.readSequence(db,seq.sequenceId);
+            const auto request="frame-rate-copy-"+std::to_string(++seq.revision);
+            auto rev=prepare(db,"INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
+            bindInt64(rev.get(),1,seq.revision);
+            bindText(rev.get(),2,nowIso());
+            bindText(rev.get(),3,request);
+            bindText(rev.get(),4,"frame_rate_copy");
+            check(sqlite3_step(rev.get()),db,"rate revision");
+            copy.persistSequence(db,seq);
+            copy.saveUndoLocked(db,before.revision,before,request);
+            copy.redo_.clear();
+            persistHistory(db,copy.undo_,copy.redo_);
+            tx.commit();
+        }
+        {
+            auto checkCopy=ProjectStore::open(stage);
+            auto checkSeq=checkCopy.loadSequence(checkCopy.sequenceIds().front());
+            if (checkSeq.revision!=expectedRevision+1 || checkSeq.frameRate!=rate.reduced())
+                throw std::runtime_error("副本重开校验未通过");
+        }
+        if (fs::exists(destination)) throw std::runtime_error("目标已存在，请另选目录");
+        fs::rename(stage,destination);
+    } catch (...) {
+        std::error_code ec;
+        fs::remove_all(stage,ec);
+        throw;
+    }
 }
 
 PreviewResult ProjectStore::preview(const EditBatch& batch) const {
