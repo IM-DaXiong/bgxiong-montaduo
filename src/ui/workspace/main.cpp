@@ -2836,6 +2836,50 @@ int main(int argc, char* argv[]) {
     else if (!hostCanvas.isEmpty()) QTimer::singleShot(0, &backend, [&backend, hostCanvas]() {
         backend.openHostCanvas(hostCanvas);
     });
+    if (arguments.contains("--self-test-library")) {
+        QTemporaryDir tmp;
+        if (!tmp.isValid() || engine.rootObjects().isEmpty()) return 315;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());
+        if (!win || !QDir().mkpath(layoutOut)) return 316;
+        win->resize(1366,768);win->show();
+        QElapsedTimer clock;clock.start();
+        if (!backend.openProject(arguments.last())) return 317;
+        const auto opened=clock.elapsed();
+        QVector<QQuickItem*> panes;
+        collectNamed(win->contentItem(),"mediaBin",panes);
+        if (panes.isEmpty()) return 318;
+        auto* pane=panes.first();
+        pane->setProperty("scope","all");
+        if (!QMetaObject::invokeMethod(pane,"refreshHits",Q_ARG(QVariant,QVariant(0)))) return 319;
+        while (clock.elapsed()<30000 && !pane->property("hasNext").toBool()) {
+            app.processEvents();QThread::msleep(5);
+        }
+        app.processEvents();
+        auto shot=win->grabWindow();
+        const auto screen=clock.elapsed();
+        if (!pane->property("hasNext").toBool() || !shot.save(QDir(layoutOut).filePath("library.png"))) return 320;
+        const QStringList queries={"雨夜","对白","closeup","女主","转场留白","warm"};
+        std::vector<double> times;
+        for (int i=0;i<100;++i) {
+            clock.restart();
+            const auto rows=QJsonDocument::fromJson(backend.binJson("all",queries[i%6],61).toUtf8()).array();
+            times.push_back(clock.nsecsElapsed()/1.e6);
+            if (rows.isEmpty() || rows.size()>61) return 321;
+            app.processEvents();
+        }
+        std::sort(times.begin(),times.end());
+        for (int i=0;i<8;++i) {
+            pane->setProperty("viewMode",i%2?"list":"card");
+            if (!QMetaObject::invokeMethod(pane,"refreshHits",Q_ARG(QVariant,QVariant(i*10)))) return 322;
+            app.processEvents();
+        }
+        QFile report(QDir(layoutOut).filePath("summary.json"));
+        if (!report.open(QIODevice::WriteOnly)) return 323;
+        report.write(QJsonDocument(QJsonObject{{"openMs",opened},{"firstVisibleMs",screen},{"queries",100},
+            {"p50",times[49]},{"p95",times[94]},{"pageSwitches",8}}).toJson(QJsonDocument::Compact));
+        return 0;
+    }
     if (arguments.contains("--self-test-panels")) {
         if (engine.rootObjects().isEmpty()) return 220;
         auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());
@@ -2857,6 +2901,56 @@ int main(int argc, char* argv[]) {
         if (!dlg || !visual) return 223;
         auto capture=[&](const QString& file){settle();return win->grabWindow().save(QDir(layoutOut).filePath(file));};
         QDir().mkpath(layoutOut);
+        if (arguments.contains("--self-test-gestures")) {
+            auto* root=win->contentItem();
+            auto lookup=[](QQuickItem* parent,QString name)->QQuickItem* {
+                QVector<QQuickItem*> items;
+                collectNamed(parent,name,items);
+                for (auto* it:items) if (it->isVisible() && it->width()>0) return it;
+                return nullptr;
+            };
+            auto pointer=[&](QEvent::Type type,QPointF p) {
+                QMouseEvent event(type,p,p,win->mapToGlobal(p),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                    type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+                QCoreApplication::sendEvent(win,&event);
+                app.processEvents();
+            };
+            auto drag=[&](QQuickItem* item,double x,double finish) {
+                if (!item) return false;
+                const auto p=item->mapToScene({x,item->height()/2});
+                const auto q=item->mapToScene({finish,item->height()/2});
+                pointer(QEvent::MouseButtonPress,p);
+                if (p!=q) for (int i=1;i<=6;++i) pointer(QEvent::MouseMove,p+(q-p)*i/6.);
+                pointer(QEvent::MouseButtonRelease,q);
+                settle();return true;
+            };
+            auto click=[&](QQuickItem* item){return item && drag(item,item->width()/2,item->width()/2);};
+            for (bool program:{false,true}) {
+                auto* deck=lookup(root,program?"programMonitor":"sourceMonitor");
+                auto* seek=lookup(deck,"monitorScrubMouse");
+                if (!seek || !drag(seek,1,seek->width()-1)) return 304;
+                if ((program?backend.playhead():backend.sourcePlayhead())!=(program?239:299)) return 305;
+                if (!click(lookup(deck,"loopModeControl")) || deck->property("cycle").toInt()!=1) return 306;
+                auto* volume=lookup(deck,"monitorVolumeControl");
+                if (!volume || !drag(volume,volume->width()*.75,volume->width()*.25)) return 307;
+                auto level=volume->property("value").toDouble();
+                if (level<10 || level>40 || !click(lookup(deck,"muteControl")) || !deck->property("silent").toBool()) return 308;
+                if (!click(lookup(deck,"muteControl")) || deck->property("silent").toBool() ||
+                    volume->property("value").toDouble()!=level) return 309;
+                if (!click(lookup(deck,"loopModeControl")) || deck->property("cycle").toInt()!=0) return 310;
+            }
+            auto audio=[&] {
+                return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["audioTracks"].toArray().first()
+                    .toObject()["clips"].toArray().first().toObject();
+            };
+            backend.setPlayhead(10);
+            backend.selectClip(audio()["clipId"].toString());settle();
+            if (!capture("grips.png") || !drag(lookup(root,"fadeInGrip"),5,32)) return 311;
+            if (audio()["audio"].toObject()["fadeInFrames"].toInt()<=0) return 312;
+            if (!drag(lookup(root,"fadeOutGrip"),5,-20) || audio()["audio"].toObject()["fadeOutFrames"].toInt()<=0) return 313;
+            if (!capture("fades.png") || !backend.undo() || !backend.undo()) return 314;
+            return 0;
+        }
         if (!QMetaObject::invokeMethod(dlg,"editCue",Q_ARG(QVariant,QVariant(-1))) ||
             !QMetaObject::invokeMethod(dlg,"append",Q_ARG(QVariant,QVariant(false))) ||
             !capture("captions.png")) return 224;

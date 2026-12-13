@@ -241,12 +241,14 @@ Item {
                 Layout.fillWidth: true
                 spacing: 4
                 MdButton {
+                    objectName:"loopModeControl"
                     text: ["循环关","整段循环","选区循环"][root.cycle]
                     pixelSize: 12
                     primary: root.cycle !== 0
                     onClicked: { root.cycle = (root.cycle + 1) % (root.marked ? 3 : 2); root.applyOptions() }
                 }
                 MdButton {
+                    objectName:"muteControl"
                     text: root.silent ? "取消静音" : "静音"
                     primary: root.silent
                     pixelSize: 12
@@ -254,6 +256,7 @@ Item {
                 }
                 Slider {
                     id: level
+                    objectName:"monitorVolumeControl"
                     visible: root.width >= 360
                     Accessible.name: "监听音量"
                     Layout.fillWidth: true

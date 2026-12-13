@@ -1,0 +1,10 @@
+--self-test-layout 0 0
+--self-test-source-paths 0 0
+--self-test-transport 0 0
+--self-test-recovery 0 0
+--self-test-project-switch 0 0
+--self-test-edits 0 0
+--self-test-bin 0 0
+--self-test-actions 0 0
+--self-test-output-switch 0 0
+--self-test-source-import 0 0

@@ -959,6 +959,7 @@ Rectangle {
                                         model:clipRect.selected && clipRect.audioClip && !trackRow.modelData.locked && clipRect.width>32 ? 2 : 0
                                         delegate:Rectangle {
                                             required property int index
+                                            objectName:index?"fadeOutGrip":"fadeInGrip"
                                             readonly property var dataAudio:clipRect.clipData.audio
                                             readonly property int stored:index ? dataAudio.fadeOutFrames : dataAudio.fadeInFrames
                                             property int proposed:0
