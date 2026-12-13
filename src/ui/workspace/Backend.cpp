@@ -529,6 +529,7 @@ static bool isCanvasProjectId(const QString& id) {
 }
 
 void Backend::activateProject(std::shared_ptr<montaduo::application::Session> next) {
+    cancelProcessing();
     QString clipId;
     QString assetId;
     const auto ids = next->store().sequenceIds();
@@ -1557,6 +1558,66 @@ bool Backend::trimOutToPlayhead() {
 
 bool Backend::slipSelected(int delta) { return precisionEdit("slip",delta); }
 bool Backend::slideSelected(int delta) { return precisionEdit("slide",delta); }
+
+int Backend::transitionFrames(int duration) {
+    if (!session_) return 0;
+    auto& store=session_->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    const auto* target=resolveTargetClip(seq);
+    if (!target) return 0;
+    const auto members=linkGroupCopies(seq,*target);
+    std::vector<montaduo::Command> ops;
+    int64_t available=target->timeline.duration();
+    std::optional<montaduo::Id> link;
+    if (members.size()>1) link=newClipId("transition");
+    const auto cut=target->timeline.end;
+    for (const auto& clip:members) {
+        const auto* track=findTrack(seq,clip.trackId);
+        if (!track || track->locked || clip.timeline!=target->timeline || !clip.enabled) return 0;
+        auto next=std::find_if(track->clips.begin(),track->clips.end(),[&](const auto& c){return c.timeline.begin==cut;});
+        if (next==track->clips.end() || !next->enabled) return 0;
+        const auto incoming=linkGroupCopies(seq,*next);
+        if (incoming.size()!=members.size() || std::any_of(incoming.begin(),incoming.end(),[&](const auto& peer){
+            return peer.timeline.begin!=cut || std::none_of(members.begin(),members.end(),[&](const auto& c){return c.trackId==peer.trackId;});
+        })) return 0;
+        const auto asset=store.getAsset(next->assetVersionId);
+        if (!asset) return 0;
+        const bool still=asset->kind==montaduo::project::MediaKind::Image;
+        if (!still) {
+            const auto source=montaduo::ticksToProjectFrame(next->sourceStart.pts,next->sourceStart.timeBase,seq.frameRate);
+            available=std::min(available,source);
+            while (available>0 && sourceAtFrame(next->sourceStart,-available,seq.frameRate).pts<0) --available;
+        }
+        if (duration<=0) continue;
+        if (duration>available) return 0;
+        const auto v=track->kind==montaduo::TrackKind::Video;
+        const auto layer=newClipId((v?"V-":"A-")+track->trackId+"-blend");
+        const auto id=layer+"-clip";
+        const auto start=still?sourceFromFrames(0,seq.frameRate):sourceAtFrame(next->sourceStart,-duration,seq.frameRate);
+        const auto end=still?sourceFromFrames(duration,seq.frameRate):next->sourceStart;
+        ops.emplace_back(montaduo::AddTrack{layer,track->kind,-1});
+        ops.emplace_back(montaduo::EditTrack{layer,"rename",v?"叠化":"交叉淡化"});
+        if (track->muted) ops.emplace_back(montaduo::SetTrackMute{layer,true});
+        if (track->hidden && v) ops.emplace_back(montaduo::EditTrack{layer,"hidden","1"});
+        if (track->solo) ops.emplace_back(montaduo::EditTrack{layer,"solo","1"});
+        if (track->pan!=0) ops.emplace_back(montaduo::EditTrack{layer,"pan",std::to_string(track->pan)});
+        if (track->gainDb!=0) ops.emplace_back(montaduo::SetTrackGain{layer,track->gainDb});
+        ops.emplace_back(montaduo::InsertClip{layer,id,next->assetVersionId,{cut-duration,cut},start,end,link});
+        ops.emplace_back(montaduo::SetClipMembership{id,std::nullopt,link,next->pictureOnly,true});
+        auto image=next->transform;
+        image.fadeIn=duration;
+        image.fadeOut=0;
+        ops.emplace_back(montaduo::SetTransform{id,image});
+        auto out=clip.audio,in=next->audio;
+        out.fadeOutFrames=duration;
+        in.fadeInFrames=duration;
+        in.fadeOutFrames=0;
+        ops.emplace_back(montaduo::SetAudioParams{clip.clipId,out});
+        ops.emplace_back(montaduo::SetAudioParams{id,in});
+    }
+    if (!duration) return int(std::max<int64_t>(0,available));
+    return duration>0 && commitOps(std::move(ops),"Dissolve",&seq)?duration:0;
+}
 
 bool Backend::precisionEdit(const QString& mode,int delta) {
     if (!session_ || !delta) return false;
@@ -3147,6 +3208,195 @@ int nextImportIndex(montaduo::project::ProjectStore& store) {
         if (hit.shotIndex && *hit.shotIndex >= shot) shot = *hit.shotIndex + 1;
     return shot;
 }
+}
+
+// A retimed asset is a new, self-contained original in the project. All tools
+// (including older clients) consume its ordinary 1:1 source coordinates.
+bool Backend::processClip(const QString& action,double parameter,bool pitch) {
+    if (!session_ || processing_ || !std::isfinite(parameter)) return false;
+    const bool speed=action=="speed",reverse=action=="reverse",freeze=action=="freeze";
+    const bool denoise=action=="denoise",normalize=action=="normalize";
+    if ((!speed && !reverse && !freeze && !denoise && !normalize) ||
+        (speed && (parameter<.5 || parameter>2)) || (denoise && (parameter<.01 || parameter>97)) ||
+        (normalize && (parameter< -36 || parameter> -5))) {refresh("请检查处理参数");return false;}
+    const auto ff=QStandardPaths::findExecutable("ffmpeg");
+    if (ff.isEmpty()) {refresh("请安装 FFmpeg 并将其加入 PATH 后重试");return false;}
+    auto target=session_;
+    auto& store=target->store();
+    auto seq=store.loadSequence(store.sequenceIds().front());
+    auto* clip=resolveTargetClip(seq);
+    if (!clip) {refresh("请先选择片段");return false;}
+    const auto asset=store.getAsset(clip->assetVersionId);
+    if (!asset || !asset->originalPath || !asset->kind || asset->kind==montaduo::project::MediaKind::Image) {
+        refresh("请选择已连接的视频或声音");return false;
+    }
+    const bool video=asset->kind==montaduo::project::MediaKind::Video;
+    const bool audio=!video || asset->hasAudio;
+    if ((freeze && !video) || ((denoise || normalize) && !audio)) {refresh("此素材没有所需的媒体流");return false;}
+    const auto members=linkGroupCopies(seq,*clip);
+    const auto length=clip->timeline.duration();
+    const auto fps=seq.frameRate;
+    const double factor=speed?parameter:1.;
+    const int64_t frames=std::max<int64_t>(1,qRound64(length/factor));
+    const int64_t slot=std::clamp<int64_t>(playhead_-clip->timeline.begin,0,length-1);
+    const int64_t source=montaduo::ticksToProjectFrame(clip->sourceStart.pts,clip->sourceStart.timeBase,fps);
+    for (const auto& m:members) {
+        const auto* track=findTrack(seq,m.trackId);
+        if (!track || track->locked || m.timeline!=clip->timeline || m.assetVersionId!=clip->assetVersionId ||
+            m.sourceStart!=clip->sourceStart || m.sourceEnd!=clip->sourceEnd) {
+            refresh("请先解锁轨道并检查音画关联");return false;
+        }
+        for (const auto& other:track->clips) if (other.clipId!=m.clipId &&
+            other.timeline.overlaps({m.timeline.begin,m.timeline.begin+frames})) {
+            refresh("变速后空间不足，请先移开后续片段");return false;
+        }
+    }
+    const auto origin=QString::fromStdString(*asset->originalPath);
+    const auto dir=QDir(projectPath()).filePath("media");
+    if (!QDir().mkpath(dir)) {refresh("工程媒体目录不可写");return false;}
+    auto stage=std::make_shared<QTemporaryDir>(QDir(projectPath()).filePath(".processing-XXXXXX"));
+    if (!stage->isValid()) {refresh("无法创建处理目录");return false;}
+    const auto path=stage->filePath(video?"derived.mov":"derived.wav");
+    const auto start=clip->sourceStart.pts*clip->sourceStart.timeBase.toDouble();
+    const auto expected=asset->sha256.value_or("");
+    const auto key=asset->assetVersionId;
+    const auto label=QString::fromStdString(asset->alias)+" · "+(freeze?"定格":reverse?"倒放":speed?QString::number(factor)+"×":denoise?"降噪":"响度归一");
+    auto token=processing_=std::make_shared<std::atomic_bool>(false);
+    auto* worker=new QFutureWatcher<std::optional<ImportRecord>>(this);
+    connect(worker,&QFutureWatcher<std::optional<ImportRecord>>::finished,this,[=,this] {
+        auto result=worker->result();
+        worker->deleteLater();
+        if (processing_==token) {processing_.reset();emit processingClipChanged();}
+        if (target!=session_) return;
+        if (*token) {refresh("已取消处理");return;}
+        if (!result || result->frames(fps)<frames) {
+            QFile log(stage->filePath("processing.log"));
+            if (log.open(QIODevice::ReadOnly)) qWarning().noquote()<<log.read(4096);
+            refresh("处理失败，请检查媒体、FFmpeg 能力及磁盘空间");return;
+        }
+        try {
+            auto rec=*result;
+            const auto name=QString::fromStdString(rec.assetVersionId)+(video?".mov":".wav");
+            const auto dest=QDir(dir).filePath(name);
+            if (!QFile::rename(stage->filePath(QFileInfo(path).fileName()),dest)) {refresh("无法保存处理结果，请检查工程目录");return;}
+            rec.originalPath=dest.toStdString();
+            rec.relativePath=("media/"+name).toStdString();
+            rec.alias=label.toStdString();
+            rec.shotIndex=nextImportIndex(target->store());
+            rec.intent=nlohmann::json{{"sourceAsset",key},{"sourceFrame",source},{"length",length},{"outputFrames",frames},
+                {"action",action.toStdString()},{"parameter",parameter},{"keepPitch",pitch},{"freezeSlot",slot}}.dump();
+            target->store().upsertAsset(rec);
+            ++canvasMediaEdits_;
+            if (seq.revision!=target->store().currentRevision()) {refresh("工程已变更，处理结果已放入素材箱");return;}
+            std::vector<montaduo::Command> ops;
+            auto begin=sourceFromFrames(0,fps),end=sourceFromFrames(frames,fps);
+            for (const auto& c:members) {
+                ops.emplace_back(montaduo::ReplaceClip{c.clipId,rec.assetVersionId,begin,end});
+                ops.emplace_back(montaduo::TrimClip{c.clipId,{c.timeline.begin,c.timeline.begin+frames},begin,end});
+                if (!c.transform.keys.empty()) {
+                    auto fx=c.transform;
+                    fx.keys.clear();
+                    // Sample on the same grid as the generated frames. This also
+                    // handles reverse holds without changing either original handle.
+                    for (int64_t i=0;i<frames;++i) {
+                        auto k=montaduo::motionAt(c.transform,source+(freeze?slot:reverse?length-1-i:std::min<double>(length-1,i*factor)));
+                        k.frame=i;
+                        k.easing="linear";
+                        fx.keys.push_back(k);
+                    }
+                    ops.emplace_back(montaduo::SetTransform{c.clipId,fx});
+                }
+            }
+            if (!commitOps(std::move(ops),"Process",&seq)) refresh("替换未完成，结果保留在素材箱");
+            else refresh(label);
+        } catch (const std::exception& ex) {refresh(mapProjectError(QString::fromUtf8(ex.what())));}
+    });
+    emit processingClipChanged();
+    refresh("正在处理 "+label);
+    worker->setFuture(QtConcurrent::run([=]()->std::optional<ImportRecord> {
+        try {
+            auto number=[](double d){return QString::number(d,'f',9);};
+            auto input=montaduo::pathFromUtf8(origin.toStdString());
+            const auto before=montaduo::project::sha256File(input);
+            if ((expected.size()==64 && before!=expected) || *token) return {};
+            const auto hz=fps.toDouble();
+            const auto rational=QString::number(fps.num)+"/"+QString::number(fps.den);
+            const auto len=number(frames/hz);
+            QStringList args{"-nostdin","-v","error","-xerror","-ss",number(start+(freeze?slot/hz:0.)),
+                "-t",number((freeze?1:length)/hz),"-i",origin};
+            auto encode=[&](const QStringList& params) {
+                if (*token) return false;
+                QProcess child;
+                child.setStandardErrorFile(stage->filePath("processing.log"),QIODevice::Append);
+                child.start(ff,params);
+                if (!child.waitForStarted(10000)) return false;
+                QElapsedTimer clock;
+                clock.start();
+                while (!child.waitForFinished(100)) {
+                    if (*token || child.state()==QProcess::NotRunning || clock.elapsed()>90000+qint64(5000*frames/hz)) {
+                        child.kill();child.waitForFinished();return false;
+                    }
+                }
+                return !*token && child.exitStatus()==QProcess::NormalExit && child.exitCode()==0;
+            };
+            const auto videoOut=audio?stage->filePath("video.mov"):path;
+            const auto audioOut=video?stage->filePath("sound.wav"):path;
+            if (video) {
+                QStringList filters{"fps="+rational};
+                if (reverse) filters<<"reverse";
+                if (freeze) filters<<"trim=end_frame=1";
+                if (speed) filters<<("settb="+QString::number(fps.den)+"/"+QString::number(fps.num*10000))
+                                  <<("setpts=floor(N*10000/"+number(factor)+")")<<("fps="+rational+":round=up");
+                filters<<("tpad=stop_mode=clone:stop="+QString::number(frames))<<("trim=end_frame="+QString::number(frames))<<"setpts=PTS-STARTPTS";
+                auto v=args;
+                v<<"-map"<<"0:v:0"<<"-an"<<"-vf"<<filters.join(',')<<"-c:v"<<"libx264"<<"-preset"<<"veryfast"<<"-crf"<<"12"
+                 <<"-frames:v"<<QString::number(frames)<<videoOut;
+                // FFmpeg reverse buffers its complete input. Reverse bounded
+                // source windows and join them from tail to head instead.
+                const auto pixels=int64_t(asset->width.value_or(4096))*asset->height.value_or(2160);
+                const auto chunk=std::clamp<int64_t>(64*1024*1024/std::max<int64_t>(1,pixels),1,120);
+                if (reverse && frames>chunk) {
+                    auto file=stage->filePath("parts.txt");
+                    v.insert(v.size()-1,"-bf");
+                    v.insert(v.size()-1,"0");
+                    QFile list(file);
+                    if (!list.open(QIODevice::WriteOnly)) return {};
+                    for (int64_t end=frames;end>0;) {
+                        const auto first=std::max<int64_t>(0,end-chunk);
+                        const auto name=QString::number(end)+".mov";
+                        auto part=v;
+                        part[part.indexOf("-ss")+1]=number(start+first/hz);
+                        part[part.indexOf("-t")+1]=number((end-first)/hz);
+                        part[part.indexOf("-frames:v")+1]=QString::number(end-first);
+                        part.last()=stage->filePath(name);
+                        if (!encode(part)) return {};
+                        list.write(("file '"+name+"'\nduration "+number((end-first)/hz)+"\n").toUtf8());
+                        end=first;
+                    }
+                    list.close();
+                    if (!encode({"-nostdin","-v","error","-xerror","-f","concat","-safe","1","-i",file,"-c","copy",videoOut})) return {};
+                } else if (!encode(v)) return {};
+            }
+            if (audio) {
+                QStringList filters{"aresample=48000"};
+                if (reverse) filters<<"areverse";
+                if (freeze) filters<<"volume=0";
+                if (speed && pitch) filters<<"atempo="+number(factor);
+                if (speed && !pitch) filters<<"asetrate="+QString::number(qRound(48000*factor))<<"aresample=48000";
+                if (denoise) filters<<"afftdn=nr="+number(parameter);
+                if (normalize) filters<<("loudnorm=I="+number(parameter)+":TP=-1.5:LRA=11")<<"aresample=48000";
+                filters<<"apad"<<("atrim=duration="+len)<<"asetpts=PTS-STARTPTS";
+                auto a=args;
+                a<<"-map"<<"0:a:0"<<"-vn"<<"-af"<<filters.join(',')<<"-c:a"<<"pcm_s16le"<<"-t"<<len<<audioOut;
+                if (!encode(a)) return {};
+            }
+            if (audio && video && !encode({"-nostdin","-v","error","-xerror","-i",videoOut,"-i",audioOut,
+                                           "-map","0:v:0","-map","1:a:0","-c","copy",path})) return {};
+            if (*token || montaduo::project::sha256File(input)!=before) return {};
+            return prepareImport(path);
+        } catch (...) {return {};}
+    }));
+    return true;
 }
 
 void Backend::cancelImport() {

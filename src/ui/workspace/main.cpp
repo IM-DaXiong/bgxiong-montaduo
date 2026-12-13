@@ -2034,6 +2034,54 @@ int main(int argc, char* argv[]) {
         if (clips.isEmpty() || clips.first().toObject()["timeline"].toObject()["end"].toInt()!=241) return 192;
         return 0;
     }
+    if (arguments.contains("--self-test-processing")) {
+        QTemporaryDir tmp;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"proc","Test",320,180,30,1) ||
+            !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 231;
+        auto first=[&](const QString& track) {
+            const auto rows=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()[track].toArray();
+            return rows.first().toObject()["clips"].toArray().first().toObject();
+        };
+        const auto original=first("videoTracks");
+        backend.selectClip(original["clipId"].toString());
+        backend.setPlayhead(90);
+        if (!backend.splitAtPlayhead()) return 237;
+        backend.selectClip(original["clipId"].toString());
+        if (backend.transitionFrames()!=90 || backend.transitionFrames(91)!=0 || backend.transitionFrames(12)!=12) {
+            std::cout<<backend.statusText().toStdString()<<std::endl;return 238;
+        }
+        const auto seq=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+        if (seq["videoTracks"].toArray().size()!=3 || seq["audioTracks"].toArray().size()!=4 ||
+            !backend.undo() || !backend.undo() || first("videoTracks")!=original) return 239;
+        std::cout<<"PASS 12-frame dissolve, linked crossfade, insufficient handles, undo"<<std::endl;
+        for (const auto& op:QStringList{"speed","reverse","freeze","denoise","normalize","cancel"}) {
+            backend.selectClip(original.value("clipId").toString());
+            backend.setPlayhead(70);
+            auto revision=backend.revision();
+            if (!backend.processClip(op=="cancel"?"speed":op,op=="normalize"?-16:op=="denoise"?12:2,true)) return 232;
+            if (op=="cancel") backend.cancelProcessing();
+            QElapsedTimer t;
+            t.start();
+            while (backend.processingClip() && t.elapsed()<90000) {app.processEvents();QThread::msleep(10);}
+            std::cout<<op.toStdString()<<" "<<backend.statusText().toStdString()<<std::endl;
+            if (backend.processingClip()) return 233;
+            const auto v=first("videoTracks"),a=first("audioTracks");
+            if (op=="cancel") {
+                if (v!=original || backend.revision()!=revision) return 234;
+                continue;
+            }
+            if (v["assetVersionId"]==original["assetVersionId"] || v["assetVersionId"]!=a["assetVersionId"] ||
+                v["timeline"]!=a["timeline"] || v["timeline"].toObject()["end"].toInt()!=(op=="speed"?150:300)) return 235;
+            const int evidence=arguments.indexOf("--evidence");
+            if (evidence>0 && evidence+1<arguments.size()) {
+                auto source=tmp.filePath("test/media/"+v["assetVersionId"].toString()+".mov");
+                if (!QFile::copy(source,QDir(arguments[evidence+1]).filePath(op+".mov"))) return 240;
+            }
+            if (!backend.undo() || first("videoTracks")!=original) return 236;
+        }
+        return 0;
+    }
     if (arguments.contains("--self-test-monitor-export")) {
         QTemporaryDir tmp;
         if (!tmp.isValid()) return 170;

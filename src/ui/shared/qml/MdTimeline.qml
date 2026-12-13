@@ -44,6 +44,75 @@ Rectangle {
             MdButton { text:"确定";enabled:!!markerName.text.trim();onClicked:if (backend.setMarker(marker.frame,markerName.text)) marker.close() }
         }
     }
+    MdDialog {
+        id: processingDialog
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        heading: "处理片段"
+        width: 475
+        property bool pitch:true
+        function run(op,value) {
+            if (backend.processClip(op,value,pitch)) close()
+        }
+        component ValueBox: TextField {
+            Layout.preferredWidth: 70
+            selectByMouse: true
+            color:backend.displaySkin.text
+            background:Rectangle {color:backend.displaySkin.bgSunken;radius:4;border.color:backend.displaySkin.border}
+        }
+        contentItem:ColumnLayout {
+            RowLayout {
+                ValueBox { id:speedPercent;text:"100";validator:IntValidator{bottom:50;top:200} }
+                Text {text:"%";color:backend.displaySkin.text}
+                MdButton {text:"保持音调";flat:!processingDialog.pitch;onClicked:processingDialog.pitch=!processingDialog.pitch}
+                MdButton {text:"变速";enabled:speedPercent.acceptableInput;onClicked:processingDialog.run("speed",Number(speedPercent.text)/100)}
+            }
+            RowLayout {
+                MdButton {text:"倒放";onClicked:processingDialog.run("reverse",1)}
+                MdButton {text:"定格播放头画面";onClicked:processingDialog.run("freeze",1)}
+            }
+            RowLayout {
+                ValueBox {id:amount;text:"12";validator:IntValidator{bottom:1;top:97}}
+                Text {text:"dB";color:backend.displaySkin.text}
+                MdButton {text:"降噪";enabled:amount.acceptableInput;onClicked:processingDialog.run("denoise",Number(amount.text))}
+            }
+            RowLayout {
+                ValueBox {id:loudness;text:"-16";validator:IntValidator{bottom:-36;top:-5}}
+                Text {text:"LUFS";color:backend.displaySkin.text}
+                MdButton {text:"响度归一";enabled:loudness.acceptableInput;onClicked:processingDialog.run("normalize",Number(loudness.text))}
+            }
+            Text {Layout.fillWidth:true;elide:Text.ElideRight;color:backend.displaySkin.text;text:backend.statusText}
+        }
+    }
+    MdDialog {
+        id: dissolve
+        parent: Overlay.overlay
+        anchors.centerIn:parent
+        property int limit:0
+        heading:"片尾叠化与交叉淡化"
+        onOpened:{
+            limit=backend.transitionFrames()
+            blendFrames.text=String(Math.min(limit,12))
+        }
+        contentItem: ColumnLayout {
+            Text {
+                color:backend.displaySkin.text
+                text:dissolve.limit?"可用余量 "+dissolve.limit+" 帧":"请检查相邻剪点、锁轨及下一片段的源入点"
+            }
+            RowLayout {
+                TextField {
+                    id:blendFrames
+                    Layout.preferredWidth:80
+                    color:backend.displaySkin.text
+                    validator:IntValidator {bottom:1;top:dissolve.limit}
+                    background:Rectangle {color:backend.displaySkin.bgSunken;radius:3}
+                }
+                Text {text:"帧";color:backend.displaySkin.text}
+                MdButton {text:"取消";onClicked:dissolve.close()}
+                MdButton {text:"确定";enabled:dissolve.limit>0 && blendFrames.acceptableInput;onClicked:if (backend.transitionFrames(Number(blendFrames.text))) dissolve.close()}
+            }
+        }
+    }
     property bool autoFollow: Boolean(backend.layoutValue("autoFollow",true))
     Connections {
         target: backend
@@ -748,6 +817,12 @@ Rectangle {
                             onClicked: rangeMenu.popup()
                             MdMenu {
                                 id: rangeMenu
+                                MenuItem {text:"片尾叠化与交叉淡化";enabled:!!backend.selectedClipId;onTriggered:dissolve.open()}
+                                MenuItem {
+                                    text:backend.processingClip?"取消处理":"变速、倒放、定格与声音处理"
+                                    enabled:backend.processingClip || !!backend.selectedClipId
+                                    onTriggered:backend.processingClip?backend.cancelProcessing():processingDialog.open()
+                                }
                                 MenuItem { text: "画面与关键帧"; enabled: !!backend.selectedClipId; onTriggered:clipProperties.openVisual() }
                                 MdMenu {
                                     title: "精剪与导航"

@@ -25,6 +25,7 @@
 
 class Backend : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool processingClip READ processingClip NOTIFY processingClipChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectChanged)
     Q_PROPERTY(QString projectId READ projectId NOTIFY projectChanged)
@@ -77,7 +78,11 @@ class Backend : public QObject {
     Q_PROPERTY(qint64 agentRunRevision READ agentRunRevision NOTIFY agentRunChanged)
 public:
     explicit Backend(QObject* parent = nullptr);
-    ~Backend() override { if (proxyTask_) proxyTask_->store(-1); }
+    ~Backend() override { if (processing_) processing_->store(true); if (proxyTask_) proxyTask_->store(-1); }
+    bool processingClip() const {return bool(processing_);}
+    Q_INVOKABLE int transitionFrames(int duration=0);
+    Q_INVOKABLE bool processClip(const QString& action,double parameter=1,bool pitch=true);
+    Q_INVOKABLE void cancelProcessing() { if (processing_) processing_->store(true); }
     Q_INVOKABLE void proxyAction(const QString& action);
     QString proxyState() const;
     QString projectPath() const;
@@ -296,6 +301,7 @@ signals:
     void selectionChanged();
     void framesChanged();
     void skinChanged();
+    void processingClipChanged();
     void importingChanged();
     void importRequested();
     void canvasWorkflowChanged();
@@ -436,6 +442,7 @@ private:
         double level() const { return muted ? 0. : volume / 100.; }
     } monitor_[2];
     int clockStart_ = 0, clockBegin_ = 0, clockEnd_ = 0;
+    std::shared_ptr<std::atomic_bool> processing_;
     void clearProxySelection();
     std::shared_ptr<std::atomic<int>> proxyTask_;
     QString proxyFile_,proxyKey_,proxyCache_;
