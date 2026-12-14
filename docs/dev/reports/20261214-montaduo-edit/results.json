@@ -1,0 +1,34 @@
+{
+  "sha256": {
+    "montaduo-app.exe": "451bfd802c980c00b53b95ca71a766e7085dcf495f7174fb5d762fa18b3f73a0",
+    "30.mov": "b824433b5ccd87375450f7c1e058af099503dc5b70b8c9352065166740819022",
+    "peaks.wav": "31e88e67ac969a16048dd3d9c8299c34a490c4319cb4f9229046baaa366894d8"
+  },
+  "exitCodes": {
+    "ripple-keys": 0,
+    "close": 0,
+    "close-export": 0,
+    "audio-3": 0,
+    "audio-1": 0,
+    "audio-100": 0,
+    "audio-1000": 0
+  },
+  "renderer": "software",
+  "audioDevice": "dummy",
+  "regressions": {
+    "test_canvas_sync_cache": 0,
+    "host_canvas_smoke": 0,
+    "test_canvas_mixed_media": 0,
+    "test_timeline_workspace": 0,
+    "--self-test-actions": 0,
+    "--self-test": 0,
+    "--self-test-gestures": 0,
+    "--self-test-layout": 0,
+    "--self-test-transport": 0,
+    "--self-test-monitor-export": 0
+  },
+  "generation": "2161c615544b45e08a7044fc23521ef9",
+  "sourceCommit": "42aa1b360ba9d3272512d65be0fd039fed698aa7",
+  "sourceDirty": false,
+  "requiredFilesVerified": 115
+}

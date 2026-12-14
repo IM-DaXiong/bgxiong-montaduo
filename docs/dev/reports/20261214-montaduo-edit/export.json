@@ -1,0 +1,20 @@
+{
+    "programs": [
+
+    ],
+    "stream_groups": [
+
+    ],
+    "streams": [
+        {
+            "codec_type": "video",
+            "duration": "12.000000",
+            "nb_frames": "288"
+        },
+        {
+            "codec_type": "audio",
+            "duration": "12.010667",
+            "nb_frames": "564"
+        }
+    ]
+}
