@@ -60,6 +60,7 @@ Item {
             Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                id: viewer
                 Layout.minimumHeight: 80
                 color: backend.displaySkin.mediaMatte
                 radius: 3
@@ -80,7 +81,7 @@ Item {
                 }
                 MouseArea { anchors.fill: parent; onClicked: root.activated() }
                 MdButton {
-                    visible: !root.program && backend.selectedMediaKind==="video"
+                    visible: !root.program && backend.selectedMediaKind==="video" && !(sound.expanded && viewer.height < 220)
                     anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6
                     pixelSize: 12
                     text: ({"proxy":"代理","original":"原片","paused":"代理已暂停","building":"生成代理中"})[backend.proxyState] || "原片"
@@ -96,6 +97,95 @@ Item {
                         MenuItem { text:"清理本版本代理";enabled:!proxyMenu.busy;onTriggered:backend.proxyAction("clear") }
                     }
                 }
+                Rectangle {
+                    id: sound
+                    objectName: "monitorSound"
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.margins: 6
+                    width: 38
+                    height: expanded ? Math.min(174,viewer.height-12) : 32
+                    radius: 8
+                    color: Qt.alpha(backend.displaySkin.mediaMatte,0.86)
+                    property bool expanded: false
+                    function reveal() { expanded=true; hideSound.restart() }
+                    HoverHandler {
+                        id: soundHover
+                        onHoveredChanged: if (hovered) sound.reveal(); else hideSound.restart()
+                    }
+                    Timer {
+                        id: hideSound
+                        interval: 1100
+                        onTriggered: if (!soundHover.hovered && !level.pressed && !level.activeFocus) sound.expanded=false
+                    }
+                    MdTransportButton {
+                        id: speaker
+                        objectName: "muteControl"
+                        floating: true
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 2
+                        width: 34
+                        kind: root.silent ? "muted" : "speaker"
+                        tooltipText: root.silent ? "取消静音" : "静音"
+                        onHoveredChanged: if (hovered) sound.reveal()
+                        onClicked: {
+                            sound.reveal()
+                            root.silent = !root.silent
+                            if (!root.silent && !level.value) level.value=root.lastVolume
+                            root.applyOptions()
+                        }
+                        Keys.onUpPressed: { sound.reveal(); level.increase(); level.moved() }
+                        Keys.onDownPressed: { sound.reveal(); level.decrease(); level.moved() }
+                    }
+                    Text {
+                        id: percent
+                        visible: sound.expanded && sound.height>=110
+                        anchors.top: parent.top; anchors.topMargin: 5
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: (root.silent ? 0 : Math.round(level.value)) + "%"
+                        color: backend.displaySkin.mediaText
+                        font.pixelSize: 11
+                    }
+                    Slider {
+                        id: level
+                        objectName: "monitorVolumeControl"
+                        visible: sound.expanded
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.top: parent.top; anchors.topMargin: percent.visible ? 20 : 2
+                        anchors.bottom: speaker.top; anchors.bottomMargin: 2
+                        width: parent.width
+                        padding: 6
+                        orientation: Qt.Vertical
+                        Accessible.name: "监听音量"
+                        from: 0; to: 100; value: 75; stepSize: 1
+                        focusPolicy: Qt.TabFocus
+                        onActiveFocusChanged: if (!activeFocus) hideSound.restart()
+                        onPressedChanged: if (!pressed) hideSound.restart()
+                        onMoved: {
+                            root.silent = Math.round(value) === 0
+                            if (!root.silent) root.lastVolume=Math.round(value)
+                            root.applyOptions()
+                            hideSound.restart()
+                        }
+                        background: Rectangle {
+                            x: (level.width-width)/2; y: level.topPadding
+                            height: level.availableHeight; width: 4; radius: 2
+                            color: backend.displaySkin.seekTrack
+                            Rectangle {
+                                width: parent.width; height: level.position * parent.height
+                                anchors.bottom: parent.bottom; radius: 2
+                                color: backend.displaySkin.accentFill
+                            }
+                        }
+                        handle: Rectangle {
+                            x: (level.width-width)/2
+                            y: level.topPadding + level.visualPosition*(level.availableHeight-height)
+                            width: 12; height: 12; radius: 6
+                            color: backend.displaySkin.mediaText
+                        }
+                    }
+                }
             }
 
             Item {
@@ -103,76 +193,19 @@ Item {
                 objectName: "monitorDeckInfo"
                 Layout.fillWidth: true
                 Layout.preferredHeight: 28
-                Layout.topMargin: 8
-                readonly property int gap: width < 360 ? 2 : 6
-                Text {
-                    anchors.left: parent.left
-                    anchors.right: transport.left
-                    anchors.rightMargin: deckInfo.gap
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: deckInfo.width > 560 ? root.title : ""
-                    color: backend.displaySkin.text
-                    font.pixelSize: 14
-                    font.weight: Font.Medium
-                    elide: Text.ElideRight
-                }
-                Row {
-                    id: transport
-                    objectName: "monitorTransport"
-                    anchors.verticalCenter: parent.verticalCenter
-                    x: Math.max(0, Math.min(rightGroup.x - width - deckInfo.gap, (deckInfo.width - width) / 2))
-                    spacing: deckInfo.width < 360 ? 2 : 5
-                    height: 28
-                    Item {
-                        visible: true
-                        width: 28
-                        height: 28
-                        MdTransportButton {
-                            anchors.fill: parent
-                            visible: true
-                            kind: "in"
-                            actionId: "source.markIn"
-                            onClicked: { root.activated(); backend.invokeAction("source.markIn") }
-                        }
-                    }
-                    MdTransportButton {
-                        kind: "prev"
-                        actionId: "play.stepBack"
-                        onClicked: { root.activated(); backend.invokeAction("play.stepBack") }
-                    }
-                    MdTransportButton {
-                        kind: "play"
-                        paused: !(backend.playing && backend.activeMonitor === (root.program ? "program" : "source"))
-                        actionId: "play.toggle"
-                        onClicked: { root.activated(); backend.invokeAction("play.toggle") }
-                    }
-                    MdTransportButton {
-                        kind: "next"
-                        actionId: "play.stepForward"
-                        onClicked: { root.activated(); backend.invokeAction("play.stepForward") }
-                    }
-                    Item {
-                        visible: true
-                        width: 28
-                        height: 28
-                        MdTransportButton {
-                            anchors.fill: parent
-                            visible: true
-                            kind: "out"
-                            actionId: "source.markOut"
-                            onClicked: { root.activated(); backend.invokeAction("source.markOut") }
-                        }
-                    }
-                }
-
-                Row {
-                    id: rightGroup
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    height: 28
-                    spacing: deckInfo.gap
+                Layout.topMargin: 4
+                readonly property bool compact: width < 448
+                Rectangle {
+                    id: clockBox
+                    width: deckInfo.compact ? 92 : 88
+                    height: 22
+                    radius: 4
+                    x: deckInfo.compact ? 5 : 0
+                    y: deckInfo.compact ? -32 : 3
+                    color: deckInfo.compact ? Qt.alpha(backend.displaySkin.mediaMatte,.8) : "transparent"
                     TextInput {
                         id: deckClock
+                        anchors.horizontalCenter: parent.horizontalCenter
                         objectName: "monitorClock"
                         Accessible.name: "定位时码"
                         selectByMouse: true
@@ -193,136 +226,146 @@ Item {
                         text: root.tc(root.playhead)
                         color: backend.displaySkin.accentInk
                         font.family: "Consolas"
-                        font.pixelSize: 14
+                        font.pixelSize: 12
                         font.bold: true
                     }
-                }
-            }
 
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 24
-                spacing: 3
-                MdButton { text: "首"; pixelSize: 11; enabled: root.endFrame>=0; onClicked: root.jump(0) }
-                MdButton { text: "尾"; pixelSize: 11; enabled: root.endFrame>=0; onClicked: root.jump(root.endFrame) }
-                MdButton { text: "到入点"; pixelSize: 11; visible: root.marked; onClicked: root.jump(root.rangeBegin) }
-                MdButton { text: "到出点"; pixelSize: 11; visible: root.marked; onClicked: root.jump(root.rangeEnd-1) }
-                Item { Layout.fillWidth: true }
-                Text {
-                    text: root.tc(root.endFrame+1)
-                    font.family: "Consolas"
-                    font.pixelSize: 12
-                    color: backend.displaySkin.text
                 }
-                Column {
-                    Layout.preferredWidth: root.width<360 ? 32 : 62
-                    spacing: 2
-                    Repeater {
-                        model: 2
-                        Rectangle {
-                            required property int index
-                            width: parent.width
-                            height: 5
-                            color: backend.displaySkin.mediaMatte
-                            readonly property real amplitude: root.focusedDeck ? (index ? backend.rightPeak : backend.leftPeak) : 0
-                            Rectangle {
-                                height: parent.height
-                                width: parent.width * Math.min(1,Math.max(0,1+Math.log10(Math.max(0.001,parent.amplitude))/3))
-                                color: parent.amplitude>=1 ? backend.displaySkin.accentHover : backend.displaySkin.accentFill
-                            }
+                Text {
+                    visible: !deckInfo.compact
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.tc(root.endFrame+1)
+                    font.family: "Consolas"; font.pixelSize: 12
+                    color: backend.displaySkin.textMuted
+                }
+                Row {
+                    id: transport
+                    objectName: "monitorTransport"
+                    anchors.centerIn: parent
+                    height: 28
+                    spacing: Math.max(0,Math.min(5,Math.floor((deckInfo.width-(deckInfo.compact?0:164)-(root.program?284:256))/(root.program?9:8))))
+                    MdTransportButton {
+                        kind: "first"; tooltipText: "首帧"
+                        visible: deckInfo.width>=256
+                        onClicked: root.jump(0)
+                    }
+                    MdTransportButton {
+                        kind: "in"; actionId: "source.markIn"
+                        visible: deckInfo.width>=200
+                        onClicked: { root.activated(); backend.invokeAction(actionId) }
+                    }
+                    MdTransportButton {
+                        kind: "prev"; actionId: "play.stepBack"
+                        onClicked: { root.activated(); backend.invokeAction(actionId) }
+                    }
+                    MdTransportButton {
+                        kind: "play"; actionId: "play.toggle"
+                        paused: !(backend.playing && root.focusedDeck)
+                        onClicked: { root.activated(); backend.invokeAction(actionId) }
+                    }
+                    MdTransportButton {
+                        kind: "next"; actionId: "play.stepForward"
+                        onClicked: { root.activated(); backend.invokeAction(actionId) }
+                    }
+                    MdTransportButton {
+                        kind: "out"; actionId: "source.markOut"
+                        visible: deckInfo.width>=200
+                        onClicked: { root.activated(); backend.invokeAction(actionId) }
+                    }
+                    MdTransportButton {
+                        kind: "last"; tooltipText: "尾帧"
+                        visible: deckInfo.width>=256
+                        onClicked: root.jump(root.endFrame)
+                    }
+                    MdTransportButton {
+                        objectName: "loopModeControl"
+                        kind: root.cycle===2 ? "loopRange" : "loop"
+                        highlighted: root.cycle!==0
+                        tooltipText: ["循环关","整段循环","选区循环"][root.cycle]
+                        onClicked: { root.cycle=(root.cycle+1)%(root.marked?3:2); root.applyOptions() }
+                    }
+                    MdTransportButton {
+                        visible: root.program && deckInfo.width>=284
+                        kind: "audition"; actionId: "preview.audition"
+                        onClicked: { root.activated(); backend.invokeAction(actionId) }
+                    }
+                    MdTransportButton {
+                        objectName: "monitorMore"
+                        kind: "more"; tooltipText: "更多播放选项"
+                        onClicked: deckMenu.popup()
+                        MdMenu {
+                            id: deckMenu
+                            MenuItem { text: "首帧"; onTriggered: root.jump(0) }
+                            MenuItem { text: "尾帧  "+root.tc(Math.max(0,root.endFrame)); onTriggered: root.jump(root.endFrame) }
+                            MenuItem { text: "设置入点"; onTriggered: {root.activated();backend.invokeAction("source.markIn")} }
+                            MenuItem { text: "设置出点"; onTriggered: {root.activated();backend.invokeAction("source.markOut")} }
+                            MenuItem { text: "到入点"; enabled:root.marked; onTriggered: root.jump(root.rangeBegin) }
+                            MenuItem { text: "到出点"; enabled:root.marked; onTriggered: root.jump(root.rangeEnd-1) }
+                            MenuItem { text: "清除标记"; enabled:root.marked; onTriggered: root.program ? backend.clearProgramMarks() : backend.clearMarks() }
+                            MenuItem { text: "试听"; visible:root.program && deckInfo.width<284; onTriggered: {root.activated();backend.invokeAction("preview.audition")} }
+                            MenuItem { text: "音频输出"; onTriggered: volumePopup.open() }
                         }
                     }
                 }
-            }
-
-            // Shared seek row (same height on both monitors). Source I/O marks
-            // are drawn in the track, not as a second layout row.
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 4
-                MdButton {
-                    objectName:"loopModeControl"
-                    text: ["循环关","整段循环","选区循环"][root.cycle]
-                    pixelSize: 12
-                    primary: root.cycle !== 0
-                    onClicked: { root.cycle = (root.cycle + 1) % (root.marked ? 3 : 2); root.applyOptions() }
-                }
-                MdButton {
-                    objectName:"muteControl"
-                    text: root.silent ? "取消静音" : "静音"
-                    primary: root.silent
-                    pixelSize: 12
-                    onClicked: { root.silent = !root.silent; if (!root.silent && !level.value) level.value=root.lastVolume; root.applyOptions() }
-                }
-                Slider {
-                    id: level
-                    objectName:"monitorVolumeControl"
-                    visible: root.width >= 360
-                    Accessible.name: "监听音量"
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 42
-                    from: 0; to: 100; value: 75
-                    onMoved: { root.silent = Math.round(value) === 0; if (!root.silent) root.lastVolume=Math.round(value); root.applyOptions() }
-                }
-                MdButton {
-                    text: (root.silent ? 0 : Math.round(level.value)) + "%"
-                    pixelSize: 11
-                    onClicked: volumePopup.open()
-                    Popup {
-                        id: volumePopup
-                        y: -height
-                        width: Math.min(root.width,320)
-                        x: Math.min(0,root.width-width-parent.mapToItem(root,0,0).x)
-                        property var devices: []
-                        onAboutToShow: devices = [""].concat(Array.from(backend.outputDevices()))
-                        background: Rectangle { color: backend.displaySkin.mediaMatte; radius: 4 }
-                        contentItem: ColumnLayout {
-                            Text {
-                                Layout.fillWidth: true
-                                visible: root.focusedDeck && backend.playing
-                                color: backend.busPeak>=1 ? backend.displaySkin.playhead : backend.displaySkin.text
-                                wrapMode:Text.Wrap
-                                text: "总线峰值 "+(backend.busPeak>0?(20*Math.log10(backend.busPeak)).toFixed(1):"−∞")+" dBFS  "+
-                                      (backend.busLufs> -150?backend.busLufs.toFixed(1):"—")+" LUFS-M"+(backend.busPeak>=1?"  削波风险":"")
-                            }
-                            Slider {
-                                Accessible.name: "监听音量"
-                                Layout.fillWidth: true
-                                from: 0; to: 100
-                                value: level.value
-                                onMoved: { level.value = value; level.moved() }
-                            }
+                Popup {
+                    id: volumePopup
+                    y: -height
+                    width: Math.min(root.width,320)
+                    x: parent.width-width
+                    property var devices: []
+                    onAboutToShow: devices = [""].concat(Array.from(backend.outputDevices()))
+                    background: Rectangle { color: backend.displaySkin.bgRaised; radius: 4 }
+                    contentItem: ColumnLayout {
+                        Text {
+                            Layout.fillWidth: true
+                            visible: root.focusedDeck && backend.playing
+                            color: backend.busPeak>=1 ? backend.displaySkin.playhead : backend.displaySkin.text
+                            wrapMode:Text.Wrap
+                            text: "总线峰值 "+(backend.busPeak>0?(20*Math.log10(backend.busPeak)).toFixed(1):"−∞")+" dBFS  "+
+                            (backend.busLufs> -150?backend.busLufs.toFixed(1):"—")+" LUFS-M"+(backend.busPeak>=1?"  削波风险":"")
+                        }
+                        Column {
+                            Layout.fillWidth: true
+                            spacing: 2
                             Repeater {
-                                model: volumePopup.devices
-                                MdButton {
-                                    required property string modelData
-                                    Layout.fillWidth: true
-                                    Layout.maximumWidth: volumePopup.availableWidth
-                                    text: modelData || "系统默认输出"
-                                    primary: backend.outputDevice === modelData
-                                    pixelSize: 11
-                                    onClicked: { backend.selectOutputDevice(modelData); volumePopup.close() }
+                                model: 2
+                                Rectangle {
+                                    required property int index
+                                    width: parent.width
+                                    height: 5
+                                    color: backend.displaySkin.mediaMatte
+                                    readonly property real amplitude: root.focusedDeck ? (index ? backend.rightPeak : backend.leftPeak) : 0
+                                    Rectangle {
+                                        height: parent.height
+                                        width: parent.width * Math.min(1,Math.max(0,1+Math.log10(Math.max(0.001,parent.amplitude))/3))
+                                        color: parent.amplitude>=1 ? backend.displaySkin.accentHover : backend.displaySkin.accentFill
+                                    }
                                 }
                             }
                         }
+                        Repeater {
+                            model: volumePopup.devices
+                            MdButton {
+                                required property string modelData
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: volumePopup.availableWidth
+                                text: modelData || "系统默认输出"
+                                primary: backend.outputDevice === modelData
+                                pixelSize: 11
+                                onClicked: { backend.selectOutputDevice(modelData); volumePopup.close() }
+                            }
+                        }
+
                     }
                 }
-                MdButton {
-                    visible: root.program
-                    text: "试听"
-                    actionId: "preview.audition"
-                    pixelSize: 12
-                    onClicked: { root.activated(); backend.invokeAction(actionId) }
-                }
-                MdButton { visible: root.marked; text: "清除标记"; pixelSize: 12; onClicked: root.program ? backend.clearProgramMarks() : backend.clearMarks() }
             }
             Item {
                 id: seekRow
                 objectName: "monitorSeek"
                 Layout.fillWidth: true
-                Layout.preferredHeight: 16
-                Layout.topMargin: 4
-                Layout.bottomMargin: 4
+                Layout.preferredHeight: 14
+                Layout.topMargin: 1
 
                 Item {
                     id: sourceMarks

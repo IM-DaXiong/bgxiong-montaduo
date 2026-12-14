@@ -678,14 +678,14 @@ static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
         std::cout << "transport buttons are not a uniform 28px-tall hit-box row (play may be 32px wide)\n";
         ok = false;
     } else {
-        // Source must expose I / prev / play / next / O; program prev / play / next only.
+        // First, I, previous, play, next, O, last, plus program audition. Loop and menu have dedicated names.
         int sourceVis = 0, programVis = 0;
         for (auto* b : transportBtns) {
             if (!b->isVisible()) continue;
             if (!sourceMon.isEmpty() && isUnder(b, sourceMon.front())) sourceVis++;
             if (!programMon.isEmpty() && isUnder(b, programMon.front())) programVis++;
         }
-        if (sourceVis != 5 || programVis != 3) {
+        if (sourceVis != 7 || programVis != 8) {
             std::cout << "unexpected visible transport button counts source=" << sourceVis
                       << " program=" << programVis << "\n";
             ok = false;
@@ -3029,9 +3029,33 @@ int main(int argc, char* argv[]) {
                 auto* seek=lookup(deck,"monitorScrubMouse");
                 if (!seek || !drag(seek,1,seek->width()-1)) return 304;
                 if ((program?backend.playhead():backend.sourcePlayhead())!=(program?239:299)) return 305;
+                QVector<QQuickItem*> controls;
+                collectNamed(deck,"transportBtn",controls);
+                auto key=[&](QString kind)->QQuickItem* {
+                    for (auto* c:controls) if (c->isVisible() && c->property("kind").toString()==kind) return c;
+                    return nullptr;
+                };
+                auto position=[&] {return program?backend.playhead():backend.sourcePlayhead();};
+                if (!click(key("first")) || position()!=0 || !click(key("next")) || position()!=1 ||
+                    !click(key("prev")) || position()!=0 || !click(key("last")) || position()!=(program?239:299)) return 333;
                 if (!click(lookup(deck,"loopModeControl")) || deck->property("cycle").toInt()!=1) return 306;
+                auto* speaker=lookup(deck,"muteControl");
+                auto* loop=lookup(deck,"loopModeControl");
+                auto* row=lookup(deck,"monitorTransport");
+                if (!speaker || !row || !loop || row->width()>deck->width() ||
+                    row->height()!=28 || loop->mapToItem(row,QPointF()).y()!=0 ||
+                    speaker->mapToItem(deck,QPointF()).x()<deck->width()-62) return 332;
+                pointer(QEvent::MouseMove,speaker->mapToScene({speaker->width()/2,speaker->height()/2}));
+                settle();
                 auto* volume=lookup(deck,"monitorVolumeControl");
-                if (!volume || !drag(volume,volume->width()*.75,volume->width()*.25)) return 307;
+                if (!volume || volume->height()<=volume->width() ||
+                    !capture(program?"program-volume.png":"source-volume.png")) return 307;
+                auto levelPoint=[&](double y){return volume->mapToScene({volume->width()/2,volume->height()*y});};
+                pointer(QEvent::MouseButtonPress,levelPoint(.25));
+                pointer(QEvent::MouseMove,levelPoint(.5));
+                pointer(QEvent::MouseMove,levelPoint(.73));
+                pointer(QEvent::MouseButtonRelease,levelPoint(.73));
+                settle();
                 auto level=volume->property("value").toDouble();
                 if (level<10 || level>40 || !click(lookup(deck,"muteControl")) || !deck->property("silent").toBool()) return 308;
                 if (!click(lookup(deck,"muteControl")) || deck->property("silent").toBool() ||
@@ -3108,6 +3132,10 @@ int main(int argc, char* argv[]) {
             std::cout << "MontaDuo UI self-test FAILED: QML root was not created\n";
             return 2;
         }
+        // Give QML Row a polish pass after the initial monitor widths are set.
+        QEventLoop polish;
+        QTimer::singleShot(120,&polish,&QEventLoop::quit);
+        polish.exec();
         const int ui = inspectWorkspaceUi(engine);
         if (ui != 0) return ui;
         std::cout << "MontaDuo UI self-test: qml loaded, backend ready\n";

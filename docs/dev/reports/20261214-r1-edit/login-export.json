@@ -1,0 +1,72 @@
+{
+  "segment": {
+    "versions": 6,
+    "current": 3,
+    "revision": 4,
+    "clips": [
+      [
+        "A1",
+        0,
+        60,
+        "audio"
+      ],
+      [
+        "V1",
+        0,
+        72,
+        "image"
+      ]
+    ],
+    "streams": [
+      {
+        "codec_name": "h264",
+        "duration": "3.000000",
+        "nb_frames": "72"
+      },
+      {
+        "codec_name": "aac",
+        "duration": "3.008000",
+        "nb_frames": "142"
+      }
+    ],
+    "sha256": "fdfdb1016f54f9a0fe7728997c9e267cf154d1436c65db9377ba2afa4e77e918",
+    "orangeFrames": 72,
+    "audioPeak": 4350,
+    "silentTailPeak": 0
+  },
+  "free": {
+    "versions": 6,
+    "current": 3,
+    "revision": 4,
+    "clips": [
+      [
+        "A1",
+        0,
+        60,
+        "audio"
+      ],
+      [
+        "V1",
+        0,
+        72,
+        "image"
+      ]
+    ],
+    "streams": [
+      {
+        "codec_name": "h264",
+        "duration": "3.000000",
+        "nb_frames": "72"
+      },
+      {
+        "codec_name": "aac",
+        "duration": "3.008000",
+        "nb_frames": "142"
+      }
+    ],
+    "sha256": "fdfdb1016f54f9a0fe7728997c9e267cf154d1436c65db9377ba2afa4e77e918",
+    "orangeFrames": 72,
+    "audioPeak": 4350,
+    "silentTailPeak": 0
+  }
+}

@@ -64,7 +64,37 @@ Item {
             ctx.lineCap = "round"
             ctx.lineJoin = "round"
             ctx.beginPath()
-            if (k === "prev") {
+            if (k === "first" || k === "last") {
+                if (k === "last") { ctx.translate(24,0); ctx.scale(-1,1) }
+                ctx.moveTo(4,5); ctx.lineTo(4,19)
+                ctx.moveTo(14,6); ctx.lineTo(8,12); ctx.lineTo(14,18)
+                ctx.moveTo(20,6); ctx.lineTo(14,12); ctx.lineTo(20,18)
+            } else if (k === "loop" || k === "loopRange") {
+                ctx.moveTo(3,11); ctx.lineTo(3,9); ctx.quadraticCurveTo(3,6,6,6)
+                ctx.lineTo(20,6); ctx.lineTo(17,3); ctx.moveTo(20,6); ctx.lineTo(17,9)
+                ctx.moveTo(21,13); ctx.lineTo(21,15); ctx.quadraticCurveTo(21,18,18,18)
+                ctx.lineTo(4,18); ctx.lineTo(7,15); ctx.moveTo(4,18); ctx.lineTo(7,21)
+                if (k === "loopRange") {
+                    ctx.moveTo(10,10);ctx.lineTo(10,14);ctx.moveTo(14,10);ctx.lineTo(14,14)
+                }
+            } else if (k === "speaker" || k === "muted") {
+                ctx.moveTo(3,9);ctx.lineTo(7,9);ctx.lineTo(12,5);ctx.lineTo(12,19)
+                ctx.lineTo(7,15);ctx.lineTo(3,15);ctx.closePath()
+                if (k === "muted") {
+                    ctx.moveTo(16,10);ctx.lineTo(21,15);ctx.moveTo(21,10);ctx.lineTo(16,15)
+                } else {
+                    ctx.moveTo(15,9);ctx.quadraticCurveTo(18,12,15,15)
+                    ctx.moveTo(18,6);ctx.quadraticCurveTo(24,12,18,18)
+                }
+            } else if (k === "audition") {
+                ctx.moveTo(3,15); ctx.lineTo(3,12)
+                ctx.arc(12,12,9,Math.PI,2*Math.PI)
+                ctx.lineTo(21,15)
+                ctx.rect(3,13,5,7); ctx.rect(16,13,5,7)
+            } else if (k === "more") {
+                for (const x of [5,12,19]) {ctx.moveTo(x,12);ctx.lineTo(x+.1,12)}
+                ctx.lineWidth=3
+            } else if (k === "prev") {
                 ctx.moveTo(16, 5)
                 ctx.lineTo(8, 12)
                 ctx.lineTo(16, 19)
@@ -81,6 +111,7 @@ Item {
                 ctx.lineTo(19, 12)
                 ctx.lineTo(8, 19)
                 ctx.closePath()
+                ctx.fillStyle=ink; ctx.fill(); return
             } else if (k === "pause") {
                 ctx.moveTo(8, 5)
                 ctx.lineTo(8, 19)
