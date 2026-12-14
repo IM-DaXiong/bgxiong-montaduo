@@ -5,6 +5,7 @@ import MontaDuo
 
 Item {
     id: root
+    readonly property bool draggingSource: previewDrag.pressed && previewDrag.moved
     property string title: "监视器"
     property int playhead: 0
     property real frameRate: 24
@@ -30,6 +31,9 @@ Item {
     property int lastVolume: 75
     function applyOptions() { backend.monitorOptions(program, cycle, Math.round(level.value), silent) }
     signal activated()
+    signal sourceDragging(point position, var info)
+    signal sourceReleased(point position, var info)
+    signal sourceCanceled()
 
     function tc(frame) {
         var fps = Math.max(1, Math.round(root.frameRate))
@@ -79,7 +83,48 @@ Item {
                     visible: !frame.visible
                     text: root.program ? "时间线监视器（等待 MLT 帧）" : "原素材监视器（等待 MLT 帧）"
                 }
-                MouseArea { anchors.fill: parent; onClicked: root.activated() }
+                MouseArea {
+                    id: previewDrag
+                    objectName: root.program ? "programImage" : "sourceImage"
+                    anchors.fill: parent
+                    preventStealing: true
+                    property string pressedAsset
+                    property point origin
+                    property bool moved: false
+                    property var info: null
+                    cursorShape: root.program ? Qt.ArrowCursor : moved ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                    onPressed: mouse => {
+                        pressedAsset=backend.selectedAssetId
+                        origin=mapToItem(null,mouse.x,mouse.y)
+                        moved=false
+                        info=null
+                    }
+                    onPositionChanged: mouse => {
+                        if (root.program || !pressed) return
+                        const p=mapToItem(null,mouse.x,mouse.y)
+                        if (!moved && Math.abs(p.x-origin.x)+Math.abs(p.y-origin.y)>=Qt.styleHints.startDragDistance) {
+                            moved=true
+                            if (pressedAsset===backend.selectedAssetId) info=backend.beginSourceDrag()
+                        }
+                        if (info && info.token) { info.noSnap=!!(mouse.modifiers & Qt.AltModifier); root.sourceDragging(p,info) }
+                    }
+                    onReleased: mouse => {
+                        if (!moved) root.activated()
+                        else if (info && info.token) { info.noSnap=!!(mouse.modifiers & Qt.AltModifier); root.sourceReleased(mapToItem(null,mouse.x,mouse.y),info) }
+                        info=null
+                        moved=false
+                    }
+                    function abortDrag() {
+                        if (info) root.sourceCanceled()
+                        info=null
+                    }
+                    onCanceled: abortDrag()
+                    Shortcut {sequence:"Esc";enabled:root.draggingSource;onActivated:previewDrag.abortDrag()}
+                    Connections {
+                        target: previewDrag.Window.window
+                        function onActiveChanged() { if (!previewDrag.Window.window.active) previewDrag.abortDrag() }
+                    }
+                }
                 MdButton {
                     visible: !root.program && backend.selectedMediaKind==="video" && !(sound.expanded && viewer.height < 220)
                     anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6

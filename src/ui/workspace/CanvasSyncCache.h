@@ -31,6 +31,7 @@ struct LiveMediaMapEntry {
 using LiveMediaMap = std::unordered_map<std::string, LiveMediaMapEntry>;
 
 struct SnapshotSignature {
+    QString graphFingerprint;
     QString contentFingerprint;
     QString projectId;
     QString canvasKind;

@@ -3,6 +3,8 @@
 #include <QDir>
 #include <QUuid>
 #include <QLockFile>
+#include <QKeyEvent>
+#include "media/AudioEnvelope.h"
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QGuiApplication>
@@ -1309,6 +1311,24 @@ static int runCanvasSyncSelfTest(Backend& backend) {
         std::cout << "canvas-sync hot path still imported/copied: " << backend.syncDiagJson().toStdString() << "\n";
         return 99;
     }
+
+    auto renamed=makeCanvas(mediaCopy);
+    auto row=renamed["versions"].toArray().first().toObject();
+    row["alias"]=QStringLiteral("改名后的镜头");
+    renamed["versions"]=QJsonArray{row};
+    const auto beforeTitle=backend.revision();
+    const int previousGraphs=hotDiag.value("rebuildCalls").toInt();
+    if (!pumpSync(renamed) || backend.revision()!=beforeTitle || backend.assetDisplayName(versionId)!="改名后的镜头" ||
+        !backend.binJson("all","改名后").contains(QStringLiteral("改名后的镜头")) ||
+        QJsonDocument::fromJson(backend.syncDiagJson().toUtf8()).object()["mediaCopyFiles"].toInt()!=0) return 104;
+    if (QJsonDocument::fromJson(backend.syncDiagJson().toUtf8()).object().value("rebuildCalls").toInt()!=previousGraphs) return 107;
+    if (!backend.renameAsset(versionId,QStringLiteral("镜头A")) ||
+        !backend.binJson().contains(QStringLiteral("改名后的镜头 · 镜头A")) || !backend.undo() ||
+        backend.binJson().contains(QStringLiteral("改名后的镜头 · 镜头A"))) return 108;
+    if (!backend.renameAsset(versionId,QStringLiteral("自选别名")) || !pumpSync(makeCanvas(mediaCopy))) return 105;
+    auto bin=backend.binJson("all","自选别名");
+    if (!bin.contains(QStringLiteral("镜头A · 自选别名")) || !backend.undo() ||
+        backend.binJson().contains(QStringLiteral("自选别名"))) return 106;
 
     // Content change: replace media bytes (same path) by copying a different payload if available,
     // else append bytes to change sha while keeping path.
@@ -3025,6 +3045,195 @@ int main(int argc, char* argv[]) {
                 settle();return true;
             };
             auto click=[&](QQuickItem* item){return item && drag(item,item->width()/2,item->width()/2);};
+            if (arguments.contains("--self-test-source-drop")) {
+                auto* source=lookup(root,"sourceImage");
+                auto* timeline=lookup(root,"timeline");
+                if (!source || !timeline) return 371;
+                timeline->setProperty("pixelsPerFrame",1.6);
+                timeline->setProperty("snapEnabled",false);
+                timeline->setProperty("scrollX",0);
+                auto tracks=[&](QString name){
+                    return QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()[name].toArray()
+                        .first().toObject()["clips"].toArray();
+                };
+                auto drop=[&](QString track,int frame,bool expectPair){
+                    auto* row=lookup(root,"timelineTrack."+track);
+                    if (!row) return false;
+                    auto from=source->mapToScene({source->width()*.45,source->height()*.5});
+                    auto to=row->mapToScene({timeline->property("nameWidth").toDouble()+frame*1.6,row->height()*.5});
+                    pointer(QEvent::MouseButtonPress,from);
+                    for(int i=1;i<=8;++i) pointer(QEvent::MouseMove,from+(to-from)*i/8.);
+                    settle();
+                    auto* shadow=lookup(root,"pairedAudioDrop");
+                    bool paired=shadow && shadow->property("shown").toBool();
+                    if (expectPair && frame==264 && !win->grabWindow().save(QDir(layoutOut).filePath("pair.png"))) return false;
+                    pointer(QEvent::MouseButtonRelease,to);
+                    settle();
+                    return paired==expectPair;
+                };
+                backend.activateMonitor("source");
+                backend.setSourcePlayhead(30);
+                if (!backend.setMarkIn()) return 372;
+                backend.setSourcePlayhead(89);
+                if (!backend.setMarkOut()) return 373;
+                auto rev=backend.revision();
+                if (!drop("A1",264,false) || rev!=backend.revision()) return 374;
+                if (!drop("V1",264,true)) return 375;
+                if (backend.revision()!=rev+1) {
+                    std::cerr<<"drop "<<backend.statusText().toStdString()<<" rev "<<backend.revision()<<" expected "<<rev+1
+                             <<" presented "<<timeline->property("dropFeedbackPresented").toBool()<<std::endl;
+                    return 376;
+                }
+                auto video=tracks("videoTracks").last().toObject();
+                auto audio=tracks("audioTracks").last().toObject();
+                auto range=video["timeline"].toObject();
+                if (range["begin"].toInt()!=264 || range["end"].toInt()!=312 ||
+                    video["sourceStart"].toObject()["pts"].toInt()!=30 || video["sourceEnd"].toObject()["pts"].toInt()!=90 ||
+                    video["linkGroupId"].toString().isEmpty() || video["linkGroupId"]!=audio["linkGroupId"] ||
+                    video["timeline"]!=audio["timeline"]) {
+                    std::cerr<<QJsonDocument(video).toJson(QJsonDocument::Compact).toStdString()<<std::endl;
+                    return 377;
+                }
+                if (!backend.undo() || tracks("videoTracks").size()!=1 || tracks("audioTracks").size()!=1) return 378;
+                const auto path=arguments.at(arguments.indexOf("--self-test-source-drop")+1);
+                if (!backend.importFiles({path})) return 379;
+                backend.activateMonitor("source");
+                if (backend.selectedMediaKind()!="audio") return 380;
+                if (!waitUntil(backend,[&]{return backend.sourceFrame().width()==816;})) return 381;
+                if (!backend.sourceFrame().save(QDir(layoutOut).filePath("wave.png"))) return 382;
+                backend.setSourcePlayhead(0);
+                backend.setMarkIn();
+                backend.setSourcePlayhead(int(backend.sourceFps())-1);
+                backend.setMarkOut();
+                rev=backend.revision();
+                if (!drop("V1",264,false) || backend.revision()!=rev) return 383;
+                if (!drop("A1",264,false) || backend.revision()!=rev+1) return 384;
+                audio=tracks("audioTracks").last().toObject();
+                range=audio["timeline"].toObject();
+                if (range["begin"].toInt()!=264 || range["end"].toInt()!=288 ||
+                    audio["sourceEnd"].toObject()["pts"].toInt()!=48000 || tracks("videoTracks").size()!=1) return 385;
+                if (!win->grabWindow().save(QDir(layoutOut).filePath("wave-drop.png"))) return 386;
+                if (arguments.contains("--single-clip")) {
+                    backend.selectClip(tracks("videoTracks").first().toObject()["clipId"].toString());
+                    if (!backend.deleteSelected() || !tracks("videoTracks").isEmpty() || tracks("audioTracks").size()!=1) return 391;
+                    settle();
+                }
+                if (arguments.contains("--measure-drag")) {
+                    if (arguments.contains("--many-clips")) {
+                        if (!backend.seedDragFixture(arguments.at(arguments.indexOf("--many-clips")+1).toInt())) return 390;
+                        settle();
+                    }
+                    int swaps=0;
+                    QObject lifetime;
+                    QObject::connect(win,&QQuickWindow::frameSwapped,&lifetime,[&]{++swaps;});
+                    QVector<double> response, motion, dropped, commit;
+                    auto measure=[&](QVector<double>& times,QEvent::Type type,QPointF point) {
+                        const auto prev=swaps;
+                        QElapsedTimer elapsed;
+                        elapsed.start();
+                        pointer(type,point);
+                        while (swaps==prev && elapsed.elapsed()<500) {
+                            app.processEvents(QEventLoop::AllEvents,3);
+                            QThread::msleep(1);
+                        }
+                        times.append(elapsed.nsecsElapsed()/1.e6);
+                    };
+                    const auto key="timelineClip."+audio["clipId"].toString();
+                    for (int i=0;i<30;++i) {
+                        auto* clip=lookup(root,key);
+                        if (!clip) return 387;
+                        const auto pt=clip->mapToScene({clip->width()/2,clip->height()/2});
+                        const auto before=backend.revision();
+                        pointer(QEvent::MouseButtonPress,pt);
+                        const auto step=QPointF(i%2?-8:8,0);
+                        measure(response,QEvent::MouseMove,pt+step);
+                        for(int n=2;n<=6;++n) measure(motion,QEvent::MouseMove,pt+n*step);
+                        QElapsedTimer elapsed;elapsed.start();
+                        measure(dropped,QEvent::MouseButtonRelease,pt+6*step);
+                        while (backend.revision()==before && elapsed.elapsed()<2000) app.processEvents(QEventLoop::AllEvents,5);
+                        if (backend.revision()!=before+1) return 388;
+                        commit.append(elapsed.nsecsElapsed()/1.e6);
+                        app.processEvents();
+                    }
+                    auto stats=[](QVector<double> values) {
+                        std::sort(values.begin(),values.end());
+                        return QJsonArray{values.size(),values[values.size()/2],values[int(.95*values.size())],values.last()};
+                    };
+                    QFile sample(QDir(layoutOut).filePath("audio-drag.json"));
+                    if (!sample.open(QIODevice::WriteOnly)) return 389;
+                    sample.write(QJsonDocument(QJsonObject{{"first",stats(response)},{"move",stats(motion)},
+                        {"devicePixelRatio",win->devicePixelRatio()},{"screenHz",win->screen()->refreshRate()},
+                        {"firstSamples",QJsonArray::fromVariantList(QVariantList(response.begin(),response.end()))},
+                        {"moveSamples",QJsonArray::fromVariantList(QVariantList(motion.begin(),motion.end()))},
+                        {"releaseSamples",QJsonArray::fromVariantList(QVariantList(dropped.begin(),dropped.end()))},
+                        {"commitSamples",QJsonArray::fromVariantList(QVariantList(commit.begin(),commit.end()))},
+                        {"release",stats(dropped)},{"commit",stats(commit)}}).toJson());
+                }
+                if (arguments.contains("--verify-drop")) {
+                    // Keep the two linked clips plus the independently moved audio.
+                    backend.selectClip(audio["clipId"].toString());
+                    backend.activateMonitor("program");
+                    for (bool left:{true,false}) {
+                        backend.setPlayhead(left?270:279);
+                        const auto before=backend.revision();
+                        backend.previewRangeEdit(left?"timeline.leftRipple":"timeline.rightRipple");
+                        if (backend.revision()!=before+1 || backend.playhead()!=(left?264:279)) return 392;
+                    }
+                    if (!backend.undo() || !backend.undo() || tracks("audioTracks").last().toObject()!=audio) return 393;
+                    const auto copy=tmp.filePath("verified");
+                    const auto saved=backend.sequenceJson();
+                    if (!backend.saveAs(copy) || !backend.openProject(copy) || backend.sequenceJson()!=saved) return 394;
+                    const auto output=QDir(layoutOut).filePath("range.mp4");
+                    if (!backend.exportMediaFile(output) || !waitUntil(backend,[&]{return !backend.exporting();},60000)
+                        || !QFileInfo::exists(output)) return 395;
+                    const QDir fixtures=QFileInfo(arguments.last()).dir();
+                    for (const auto& file:{"silent.mov","alpha.png","vfr.mov"}) {
+                        if (!backend.importFiles({fixtures.filePath(file)})) return 396;
+                        backend.activateMonitor("source");
+                        backend.clearMarks();
+                        const bool vfr=QString(file)=="vfr.mov";
+                        if (!waitUntil(backend,[&]{return !backend.beginSourceDrag().isEmpty();})) return 397;
+                        if (!backend.setTrackLocked("V1",true)) return 398;
+                        const auto locked=backend.revision();
+                        if (!drop("V1",315,false) || backend.revision()!=locked || !backend.setTrackLocked("V1",false)) return 399;
+                        if (QString(file)=="silent.mov") {
+                            backend.setSourcePlayhead(backend.sourceDurationFrames()-1);
+                            if (!backend.setMarkIn()) return 400;
+                        } else if (vfr) {
+                            backend.setSourcePlayhead(15);
+                            if (!backend.setMarkOut()) return 401;
+                        }
+                        const int duration=backend.beginSourceDrag()["duration"].toInt();
+                        const auto startRev=backend.revision();
+                        if (!drop("V1",315,vfr) || backend.revision()!=startRev+1) return 402;
+                        const auto added=tracks("videoTracks").last().toObject();
+                        if (added["timeline"].toObject()["end"].toInt()!=315+duration ||
+                            (!added["linkGroupId"].toString().isEmpty())!=vfr ||
+                            (QString(file)=="silent.mov" && duration!=1)) return 403;
+                        if (!backend.undo() || tracks("videoTracks").size()!=1) return 404;
+                    }
+                }
+                return 0;
+            }
+            if (arguments.contains("--self-test-ripple-keys")) {
+                backend.activateMonitor("program");
+                win->requestActivate();
+                win->contentItem()->forceActiveFocus();
+                settle();
+                for (bool brace:{false,true}) for (bool left:{true,false}) {
+                    backend.setPlayhead(left?20:40);
+                    const auto rev=backend.revision();
+                    const int k=brace?(left?Qt::Key_BraceLeft:Qt::Key_BraceRight):(left?Qt::Key_BracketLeft:Qt::Key_BracketRight);
+                    for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                        QKeyEvent event(type,k,Qt::ControlModifier|Qt::ShiftModifier,left?"{":"}");
+                        QCoreApplication::sendEvent(win,&event);
+                    }
+                    settle();
+                    if (backend.revision()!=rev+1 || backend.playhead()!=(left?0:40)) return left?361:362;
+                    if (!backend.undo() || !backend.redo() || !backend.undo()) return 363;
+                }
+                return 0;
+            }
             if (arguments.contains("--self-test-close-export")) {
                 const auto first=tmp.filePath("a.mp4"), second=tmp.filePath("b.mp4");
                 if (!backend.exportMediaFile(first) || !backend.exportMediaFile(second)) return 351;

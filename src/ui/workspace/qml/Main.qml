@@ -234,7 +234,11 @@ ApplicationWindow {
         Shortcut {
             required property var modelData
             context: Qt.ApplicationShortcut
-            enabled: root.shortcutOk && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
+            enabled: (!ripple || (backend.activeMonitor==="program" && !root.Overlay.overlay.visible &&
+                     !timelineSurface.clipCaptured && !timelineSurface.pendingClipEdit &&
+                     !assetBin.draggingAsset && !sourceView.draggingSource)) && root.shortcutOk && !canvasDialog.visible && !keysDialog.visible && !assetInfoDialog.visible
+            readonly property bool ripple: modelData.id==="edit.timeline.leftRipple" || modelData.id==="edit.timeline.rightRipple"
+            autoRepeat: !ripple
             sequences: modelData.sequences
             onActivated: backend.invokeAction(modelData.id)
         }
@@ -549,10 +553,11 @@ ApplicationWindow {
             }
 
             MdBin {
+                id: assetBin
                 parent: root.tallMediaPool ? tallBinSlot : standardBinSlot
                 anchors.fill: parent
-                onAssetDragMoved: (position, alias, duration) => timelineSurface.previewAssetDrag(position, alias, duration)
-                onAssetDragFinished: (position, assetId, alias, duration) => timelineSurface.finishAssetDrag(position, assetId, alias, duration)
+                onAssetDragMoved: (position, alias, duration, info) => timelineSurface.queueAssetDrag(position, alias, duration,info)
+                onAssetDragFinished: (position, assetId, alias, duration,info) => timelineSurface.finishAssetDrag(position, assetId, alias, duration,info)
                 onAssetDragCanceled: timelineSurface.cancelAssetDrag()
             }
             Rectangle {
@@ -577,6 +582,7 @@ ApplicationWindow {
                         backend.setLayoutValue("splitRatio", ratio)
                     }
                     leftItem: MdMonitor {
+                        id: sourceView
                         objectName: "sourceMonitor"
                         anchors.fill: parent
                         title: "原素材监视器"
@@ -584,6 +590,9 @@ ApplicationWindow {
                         frameRate: backend.sourceFps
                         program: false
                         onActivated: backend.activateMonitor("source")
+                        onSourceDragging: (p,info) => timelineSurface.queueAssetDrag(p,info.label,info.duration,info)
+                        onSourceReleased: (p,info) => timelineSurface.finishAssetDrag(p,info.id,info.label,info.duration,info)
+                        onSourceCanceled: timelineSurface.cancelAssetDrag()
                     }
                     rightItem: MdMonitor {
                         objectName: "programMonitor"
@@ -612,7 +621,10 @@ ApplicationWindow {
                         spacing: 6
                         Rectangle { width: 6; height: 6; radius: 3; color: backend.displaySkin.dot; Layout.alignment: Qt.AlignVCenter }
                         Text {
-                            text: backend.selectedAssetId ? (backend.assetAlias(backend.selectedAssetId) || backend.selectedAssetId) : "未选素材"
+                            text: {
+                                void backend.labelRevision
+                                return backend.selectedAssetId ? backend.assetDisplayName(backend.selectedAssetId) : "未选素材"
+                            }
                             Layout.maximumWidth: Math.max(38, actionBar.width / 4)
                             elide: Text.ElideRight
                             color: backend.displaySkin.text
@@ -699,6 +711,7 @@ ApplicationWindow {
                     "空格　播放或暂停（最近激活的监视器）",
                     "← / →　逐帧　　J / K / L　倒放 / 停 / 正放（连按 1×/2×/4×）",
                     "I / O　标记原素材入点和出点",
+                    "Ctrl+Shift+[ / ]　向前 / 向后波纹剪辑",
                     "Ctrl+B　在播放头分割　　S　同一分割动作",
                     "Backspace　普通删除　　Shift+Backspace　波纹删除",
                     "E 插入　 D 覆盖　 R 换条",
@@ -736,6 +749,7 @@ ApplicationWindow {
         Qt.callLater(function() { Qt.exit(0) })
     }
     function checkClose() {
+        timelineSurface.flushPendingEdit()
         if (backend.canvasBusy) {
             hideForClose("waiting")
             backend.pause()

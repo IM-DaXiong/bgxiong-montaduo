@@ -153,6 +153,7 @@ public:
         std::string folder;
         bool favorite{};
         int refs{};
+        std::string nodeTitle, importedAlias;
     };
     std::vector<BinItem> binPage(SearchQuery query, const nlohmann::json& filters) const;
     CommitResult editBin(const std::vector<Id>& ids, const std::string& action, const std::string& value, const Id& requestId);

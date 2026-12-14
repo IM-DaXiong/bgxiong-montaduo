@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QProcess>
 #include <QQueue>
+#include <QSet>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -32,6 +33,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectChanged)
     Q_PROPERTY(QString projectId READ projectId NOTIFY projectChanged)
+    Q_PROPERTY(int labelRevision READ labelRevision NOTIFY projectChanged)
     Q_PROPERTY(QString projectName READ projectName NOTIFY projectChanged)
     Q_PROPERTY(QString canvasName READ canvasName NOTIFY projectChanged)
     Q_PROPERTY(QString formatSummary READ formatSummary NOTIFY projectChanged)
@@ -101,6 +103,7 @@ public:
     QString canvasName() const { return canvasName_; }
     QString formatSummary() const;
     int revision() const;
+    Q_INVOKABLE QSize sequenceSize() const;
     QString sequenceJson() const;
     QString statusText() const { return status_; }
     bool playing() const { return playing_; }
@@ -209,10 +212,14 @@ public:
     Q_INVOKABLE QString ensureBinThumbs();
     Q_INVOKABLE void requestThumb(const QString& id, bool visible);
     Q_INVOKABLE void minimizeMainWindow();
+    Q_INVOKABLE QVariantMap beginSourceDrag();
+    Q_INVOKABLE bool dropSource(const QString& token,int frame,const QString& track,const QString& paired);
     Q_INVOKABLE bool dropOnTimeline(const QString& assetId, int atFrame, const QString& trackId = {});
     Q_INVOKABLE bool importAndDropUrls(const QVariant& urls, int atFrame, const QString& trackId = {});
     Q_INVOKABLE bool arrangeByShot();
     Q_INVOKABLE bool renameAsset(const QString& assetVersionId, const QString& alias);
+    int labelRevision() const { return labelRevision_; }
+    Q_INVOKABLE QString assetDisplayName(const QString& id) const;
     Q_INVOKABLE QString assetAlias(const QString& assetVersionId) const;
     QString outputDevice() const { return outputDevice_; }
     Q_INVOKABLE QStringList outputDevices() const;
@@ -266,7 +273,7 @@ public:
     Q_INVOKABLE bool exportProjectFile(const QString& path);
     Q_INVOKABLE bool previewClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool previewClipGain(double gainDb);
-    Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height);
+    Q_INVOKABLE QString clipPreviewUrl(const QString& clipId, int width, int height, bool defer=false);
     Q_INVOKABLE bool setVisual(const QString& json,bool preview=false);
     Q_INVOKABLE QString visualDraft() const;
     Q_INVOKABLE void discardVisualPreview() { rebuildEngine(); }
@@ -279,6 +286,7 @@ public:
     Q_INVOKABLE bool setTrackLocked(const QString& trackId, bool locked);
     Q_INVOKABLE bool setTrackMuted(const QString& trackId, bool muted);
     Q_INVOKABLE bool seedTestTimeline();
+    bool seedDragFixture(int total);
     Q_INVOKABLE QVariant layoutValue(const QString& key, const QVariant& fallback) const;
     Q_INVOKABLE void setLayoutValue(const QString& key, const QVariant& value);
     Q_INVOKABLE QString actionsJson() const;
@@ -310,6 +318,7 @@ public:
     bool grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm);
 
 signals:
+    void stripReady(const QString& id);
     void thumbReady(const QString& id,const QString& url);
     void projectChanged();
     void playingChanged();
@@ -354,6 +363,16 @@ private:
     QString cachedThumbUrl(const montaduo::project::AssetVersionRecord& rec) const;
     QHash<QString,int> thumbUsers_;
     QStringList thumbQueue_;
+    QSet<QString> pendingStrips_;
+    const montaduo::Sequence& viewSequence() const;
+    int labelRevision_{};
+    mutable QHash<QString,QString> displayNames_;
+    void invalidateNames() { displayNames_.clear(); ++labelRevision_; }
+    mutable QString viewJson_;
+    mutable int64_t stripRevision_{-1};
+    mutable montaduo::Sequence stripSequence_;
+    mutable std::unordered_map<std::string,const montaduo::Clip*> stripClips_;
+    QString audioDemand_;
     bool thumbRunning_{};
     void nextThumb();
     bool writeAssetThumb(const montaduo::project::AssetVersionRecord& rec);
@@ -367,6 +386,8 @@ private:
     bool placeFromMarks(bool overwrite,bool push=false,bool preview=false);
     bool extractTimeline(bool gap,bool preview=false);
     std::vector<montaduo::Command> rangeOps_;
+    std::weak_ptr<montaduo::application::Session> rangeSession_;
+    std::string rangeSequence_;
     int64_t rangeRevision_=-1;
     std::string newClipId(const std::string& prefix) const;
     void readCanvasReply();
@@ -430,6 +451,7 @@ private:
     bool canvasJob_{false}, recoveryBusy_{false};
     qint64 lastRecoveryRevision_=-1, lastRecoveryEdits_=-1;
     QString appliedContentFingerprint_;
+    QString appliedGraphFingerprint_;
     int syncImportCalls_{0};
     int syncMediaCopyFiles_{0};
     qint64 syncMediaCopyBytes_{0};
@@ -466,6 +488,14 @@ private:
     QStringList selectedClips_;
     std::vector<montaduo::Clip> clipboard_;
     QString selectedClipId_;
+    struct SourceDrag {
+        std::weak_ptr<montaduo::application::Session> owner;
+        QString token, asset, sequence;
+        int64_t revision{};
+        int length{};
+        bool audio{}, linked{};
+        montaduo::SourceTime start,end;
+    } sourceDrag_;
     QString selectedAssetId_;
     bool framesReady_{false};
     bool programBlank_{false};

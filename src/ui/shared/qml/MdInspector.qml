@@ -149,11 +149,9 @@ Item {
 
     function loadClip() {
         try { clip = JSON.parse(backend.selectedClipJson || "{}") } catch (e) { clip = {} }
-        try {
-            var seq = JSON.parse(backend.sequenceJson || "{}")
-            if (seq.width) frameW = seq.width
-            if (seq.height) frameH = seq.height
-        } catch (e) {}
+        const size=backend.sequenceSize()
+        frameW=size.width
+        frameH=size.height
     }
 
     function hasClip() { return !!(clip && clip.clipId) }

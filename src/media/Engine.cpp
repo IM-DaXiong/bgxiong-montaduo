@@ -1533,48 +1533,6 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
     }
 }
 
-bool Engine::getMediaAudioPeaks(const std::filesystem::path& media, int64_t beginFrame, int64_t endFrame, int buckets,
-                               std::vector<float>& peaks) {
-    peaks.clear();
-    if (!ok_ || !profile_ || buckets <= 0) return false;
-    if (endFrame <= beginFrame) endFrame = beginFrame + 1;
-    auto* profile = reinterpret_cast<mlt_profile>(profile_);
-    const auto resource = posixPath(media);
-    mlt_producer prod = mlt_factory_producer(profile, "avformat", resource.c_str());
-    if (!prod) return false;
-    int fps = 24;
-    if (profile->frame_rate_den > 0) fps = std::max(1, profile->frame_rate_num / profile->frame_rate_den);
-    peaks.assign(static_cast<size_t>(buckets), 0.f);
-    const int64_t span = endFrame - beginFrame;
-    bool any = false;
-    for (int b = 0; b < buckets; ++b) {
-        const int64_t frame = beginFrame + (span * b) / buckets;
-        mlt_producer_seek(prod, static_cast<mlt_position>(frame));
-        mlt_frame fr = nullptr;
-        mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod), &fr, 0);
-        if (!fr) continue;
-        void* audio = nullptr;
-        mlt_audio_format afmt = mlt_audio_s16;
-        int freq = 48000;
-        int ch = 2;
-        int samples = freq / fps;
-        if (mlt_frame_get_audio(fr, &audio, &afmt, &freq, &ch, &samples) == 0 && audio && samples > 0) {
-            auto* s16 = reinterpret_cast<const int16_t*>(audio);
-            int peak = 0;
-            const int count = samples * std::max(1, ch);
-            for (int i = 0; i < count; ++i) {
-                const int a = std::abs(static_cast<int>(s16[i]));
-                if (a > peak) peak = a;
-            }
-            peaks[static_cast<size_t>(b)] = static_cast<float>(peak) / 32768.f;
-            any = true;
-        }
-        mlt_frame_close(fr);
-    }
-    mlt_producer_close(prod);
-    return any;
-}
-
 bool Engine::grabFrame(int64_t frame, const std::filesystem::path& ppmPath) {
     int w = 0, h = 0;
     std::vector<uint8_t> rgb;

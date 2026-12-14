@@ -241,6 +241,8 @@
     },
     {"id": "edit.rollBack", "label": "滚动修剪 −1", "sequences": ["Shift+Left"], "command": "rollBack"},
     {"id": "edit.rollForward", "label": "滚动修剪 +1", "sequences": ["Shift+Right"], "command": "rollForward"},
+    {"id":"edit.timeline.leftRipple","label":"向前波纹剪辑","sequences":["Ctrl+Shift+[","Ctrl+Shift+{"],"command":"timeline.leftRipple"},
+    {"id":"edit.timeline.rightRipple","label":"向后波纹剪辑","sequences":["Ctrl+Shift+]","Ctrl+Shift+}"],"command":"timeline.rightRipple"},
     {"id": "edit.rippleBack", "label": "波纹修剪 −1", "sequences": ["Ctrl+Shift+Left"], "command": "rippleBack"},
     {"id": "edit.rippleForward", "label": "波纹修剪 +1", "sequences": ["Ctrl+Shift+Right"], "command": "rippleForward"},
     {"id":"edit.timeline.marker","label":"编辑标记","sequences":["M"],"command":"timeline.marker"},

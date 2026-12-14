@@ -249,10 +249,22 @@ SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool compu
     document.append(signature.canvasKind);
     document.append(signature.canvasId);
     document.append(nullIfEmpty(signature.episodeId));
+    // Invalidate seeds created before distinct canvas titles were persisted.
+    document.append(QStringLiteral("canvas-title-v1"));
     document.append(versionRows);
 
     const auto bytes = QJsonDocument(document).toJson(QJsonDocument::Compact);
     signature.contentFingerprint = sha256HexBytes(bytes);
+    // Reuse source identities already sampled above. Only the display alias
+    // may differ when retaining the active graph after a host rename.
+    QJsonArray graphRows;
+    for (const auto& row:rows) {
+        auto payload=row.payload;
+        payload.replace(2,QJsonValue::Null);
+        graphRows.append(payload);
+    }
+    document.replace(document.size()-1,graphRows);
+    signature.graphFingerprint=sha256HexBytes(QJsonDocument(document).toJson(QJsonDocument::Compact));
     return signature;
 }
 

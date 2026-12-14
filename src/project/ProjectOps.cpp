@@ -1,6 +1,7 @@
 ﻿#include "ProjectStore.h"
 #include "media/MediaProbe.h"
 #include "Schema.h"
+#include "SearchNormalize.h"
 #include "Sha256.h"
 #include "common/PathUtf8.h"
 #include "Sqlite.h"
@@ -369,6 +370,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                                  const std::unordered_map<std::string, LiveMediaBinding>* liveMedia, CanvasImportResult* result) {
     validateCanvas(snapshot, liveMedia != nullptr);
     const bool mixed=snapshot.value("schemaVersion",1)==2;
+    const auto hostProject=snapshot.value("projectId",std::string{});
     CanvasImportResult stats;
     std::unordered_set<Id> protectedNodes;
     if (mixed) for (const auto& row:snapshot.at("unavailable")) {
@@ -399,6 +401,14 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         if (rec.assetVersionId.empty()) continue;
         if (item.contains("sourceNodeId")) rec.sourceNodeId = item["sourceNodeId"].get<std::string>();
         rec.alias = item.value("alias", rec.assetVersionId);
+        if (rec.sourceNodeId) {
+            // The V1 contract only carries videos. Never expose a version key as a title.
+            const auto begin=rec.alias.find_first_not_of(" \t\r\n");
+            if (begin==std::string::npos || rec.alias==rec.assetVersionId) {
+                const auto type=item.value("mediaKind",std::string{"video"});
+                rec.alias=type=="image" ? "图片" : type=="audio" ? "音频" : "视频";
+            } else rec.alias=rec.alias.substr(begin,rec.alias.find_last_not_of(" \t\r\n")-begin+1);
+        }
         rec.isCurrent = item.value("isCurrent", false);
         rec.shotIndex = item.contains("shotIndex") ? std::optional<int>(item["shotIndex"].get<int>()) : std::nullopt;
         if (item.contains("episodeId") && item["episodeId"].is_string()) rec.episodeId = item["episodeId"].get<std::string>();
@@ -436,6 +446,19 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 continue;
             }
             const auto path=montaduo::pathFromUtf8(*rec.originalPath);
+            rec.sha256=sha256File(path);
+            if (rec.sha256->empty() || (liveMedia && *rec.sha256!=liveMedia->at(rec.assetVersionId).sha256)) {
+                stats.issue(rec.assetVersionId,type,"source_changed");
+                if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
+                continue;
+            }
+            // A title-only replay has the same verified bytes and kind. Scope and
+            // version conflicts are still checked inside the write transaction.
+            const auto known=getAsset(rec.assetVersionId);
+            if (known && known->sourceNodeId==rec.sourceNodeId && known->kind==rec.kind && known->sha256==rec.sha256) {
+                records.push_back(std::move(rec));
+                continue;
+            }
 #ifdef MONTADUO_MEDIA_PROBE
             const auto info = media::probeLocal(path);
             const bool picture = info.still, audio = info.audio && !info.video, video = info.video;
@@ -453,12 +476,6 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
 #endif
             if (!readable || !(picture || audio || video) || picture!=(type=="image") || audio!=(type=="audio")) {
                 stats.issue(rec.assetVersionId,type,!(picture||audio||video) ? "probe_failed" : "media_kind_mismatch");
-                if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
-                continue;
-            }
-            rec.sha256=sha256File(path);
-            if (rec.sha256->empty() || (liveMedia && *rec.sha256!=liveMedia->at(rec.assetVersionId).sha256)) {
-                stats.issue(rec.assetVersionId,type,"source_changed");
                 if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
                 continue;
             }
@@ -487,12 +504,17 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         for (const auto& r:records) {
             previousRows.push_back(getAssetUnlocked(r.assetVersionId));
             const auto& old=previousRows.back();
-            if (mixed) {
-                auto owner=prepare(db_.get(),"SELECT 1 FROM source_node WHERE source_node_id=? AND NOT (source_kind IS ? AND canvas_id IS ? AND episode_id IS ?)");
-                bindText(owner.get(),1,*r.sourceNodeId);bindText(owner.get(),2,r.canvasKind);
+            if (old && old->sourceNodeId!=r.sourceNodeId) throw std::runtime_error("canvas_scope_conflict");
+            if (r.sourceNodeId) {
+                auto owner=prepare(db_.get(),"SELECT 1 FROM source_node WHERE source_node_id=? AND NOT "
+                    "(source_kind IS ? AND canvas_id IS ? AND episode_id IS ? AND (host_project_id IS NULL OR host_project_id=?))");
+                bindText(owner.get(),1,*r.sourceNodeId);
+                bindText(owner.get(),2,r.canvasKind.empty() ? "local" : r.canvasKind);
                 bindTextOrNull(owner.get(),3,r.canvasId);bindTextOrNull(owner.get(),4,r.episodeId);
-                if (sqlite3_step(owner.get())==SQLITE_ROW || (old && old->sourceNodeId!=r.sourceNodeId))
-                    throw std::runtime_error("canvas_scope_conflict");
+                bindText(owner.get(),5,hostProject);
+                const auto rc=sqlite3_step(owner.get());
+                check(rc,db_.get(),"check canvas scope");
+                if (rc==SQLITE_ROW) throw std::runtime_error("canvas_scope_conflict");
             }
             if (old && (mixed || old->kind) &&
                     ((!mixed && old->kind!=MediaKind::Video) || (mixed && ((old->kind && old->kind!=r.kind) || old->sha256!=r.sha256)))) {
@@ -505,8 +527,23 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
             auto& record = records[i];
             const auto& previous = previousRows[i];
             if (skip.count(record.assetVersionId)) {record.isCurrent=false;continue;}
-            if (record.sourceNodeId && protectedNodes.count(*record.sourceNodeId))
+            if (partial || (record.sourceNodeId && protectedNodes.count(*record.sourceNodeId)))
                 record.isCurrent=previous && previous->isCurrent;
+            // Capture the host title before preserving the editable alias. Current wins over history.
+            if (!partial && record.sourceNodeId && !protectedNodes.count(*record.sourceNodeId)) {
+                auto title=prepare(db_.get(),"INSERT INTO canvas_title(node_id,title,normalized) VALUES(?,?,?) "
+                    "ON CONFLICT(node_id) DO UPDATE SET title=excluded.title,normalized=excluded.normalized "
+                    "WHERE ? AND title<>excluded.title");
+                bindText(title.get(),1,*record.sourceNodeId);
+                bindText(title.get(),2,record.alias);
+                bindText(title.get(),3,normalizeText(record.alias));
+                bindInt64(title.get(),4,record.isCurrent);
+                check(sqlite3_step(title.get()),db_.get(),"sync canvas title");
+                auto origin=prepare(db_.get(),"INSERT OR IGNORE INTO canvas_import_alias(version_id,original) VALUES(?,?)");
+                bindText(origin.get(),1,record.assetVersionId);
+                bindText(origin.get(),2,record.alias);
+                check(sqlite3_step(origin.get()),db_.get(),"remember imported alias");
+            }
             ++accepted;
             if (previous) {
                 ++stats.unchanged;
@@ -562,6 +599,16 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
             }
             upsertAssetUnlocked(db_.get(), record);
         }
+        if (!hostProject.empty()) {
+            auto claim=prepare(db_.get(),"UPDATE source_node SET host_project_id=? WHERE source_node_id=? AND host_project_id IS NULL");
+            for (const auto& record:records) {
+                if (!record.sourceNodeId || skip.count(record.assetVersionId)) continue;
+                bindText(claim.get(),1,hostProject);
+                bindText(claim.get(),2,*record.sourceNodeId);
+                check(sqlite3_step(claim.get()),db_.get(),"bind canvas project");
+                sqlite3_reset(claim.get());
+            }
+        }
         if (refreshCurrent) {
             std::unordered_set<Id> active;
             for (const auto& record : records) {
@@ -570,12 +617,14 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
             auto current = prepare(db_.get(),
                 "SELECT a.asset_version_id,a.source_node_id,i.kind FROM asset_version a JOIN source_node s ON a.source_node_id=s.source_node_id "
                 "LEFT JOIN asset_media_info i ON i.asset_version_id=a.asset_version_id "
-                "WHERE a.is_current=1 AND s.source_kind=? AND s.canvas_id=? AND s.episode_id IS ?");
+                "WHERE a.is_current=1 AND s.source_kind=? AND s.canvas_id=? AND s.episode_id IS ? "
+                "AND (s.host_project_id IS NULL OR s.host_project_id=?)");
             bindText(current.get(), 1, snapshot.at("canvasKind").get<std::string>());
             bindText(current.get(), 2, snapshot.at("canvasId").get<std::string>());
             if (snapshot.contains("episodeId") && snapshot["episodeId"].is_string())
                 bindText(current.get(), 3, snapshot["episodeId"].get<std::string>());
             else sqlite3_bind_null(current.get(), 3);
+            bindText(current.get(), 4, hostProject);
             std::vector<Id> removed;
             while (sqlite3_step(current.get()) == SQLITE_ROW) {
                 auto id = columnText(current.get(), 0);

@@ -382,6 +382,11 @@ Rectangle {
                 root.panTo(backend.playhead*root.pixelsPerFrame-(root.width-root.nameWidth)*0.2)
         }
         function onTimelineCommand(command) {
+            if (command==="timeline.leftRipple" || command==="timeline.rightRipple") {
+                if (!root.pendingClipEdit && !dragGhost.shown && !rangeDraft.visible)
+                    rangeDraft.present(command,command==="timeline.leftRipple"?"向前波纹剪辑":"向后波纹剪辑")
+                return
+            }
             if (command==="timeline.marker") {marker.showAt(backend.playhead);return}
             if (command==="timeline.follow") {
                 root.autoFollow=!root.autoFollow
@@ -564,6 +569,25 @@ Rectangle {
     Component.onCompleted: reload()
     Component.onDestruction: if (saveZoom.running) backend.setLayoutValue("timelineScale", pixelsPerFrame)
 
+    // Keep one viewport of overscan. Preserve the captured delegate during edge scroll.
+    property bool clipCaptured: false
+    property int heldPage: 0
+    readonly property int pageSize: Math.max(128,Math.floor(body.width/4))
+    readonly property int viewportPage: clipCaptured ? heldPage : Math.floor(scrollX/pageSize)
+    function viewportClips(clips) {
+        if (clips.length<40) return clips
+        const left=(viewportPage-1)*pageSize/pixelsPerFrame
+        const right=((viewportPage+2)*pageSize+body.width)/pixelsPerFrame
+        let first=0, end=clips.length
+        while (first<end) {
+            const m=(first+end)>>>1
+            if (clips[m].timeline.end<=left) first=m+1
+            else end=m
+        }
+        end=first
+        while(end<clips.length && clips[end].timeline.begin<right) ++end
+        return clips.slice(first,end)
+    }
     function rowAt(y) {
         return videoPane.rowAt(y) || audioPane.rowAt(y)
     }
@@ -580,9 +604,28 @@ Rectangle {
         return first && other && (first.clipId === other.clipId
             || (!!first.linkGroupId && first.linkGroupId === other.linkGroupId))
     }
+    readonly property var links: {
+        const index=new Map()
+        for (const t of allTracks) for (const clip of t.clips || []) {
+            if (!clip.linkGroupId) continue
+            if (!index.has(clip.linkGroupId)) index.set(clip.linkGroupId,[])
+            index.get(clip.linkGroupId).push({track:t,clip:clip})
+        }
+        return index
+    }
     function overlaps(track, begin, end, clip) {
-        return track.locked || (track.clips || []).some(other =>
-            !sameGroup(clip, other) && begin < other.timeline.end && end > other.timeline.begin)
+        if (track.locked) return true
+        // Timeline tracks are sorted and non-overlapping. Skip everything left of this drop.
+        const items=track.clips || []
+        let lo=0, hi=items.length
+        while (lo<hi) {
+            const mid=(lo+hi)>>>1
+            if (items[mid].timeline.end<=begin) lo=mid+1
+            else hi=mid
+        }
+        for (let i=lo;i<items.length && items[i].timeline.begin<end;++i)
+            if (!sameGroup(clip,items[i])) return true
+        return false
     }
     function canSnapClip(track, clip, begin, end, edge) {
         if (begin < 0 || begin >= end || overlaps(track, begin, end, clip)) return false
@@ -592,13 +635,14 @@ Rectangle {
             if (clip.sourceStart.pts * tb.num * frameRate / tb.den + delta < -0.5) return false
         }
         if (!clip.linkGroupId) return true
-        return !allTracks.some(otherTrack => (otherTrack.clips || []).some(member => {
+        return !(links.get(clip.linkGroupId)||[]).some(entry => {
+            const otherTrack=entry.track, member=entry.clip
             if (member.clipId === clip.clipId || !sameGroup(clip, member)) return false
             const linkedBegin = member.timeline.begin + delta
             const duration = edge === "move" ? member.timeline.end - member.timeline.begin : end - begin
             return linkedBegin < 0 || overlaps(otherTrack, linkedBegin, linkedBegin + duration, clip)
                 || (otherTrack === track && begin < linkedBegin + duration && end > linkedBegin)
-        }))
+        })
     }
     function snapOffset(positions, clip, valid) {
         snapGuideFrame = -1
@@ -630,40 +674,87 @@ Rectangle {
         snapGuideFrame = best.frame
         return best.delta
     }
-    function previewAsset(x, y, label, duration) {
+    property var queuedAsset: null
+    property var lastAssetPreview: null
+    Timer {
+        interval: 30
+        repeat: true
+        running: !!root.lastAssetPreview && !root.pendingClipEdit
+        onTriggered: {
+            const item=root.lastAssetPreview
+            if (!item) return
+            const point=body.mapFromItem(null,item.position.x,item.position.y)
+            const dx=point.x>=body.width-24?12:point.x>=root.nameWidth && point.x<root.nameWidth+24?-12:0
+            if (dx) {
+                root.panTo(root.scrollX+dx)
+                root.queuedAsset=item
+            }
+        }
+    }
+    function queueAssetDrag(position,label,duration,info) {
+        if (!pendingClipEdit) queuedAsset={position:position,label:label,duration:duration,info:info}
+    }
+    FrameAnimation {
+        running: !!root.queuedAsset
+        onTriggered: {
+            const item=root.queuedAsset
+            if (!item) return
+            root.queuedAsset=null
+            root.lastAssetPreview=item
+            root.previewAssetDrag(item.position,item.label,item.duration,item.info)
+        }
+    }
+    function previewAsset(x, y, label, duration, info) {
         const row = rowAt(y)
         if (pendingClipEdit) return null
         let frame = frameAt(x)
         let allowed = x >= nameWidth && !!row && !row.modelData.locked
+        if (info && allowed) allowed = (row.modelData.kind==="audio")===info.audio
         snapGuideFrame = -1
         const length = Math.max(1, duration || 1)
-        if (allowed) {
-            frame += snapOffset(duration > 0 ? [frame, frame + duration] : [frame], null,
-                delta => frame + delta >= 0 && !overlaps(row.modelData, frame + delta, frame + delta + length, null))
-            allowed = !overlaps(row.modelData, frame, frame + length, null)
+        const paired=info && info.linked
+        const explicit=paired ? audioTracks.filter(track=>track.target) : []
+        function partner(start) {
+            return (explicit.length?explicit:audioTracks).find(t=>!overlaps(t,start,start+length,null))
         }
+        function fits(start) {
+            return start>=0 && !overlaps(row.modelData,start,start+length,null) && (!paired || !!partner(start))
+        }
+        if (allowed) {
+            if (!info || !info.noSnap) frame += snapOffset(duration > 0 ? [frame, frame + duration] : [frame], null,delta=>fits(frame+delta))
+            allowed = fits(frame)
+        }
+        const audio=allowed && paired ? partner(frame) : null
+        const second=audio ? audioPane.trackItem(audio.trackId) : null
         showGhost(row, frame, duration > 0 ? Math.max(4, duration * pixelsPerFrame) : 100, label, allowed)
-        return allowed ? {frame: frame, trackId: row.modelData.trackId} : null
+        audioGhost.shown=!!second
+        if (second) {
+            audioGhost.y=second.mapToItem(body,0,0).y
+            audioGhost.height=second.height-2
+        }
+        return allowed ? {frame: frame, trackId: row.modelData.trackId,partner:audio?audio.trackId:""} : null
     }
-    function previewAssetDrag(scenePosition, alias, duration) {
+    function previewAssetDrag(scenePosition, alias, duration, info) {
         const point = body.mapFromItem(null, scenePosition.x, scenePosition.y)
         if (point.x < 0 || point.y < 0 || point.x >= body.width || point.y >= body.height) {
             cancelAssetDrag()
             return null
         }
-        return previewAsset(point.x, point.y, alias, duration)
+        return previewAsset(point.x, point.y, alias, duration,info)
     }
-    function finishAssetDrag(scenePosition, assetId, alias, duration) {
-        const target = previewAssetDrag(scenePosition, alias, duration)
-        cancelAssetDrag()
-        if (target) Qt.callLater(function() {
-            if (backend.dropOnTimeline(assetId, target.frame, target.trackId)) backend.activateMonitor("program")
-        })
+    function finishAssetDrag(scenePosition, assetId, alias, duration,info) {
+        lastAssetPreview=queuedAsset=null
+        const target = previewAssetDrag(scenePosition, alias, duration,info)
+        if (!target || !info) {cancelAssetDrag();return}
+        dropFeedbackPresented=false
+        pendingClipEdit={edge:"asset",asset:assetId,token:info.token||"",begin:target.frame,trackId:target.trackId,
+            paired:target.partner,projectId:info.projectId??backend.projectId,revision:info.revision??backend.revision}
     }
     function cancelAssetDrag() {
+        lastAssetPreview=queuedAsset=null
         if (pendingClipEdit) return
         snapGuideFrame = -1
-        dragGhost.shown = false
+        dragGhost.shown = audioGhost.shown = false
     }
 
     FrameAnimation {
@@ -673,15 +764,24 @@ Rectangle {
                 root.dropFeedbackPresented = true
                 return
             }
-            const edit = root.pendingClipEdit
-            if (edit.projectId === backend.projectId && edit.revision === backend.revision) {
+            root.flushPendingEdit()
+        }
+    }
+    function flushPendingEdit() {
+        if (!pendingClipEdit) return
+        const edit = root.pendingClipEdit
+        if (edit.projectId === backend.projectId && edit.revision === backend.revision) {
+            if (edit.edge==="asset") {
+                if (edit.token) backend.dropSource(edit.token,edit.begin,edit.trackId,edit.paired)
+                else if (backend.dropOnTimeline(edit.asset,edit.begin,edit.trackId)) backend.activateMonitor("program")
+            } else {
                 if (backend.selectedClipId !== edit.clipId) backend.selectClip(edit.clipId)
                 if (edit.edge === "move") backend.moveSelected(edit.begin, edit.trackId)
                 else backend.trimSelected(edit.begin, edit.end)
             }
-            root.pendingClipEdit = null
-            root.cancelAssetDrag()
         }
+        root.pendingClipEdit = null
+        root.cancelAssetDrag()
     }
 
     function previewClip(control, mouse, edge) {
@@ -696,7 +796,7 @@ Rectangle {
         const origin = control.originRow
         const row = edge === "move" ? rowAt(point.y) : origin
         const track = row ? row.modelData : null
-        const allowed = point.x >= nameWidth && !!track && !track.locked && track.kind === origin.modelData.kind
+        let allowed = point.x >= nameWidth && !!track && !track.locked && track.kind === origin.modelData.kind
         snapGuideFrame = -1
         if (allowed && !(mouse.modifiers & Qt.AltModifier)) {
             const positions = edge === "move" ? [begin, end] : [edge === "in" ? begin : end]
@@ -706,6 +806,7 @@ Rectangle {
             if (edge !== "out") begin += adjustment
             if (edge !== "in") end += adjustment
         }
+        if (allowed && backend.selectedClips.length<=1) allowed=canSnapClip(track,clip,begin,end,edge)
         showGhost(row, begin, Math.max(4, (end - begin) * pixelsPerFrame), control.dragLabel, allowed)
         return {begin: begin, end: end, track: track, allowed: allowed}
     }
@@ -718,12 +819,32 @@ Rectangle {
         property int pressFrame
         property point pressPoint
         property bool hasMoved: false
+        property string ownerId
+        property int pressRevision
+        property bool updated: false
+        property bool canceledDrag: false
+        function abortMove() {
+            root.clipCaptured=false
+            canceledDrag=true
+            updated=false
+            root.cancelAssetDrag()
+        }
+        Shortcut {sequence:"Esc";enabled:gesture.pressed && gesture.hasMoved;onActivated:gesture.abortMove()}
+        FrameAnimation {
+            running:gesture.pressed && gesture.updated
+            onTriggered:{
+                if (!gesture.updated || gesture.canceledDrag) return
+                gesture.updated=false
+                const p=gesture.mapFromItem(body,gesture.dragPoint.x,gesture.dragPoint.y)
+                root.previewClip(gesture,{x:p.x,y:p.y,modifiers:gesture.dragModifiers},gesture.edge)
+            }
+        }
         property point dragPoint
         property int dragModifiers
         Timer {
             interval: 30
             repeat: true
-            running: gesture.pressed && gesture.hasMoved
+            running: gesture.pressed && gesture.hasMoved && !gesture.canceledDrag
             onTriggered: {
                 const dx=gesture.dragPoint.x
                 const delta=dx<body.width-24 ? (dx<root.nameWidth+24 ? -12 : 0) : 12
@@ -744,9 +865,15 @@ Rectangle {
                 return
             }
             pressPoint = mapToItem(body, mouse.x, mouse.y)
+            root.heldPage=root.viewportPage
+            root.clipCaptured=true
+            ownerId=backend.projectId
+            pressRevision=backend.revision
+            canceledDrag=false
+            updated=false
             pressFrame = root.frameAt(pressPoint.x)
             hasMoved = false
-            dragLabel = backend.assetAlias(gestureClip.assetVersionId)
+            dragLabel = backend.assetDisplayName(gestureClip.assetVersionId)
             if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier) || !backend.selectedClips.includes(gestureClip.clipId))
                 backend.chooseClip(gestureClip.clipId, !!(mouse.modifiers & Qt.ControlModifier), !!(mouse.modifiers & Qt.ShiftModifier))
             else if (backend.selectedClipId !== gestureClip.clipId)
@@ -759,9 +886,12 @@ Rectangle {
             hasMoved = hasMoved || Math.abs(point.x - pressPoint.x) >= 4 || Math.abs(point.y - pressPoint.y) >= 4
             dragPoint=point
             dragModifiers=mouse.modifiers
-            if (hasMoved) root.previewClip(gesture, mouse, edge)
+            if (hasMoved && !canceledDrag) updated=true
         }
         onReleased: function(mouse) {
+            Qt.callLater(function(){root.clipCaptured=false})
+            updated=false
+            if (canceledDrag || ownerId!==backend.projectId || pressRevision!==backend.revision) {abortMove();return}
             if (!hasMoved) {
                 if (!(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)))
                     backend.chooseClip(gestureClip.clipId,false,false)
@@ -777,7 +907,13 @@ Rectangle {
             root.pendingClipEdit = {clipId: gestureClip.clipId, begin: target.begin, end: target.end,
                 trackId: target.track.trackId, edge: edge, projectId: backend.projectId, revision: backend.revision}
         }
-        onCanceled: root.cancelAssetDrag()
+        onCanceled: abortMove()
+        Connections {
+            target:gesture.Window.window
+            function onActiveChanged() {
+                if (gesture.pressed && !gesture.Window.window.active) gesture.abortMove()
+            }
+        }
     }
 
 
@@ -797,6 +933,10 @@ Rectangle {
             if (video) contentY = maxY
             else panTo(contentY)
         }
+        function trackItem(id) {
+            for (const row of rows.children) if (row.modelData && row.modelData.trackId===id) return row
+            return null
+        }
         function rowAt(bodyY) {
             const position = mapFromItem(body, 0, bodyY)
             if (position.y < 0 || position.y >= height) return null
@@ -809,10 +949,24 @@ Rectangle {
             width: pane.width
             y: pane.video ? Math.max(0, pane.height - height) : 0
             Repeater {
-                model: pane.tracks
+                model: pane.tracks.length
                 delegate: Rectangle {
                     id: trackRow
-                    required property var modelData
+                    required property int index
+                    // Do not invalidate media previews on unchanged tracks.
+                    property var modelData: ({trackId:"",clips:[]})
+                    property string trackJson: ""
+                    readonly property var incoming: pane.tracks[index]
+                    function updateTrack() {
+                        if (!incoming) return
+                        const json=JSON.stringify(incoming)
+                        if (trackJson!==json) {
+                            trackJson=json
+                            modelData=incoming
+                        }
+                    }
+                    onIncomingChanged: updateTrack()
+                    Component.onCompleted: updateTrack()
                     objectName: "timelineTrack." + modelData.trackId
                     width: rows.width
                     height: root.trackHeights[modelData.trackId] ?? 46
@@ -885,12 +1039,14 @@ Rectangle {
                             width: parent.width + root.scrollX
                             height: parent.height
                             Repeater {
-                                model: trackRow.modelData.clips || []
+                                id: visibleClips
+                                readonly property var items: root.viewportClips(trackRow.modelData.clips || [])
+                                model: items.length
                                 delegate: Rectangle {
                                     id: clipRect
                                     objectName: "timelineClip." + clipData.clipId
-                                    required property var modelData
-                                    readonly property var clipData: modelData
+                                    required property int index
+                                    readonly property var clipData: visibleClips.items[index] || {clipId:"",timeline:{begin:0,end:0},audio:{}}
                                     x: clipRect.clipData.timeline.begin * root.pixelsPerFrame
                                     y: 3
                                     width: Math.max(8, (clipRect.clipData.timeline.end - clipRect.clipData.timeline.begin) * root.pixelsPerFrame)
@@ -909,7 +1065,17 @@ Rectangle {
                                         fillMode: Image.Stretch
                                         asynchronous: true
                                         cache: false
-                                        source: backend.clipPreviewUrl(clipRect.clipData.clipId, clipRect.previewWidth, 42)
+                                        property int refreshStrip: 0
+                                        source: {
+                                            const generation=refreshStrip
+                                            return backend.clipPreviewUrl(clipRect.clipData.clipId, clipRect.previewWidth, 42, true)
+                                        }
+                                        Connections {
+                                            target: backend
+                                            function onStripReady(id) {
+                                                if (id===clipRect.clipData.clipId) ++clipPreview.refreshStrip
+                                            }
+                                        }
                                     }
                                     Rectangle {
                                         anchors.centerIn: parent
@@ -923,7 +1089,10 @@ Rectangle {
                                             anchors.fill: parent
                                             anchors.margins: 1
                                             horizontalAlignment: Text.AlignHCenter
-                                            text: String((clipRect.clipData.assetVersionId ? backend.assetAlias(clipRect.clipData.assetVersionId) : "") || clipRect.clipData.clipId || "")
+                                            text: {
+                                                void backend.labelRevision
+                                                return backend.assetDisplayName(clipRect.clipData.assetVersionId || "") || clipRect.clipData.clipId || ""
+                                            }
                                             color: clipRect.selected ? backend.displaySkin.clipSelectedText
                                                                        : (clipRect.audioClip ? backend.displaySkin.clipAudioText : backend.displaySkin.clipVideoText)
                                             font.pixelSize: 9
@@ -1136,6 +1305,8 @@ Rectangle {
                                     MenuItem {text:"下一标记   PgDown";onTriggered:backend.invokeAction("edit.timeline.nextMark")}
                                     MenuItem { text: "滚动修剪 −1   Shift+Left"; onTriggered: backend.invokeAction("edit.rollBack") }
                                     MenuItem { text: "滚动修剪 +1   Shift+Right"; onTriggered: backend.invokeAction("edit.rollForward") }
+                                    MenuItem { text: "向前波纹剪辑   Ctrl+Shift+["; onTriggered: backend.invokeAction("edit.timeline.leftRipple") }
+                                    MenuItem { text: "向后波纹剪辑   Ctrl+Shift+]"; onTriggered: backend.invokeAction("edit.timeline.rightRipple") }
                                     MenuItem { text: "波纹修剪 −1   Ctrl+Shift+Left"; onTriggered: backend.invokeAction("edit.rippleBack") }
                                     MenuItem { text: "波纹修剪 +1   Ctrl+Shift+Right"; onTriggered: backend.invokeAction("edit.rippleForward") }
                                     MenuItem { text: "上一剪点   Up"; onTriggered: backend.invokeAction("edit.timeline.previous") }
@@ -1267,6 +1438,14 @@ Rectangle {
                 color: backend.displaySkin.accentInk
             }
 
+            MdDragGhost {
+                id: audioGhost
+                objectName: "pairedAudioDrop"
+                x: dragGhost.x
+                width: dragGhost.width
+                label: dragGhost.label
+                z: 1
+            }
             MdDragGhost {
                 id: dragGhost
                 objectName: "timelineDragGhost"

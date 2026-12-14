@@ -1,4 +1,5 @@
 #include "domain/CommandApply.h"
+#include "domain/PlayheadRipple.h"
 #include "project/ProjectStore.h"
 #include "project/SearchNormalize.h"
 #include "application/MusicBudget.h"
@@ -61,9 +62,112 @@ int main() {
             CHECK(extracted.ok && findClip(extracted.sequence,"cut-a")->sourceStart.pts==60);
             CHECK(findClip(extracted.sequence,"cut-v")->timeline.end==72);
             CHECK(!applyCommand(pair,SpliceRange{{24,48},{"V1"},"partial"},0).ok);
+            pair.markers={{0,"a"},{23,"b"},{24,"c"},{49,"d"}};
+            pair.captions={{0,18,"gone"},{18,52,"keep"},{50,60,"tail"}};
+            pair.audioTracks.front().clips[0].audio.fadeInFrames=6;
+            CHECK(planRipple(pair,0,true,{},"head").ops.empty());
+            auto plan=planRipple(pair,24,true,{},"head");
+            CHECK(plan.confirm && plan.markers==4 && plan.captions==3);
+            auto head=applyBatch(pair,plan.ops);
+            CHECK(head.ok && findClip(head.sequence,"a")->audio.fadeInFrames==0);
+            CHECK(findClip(head.sequence,"v")->sourceStart.pts==36 && findClip(head.sequence,"v")->timeline.end==72);
+            CHECK(head.sequence.markers.size()==2 && head.sequence.markers.front().name=="c" && head.sequence.markers[1].frame==25);
+            CHECK(head.sequence.captions.size()==2 && head.sequence.captions.front().begin==0 && head.sequence.captions.back().begin==26);
+            auto tail=applyBatch(pair,planRipple(pair,24,false,{},"tail").ops);
+            CHECK(tail.ok && findClip(tail.sequence,"v")->sourceEnd.pts==36 && findClip(tail.sequence,"a")->timeline.end==24);
             pair.audioTracks.front().locked=true;
+            CHECK(planRipple(pair,24,true,{},"head").ops.empty());
             auto refused=applyCommand(pair,shift,0);
             CHECK(!refused.ok && refused.sequence.videoTracks==pair.videoTracks && refused.changes.empty());
+        }
+        {
+            auto v=insert("derived","V1",100,180), a=insert("voice","A1",100,180);
+            v.sourceStart.pts=a.sourceStart.pts=7;
+            v.sourceEnd.pts=a.sourceEnd.pts=87;
+            v.linkGroupId=a.linkGroupId="sync";
+            auto pair=applyBatch(seq,{v,a}).sequence;
+            CHECK(planRipple(pair,99,true,{},"p").ops.empty());
+            CHECK(planRipple(pair,100,false,{},"p").ops.empty());
+            CHECK(planRipple(pair,180,true,{},"p").ops.empty());
+            for (const auto p:{101,132,179}) for (bool left:{true,false}) {
+                auto plan=planRipple(pair,p,left,{},"p");
+                CHECK(!plan.confirm && !plan.ops.empty());
+                auto out=applyBatch(pair,plan.ops);
+                CHECK(out.ok);
+                for (const auto id:{"derived","voice"}) {
+                    const auto* c=findClip(out.sequence,id);
+                    CHECK(c && c->timeline.begin==100 && c->timeline.end==(left?280-p:p));
+                    CHECK(c->sourceStart.pts==(left?p-93:7) && c->sourceEnd.pts==(left?87:p-93));
+                }
+            }
+            // A linked peer can be entirely outside the cut and still lose sync.
+            auto moved=pair;
+            findClip(moved,"voice")->timeline={200,280};
+            moved.audioTracks[0].name="VO";
+            CHECK(planRipple(moved,132,true,{},"p").error.find("VO")!=std::string::npos);
+            auto free=applyCommand(moved,UnlinkClip{"voice"},0).sequence;
+            free.audioTracks[0].locked=true;
+            CHECK(planRipple(free,132,true,{},"p").ops.empty());
+            free.audioTracks[0].locked=false;
+            auto shifted=applyBatch(free,planRipple(free,132,true,{},"p").ops);
+            CHECK(shifted.ok && findClip(shifted.sequence,"voice")->timeline.begin==168);
+            findClip(free,"derived")->groupId=findClip(free,"voice")->groupId="scene";
+            CHECK(planRipple(free,132,true,{},"p").ops.empty());
+
+            auto mixed=applyCommand(pair,UnlinkClip{"voice"},0).sequence;
+            CHECK(planRipple(mixed,132,true,{},"p").ops.empty());
+            mixed.videoTracks[0].target=true;
+            auto* voice=findClip(mixed,"voice");
+            voice->timeline={90,190};
+            voice->sourceEnd.pts=107;
+            voice->audio.fadeInFrames=voice->audio.fadeOutFrames=70;
+            voice->transform.fadeIn=voice->transform.fadeOut=60;
+            voice->transform.keys={{7,1},{107,2}};
+            voice->groupId="scene";
+            mixed.captions={{90,100,"before"},{90,140,"span"},{101,132,"gone"},{132,150,"next"}};
+            mixed.markers={{99,"before"},{100,"gone"},{132,"keep"},{164,"later"}};
+            auto plan=planRipple(mixed,132,true,{},"p");
+            CHECK(plan.confirm && plan.captions==3 && plan.markers==3);
+            auto out=applyBatch(mixed,plan.ops);
+            CHECK(out.ok && out.newClipIds.size()==1);
+            auto* l=findClip(out.sequence,"voice");
+            auto* r=findClip(out.sequence,"p-voice");
+            CHECK(l && r && l->sourceEnd.pts==17 && r->sourceStart.pts==49);
+            CHECK(l->groupId=="scene" && r->groupId=="p-scene");
+            CHECK(l->audio.fadeInFrames==10 && l->audio.fadeOutFrames==0);
+            CHECK(r->audio.fadeInFrames==0 && r->audio.fadeOutFrames==58);
+            CHECK(l->transform.fadeIn==10 && l->transform.fadeOut==0);
+            CHECK(r->transform.fadeIn==0 && r->transform.fadeOut==58);
+            CHECK(r->transform.keys==voice->transform.keys && l->transform.keys==voice->transform.keys);
+            const auto& cues=out.sequence.captions;
+            CHECK(cues.size()==3 && cues[0].end==100 && cues[1].begin==90 && cues[1].end==108);
+            CHECK(cues[2].begin==100 && cues[2].end==118);
+            const auto& marks=out.sequence.markers;
+            CHECK(marks.size()==3 && marks[0].frame==99 && marks[1].name=="keep" && marks[1].frame==100);
+            CHECK(marks[2].name=="later" && marks[2].frame==132);
+            CHECK(planRipple(mixed,99,true,{},"p").ops.empty());
+            auto preferred=planRipple(mixed,132,true,{"voice"},"p");
+            CHECK(!preferred.ops.empty() && std::get<SpliceRange>(preferred.ops.front()).timeline.begin==90);
+            findClip(mixed,"derived")->groupId="p-scene";
+            CHECK(planRipple(mixed,132,true,{},"p").ops.empty());
+        }
+        {
+            auto samples=demoSequence();
+            samples.frameRate={30000,1001};
+            auto a=insert("bed","A1",0,100);
+            a.sourceStart={0,{1,48000}};
+            a.sourceEnd={160160,{1,48000}};
+            samples=applyBatch(samples,{a}).sequence;
+            for (int n=1;n<=50;++n) {
+                auto plan=planRipple(samples,1,true,{},"sample");
+                CHECK(!plan.ops.empty());
+                auto out=applyBatch(samples,plan.ops);
+                CHECK(out.ok);
+                samples=std::move(out.sequence);
+                const auto* bed=findClip(samples,"bed");
+                CHECK(bed && bed->sourceStart.pts==(8008*n+2)/5 && bed->sourceEnd.pts==160160);
+                CHECK(bed->timeline.duration()==100-n);
+            }
         }
         auto r1 = applyCommand(seq, insert("clip-7", "V1", 192, 288), 0);
         CHECK(r1.ok);
@@ -155,6 +259,19 @@ int main() {
             CHECK(l && rgt);
             CHECK((l->timeline == HalfOpenRange{192, 240}));
             CHECK((rgt->timeline == HalfOpenRange{240, 288}));
+            auto ripple=splitBatch;
+            ripple.requestId="roughcut-07-ripple";
+            ripple.expectedRevision=2;
+            ripple.operations=planRipple(loaded,212,true,{"clip-7"},"join").ops;
+            CHECK(!ripple.operations.empty() && reopened.preview(ripple).ok && reopened.currentRevision()==2);
+            const auto edited=reopened.commit(ripple);
+            CHECK(edited.ok);
+            const auto undone=reopened.undo(edited.undoToken,"undo-join");
+            CHECK(undone.ok && reopened.loadSequence("seq-1").videoTracks==loaded.videoTracks);
+            CHECK(reopened.redo(undone.undoToken,"redo-join").ok);
+            auto restored=project::ProjectStore::open(dir).loadSequence("seq-1");
+            CHECK(restored.videoTracks==applyBatch(loaded,ripple.operations).sequence.videoTracks);
+            CHECK(findClip(restored,"clip-7b")->timeline.begin==220);
         }
         std::filesystem::remove_all(dir, ec);
 

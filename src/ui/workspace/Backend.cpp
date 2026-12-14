@@ -1,4 +1,7 @@
 #include "Backend.h"
+#include "media/AudioEnvelope.h"
+#include <QThreadPool>
+#include "domain/PlayheadRipple.h"
 #include <QtEndian>
 #include "CaptionAsr.h"
 #include "CanvasSyncCache.h"
@@ -196,19 +199,43 @@ QString Backend::formatSummary() const {
 }
 int Backend::revision() const { return session_ ? static_cast<int>(session_->store().currentRevision()) : -1; }
 
+const montaduo::Sequence& Backend::viewSequence() const {
+    auto& store=session_->store();
+    const auto revision=store.currentRevision();
+    if (stripRevision_!=revision) {
+        stripClips_.clear();
+        stripSequence_=store.loadSequence(store.sequenceIds().front());
+        for (const auto* lanes:{&stripSequence_.videoTracks,&stripSequence_.audioTracks})
+            for (const auto& lane:*lanes) for (const auto& entry:lane.clips)
+                stripClips_.emplace(entry.clipId,&entry);
+        stripRevision_=revision;
+        viewJson_.clear();
+    }
+    return stripSequence_;
+}
+
+QSize Backend::sequenceSize() const {
+    if (!session_ || session_->store().sequenceIds().empty()) return {1920,1080};
+    const auto& seq=viewSequence();
+    return {seq.width,seq.height};
+}
+
 QString Backend::sequenceJson() const {
     if (!session_) return QStringLiteral("{}");
     const auto ids = session_->store().sequenceIds();
     if (ids.empty()) return QStringLiteral("{}");
-    return QString::fromStdString(montaduo::toJson(session_->store().loadSequence(ids.front())).dump());
+    const auto& seq=viewSequence();
+    if (viewJson_.isEmpty()) viewJson_=QString::fromStdString(montaduo::toJson(seq).dump());
+    return viewJson_;
 }
 
 QString Backend::selectedClipJson() const {
     if (!session_ || selectedClipId_.isEmpty()) return QStringLiteral("{}");
     const auto ids = session_->store().sequenceIds();
     if (ids.empty()) return QStringLiteral("{}");
-    const auto seq = session_->store().loadSequence(ids.front());
-    const auto* clip = montaduo::findClip(seq, selectedClipId_.toStdString());
+    viewSequence();
+    const auto entry=stripClips_.find(selectedClipId_.toStdString());
+    const auto* clip=entry==stripClips_.end()?nullptr:entry->second;
     if (!clip) return QStringLiteral("{}");
     return QString::fromStdString(montaduo::toJson(*clip).dump());
 }
@@ -302,7 +329,7 @@ void Backend::rebuildEngine(bool deferProgram) {
         emit framesChanged();
         return;
     }
-    auto seq = store.loadSequence(ids.front());
+    auto seq = viewSequence();
     montaduo::media::MediaInputs map;
     auto add = [&](const montaduo::Track& track) {
         for (const auto& clip : track.clips) {
@@ -514,7 +541,14 @@ void Backend::pullFrames(bool playback) {
     }
     if (!playback || (activeMonitor_ == "source" && selectedMediaKind()!="audio")) {
     if (selectedMediaKind()=="audio") {
-        sourceFrame_=QImage(QUrl(assetThumbUrl(selectedAssetId_)).toLocalFile());
+        if (audioDemand_!=selectedAssetId_) {
+            requestThumb(audioDemand_,false);
+            audioDemand_=selectedAssetId_;
+            requestThumb(audioDemand_,true);
+        }
+        const auto audio=session_->store().getAsset(selectedAssetId_.toStdString());
+        const auto url=audio?cachedThumbUrl(*audio):QString{};
+        sourceFrame_=url.isEmpty()?QImage{}:QImage(QUrl(url).toLocalFile());
     } else if (auto proxy=proxyFrame(proxyFile_,sourcePlayhead_); !proxy.isNull()) {
         sourceFrame_=proxy;
     } else if (!sourceMedia_.empty() && media_->getMediaFrameRgb(sourceMedia_, sourcePlayhead_, w, h, rgb, 0, 0, sourceRate_)) {
@@ -563,6 +597,11 @@ static bool isCanvasProjectId(const QString& id) {
 }
 
 void Backend::activateProject(std::shared_ptr<montaduo::application::Session> next) {
+    invalidateNames();
+    stripRevision_=-1;
+    stripClips_.clear();
+    requestThumb(audioDemand_,false);
+    audioDemand_.clear();
     cancelRecognition();
     endVoice(false);
     priorVoice_.clear();
@@ -690,6 +729,7 @@ bool Backend::undo() {
         refresh(projectWriteFailure(e));
         return false;
     }
+    invalidateNames();
     refresh(result.ok ? QStringLiteral("已撤销") : QStringLiteral("没有可撤销的操作"));
     if (result.ok) rebuildEngine();
     return result.ok;
@@ -704,6 +744,7 @@ bool Backend::redo() {
         refresh(projectWriteFailure(e));
         return false;
     }
+    invalidateNames();
     refresh(result.ok ? QStringLiteral("已重做") : QStringLiteral("没有可重做的操作"));
     if (result.ok) rebuildEngine();
     return result.ok;
@@ -1312,6 +1353,8 @@ void Backend::proxyAction(const QString& action) {
 void Backend::selectAsset(const QString& assetVersionId) {
     if (playing_) pause();
     if (selectedAssetId_ != assetVersionId) {
+        requestThumb(audioDemand_,false);
+        audioDemand_.clear();
         clearProxySelection();
         sourcePlayhead_ = sourceLength_ = markIn_ = markOut_ = 0;
         emit sourcePlayheadChanged();
@@ -1496,6 +1539,7 @@ bool Backend::commitOps(std::vector<montaduo::Command> ops, const QString& label
     batch.sequenceId = before.sequenceId;
     batch.expectedRevision = before.revision;
     batch.operations = std::move(ops);
+    QElapsedTimer traceTimer; traceTimer.start();
     montaduo::CommitResult result;
     try {
         result = store.commit(batch);
@@ -1503,10 +1547,13 @@ bool Backend::commitOps(std::vector<montaduo::Command> ops, const QString& label
         refresh(projectWriteFailure(e));
         return false;
     }
+    const auto dbMs=traceTimer.restart();
     if (result.ok && finishingTimelineGesture) rebuildEngine(true);
+    const auto engineMs=traceTimer.restart();
     refresh(result.ok ? (label + " revision " + QString::number(result.newRevision))
                       : QString::fromStdString(result.error ? result.error->message : "edit failed"));
     if (result.ok && !finishingTimelineGesture) rebuildEngine();
+    if (qEnvironmentVariableIsSet("MONTADUO_PROFILE_GESTURE")) qWarning()<<"gesture-ms"<<label<<dbMs<<engineMs<<traceTimer.elapsed();
     return result.ok;
 }
 
@@ -1835,18 +1882,31 @@ bool Backend::moveSelected(int toBegin, const QString& toTrackId) {
     for (const auto& c : linkGroupCopies(seq, *target)) {
         const auto destTrack = (c.clipId == target->clipId) ? trackId : c.trackId;
         const auto destBegin = c.timeline.begin + delta;
-        ops.emplace_back(montaduo::MoveClip{c.clipId, destTrack, destBegin < 0 ? 0 : destBegin});
+        if (destBegin<0) {refresh(QStringLiteral("链接片段不能移到时间线之前"));return false;}
+        ops.emplace_back(montaduo::MoveClip{c.clipId, destTrack, destBegin});
     }
     return commitOps(std::move(ops), "Move", &seq);
 }
 
 QVariantMap Backend::previewRangeEdit(const QString& action) {
     cancelRangeEdit();
-    if (!session_ || (action!="push" && action!="extract" && action!="gap")) return {};
+    const bool ripple=action=="timeline.leftRipple" || action=="timeline.rightRipple";
+    if (!session_ || (!ripple && action!="push" && action!="extract" && action!="gap")) return {};
     pause();
-    if (!(action=="push"?placeFromMarks(false,true,true):extractTimeline(action=="gap",true))) return {};
     auto& store=session_->store();
     auto seq=store.loadSequence(store.sequenceIds().front());
+    rangeSession_=session_;
+    rangeSequence_=seq.sequenceId;
+    montaduo::PlayheadRipple plan;
+    if (ripple) {
+        std::unordered_set<std::string> ids;
+        for (const auto& id:selectedClips_) ids.insert(id.toStdString());
+        if (!selectedClipId_.isEmpty()) ids.insert(selectedClipId_.toStdString());
+        plan=montaduo::planRipple(seq,playhead_,action=="timeline.leftRipple",ids,newClipId("ripple"));
+        if (!plan.error.empty()) {refresh(QString::fromStdString(plan.error));return {};}
+        rangeRevision_=seq.revision;
+        rangeOps_=std::move(plan.ops);
+    } else if (!(action=="push"?placeFromMarks(false,true,true):extractTimeline(action=="gap",true))) return {};
     montaduo::EditBatch batch;
     batch.sequenceId=seq.sequenceId;
     batch.projectId=session_->projectId();
@@ -1859,11 +1919,14 @@ QVariantMap Backend::previewRangeEdit(const QString& action) {
         refresh("无法应用，请检查锁轨、源余量和工程修订");
         return {};
     }
+    if (ripple && !plan.confirm) { applyRangeEdit();return {}; }
     auto draft=montaduo::applyBatch(seq,rangeOps_);
     if (!draft.ok) {cancelRangeEdit();return {};}
     auto span=[](const auto& range) {return QString("[%1, %2)").arg(range.begin).arg(range.end);};
     const auto& op=std::get<montaduo::SpliceRange>(rangeOps_.front());
     QStringList lines;
+    if (plan.captions) lines<<QStringLiteral("同步调整字幕 %1 条").arg(plan.captions);
+    if (plan.markers) lines<<QStringLiteral("同步调整标记 %1 个").arg(plan.markers);
     for (const auto* group:{&seq.videoTracks,&seq.audioTracks}) for (const auto& track:*group) {
         const auto label=QString::fromStdString(track.trackId)+"   ";
         const auto* after=montaduo::findTrack(draft.sequence,track.trackId);
@@ -1882,7 +1945,7 @@ bool Backend::applyRangeEdit() {
     if (!session_ || rangeOps_.empty()) return false;
     auto& store=session_->store();
     auto seq=store.loadSequence(store.sequenceIds().front());
-    if (seq.revision!=rangeRevision_) {cancelRangeEdit();refresh("工程已变更，请重新预演");return false;}
+    if (session_!=rangeSession_.lock() || seq.sequenceId!=rangeSequence_ || seq.revision!=rangeRevision_) {cancelRangeEdit();refresh("工程已变更，请重新预演");return false;}
     const auto range=std::get<montaduo::SpliceRange>(rangeOps_.front());
     auto ops=std::move(rangeOps_);cancelRangeEdit();
     if (!commitOps(std::move(ops),range.openSpace?"推移插入":range.gapsOnly?"删除空隙":"提取选区",&seq)) return false;
@@ -1914,6 +1977,84 @@ bool Backend::extractTimeline(bool gap,bool preview) {
                    gap?QStringLiteral("删除空隙"):QStringLiteral("提取选区"),&seq)) return false;
     clearProgramMarks();
     setPlayhead(int(range.begin));
+    return true;
+}
+
+static bool looksAudioPath(const QString& path);
+static int64_t markedDuration(montaduo::Rational rate,montaduo::SourceTime start,montaduo::SourceTime end) {
+    if (start.timeBase!=end.timeBase || end.pts<=start.pts) return 0;
+    const auto numerator=rate.num*start.timeBase.num;
+    const auto denominator=rate.den*start.timeBase.den;
+    if (numerator<=0 || denominator<=0) return 0;
+    const auto ticks=end.pts-start.pts;
+    return montaduo::mulDivChecked(ticks,numerator,denominator,false)
+        + (ticks%(denominator/std::gcd(numerator,denominator))!=0);
+}
+
+QVariantMap Backend::beginSourceDrag() {
+    sourceDrag_={};
+    if (!session_ || selectedAssetId_.isEmpty() || markOut_<=markIn_ || markOut_>sourceLength_) return {};
+    if (variable_ && pts_.empty()) { refresh(QStringLiteral("请等待原片索引完成")); return {}; }
+    auto& store=session_->store();
+    const auto asset=store.getAsset(selectedAssetId_.toStdString());
+    if (!asset || !asset->originalPath || !QFileInfo::exists(QString::fromStdString(*asset->originalPath))) {
+        refresh(QStringLiteral("请先重新链接离线素材"));return {};
+    }
+    auto& drag=sourceDrag_;
+    drag.audio=asset->kind ? asset->kind==montaduo::project::MediaKind::Audio : looksAudioPath(QString::fromStdString(*asset->originalPath));
+    drag.linked=!drag.audio && (!asset->kind || (asset->kind==montaduo::project::MediaKind::Video && asset->hasAudio));
+    drag.start=sourceBoundary(markIn_,false);
+    drag.end=sourceBoundary(markOut_,true);
+    if (drag.audio && asset->sampleRate && *asset->sampleRate>0) {
+        const int hz=*asset->sampleRate;
+        auto samples=[&](auto time){return montaduo::mulDivRound(time.pts,time.timeBase.num*hz,time.timeBase.den);};
+        const auto limit=samples(montaduo::SourceTime{asset->durationTicks,asset->timeBase});
+        drag.start={samples(drag.start),{1,hz}};
+        drag.end={std::min(limit,samples(drag.end)),{1,hz}};
+    }
+    const auto seq=store.loadSequence(store.sequenceIds().front());
+    const auto duration=markedDuration(seq.frameRate,drag.start,drag.end);
+    if (duration<=0 || duration>INT_MAX) {refresh(QStringLiteral("请重新设置原片入出点"));return {};}
+    drag.owner=session_;
+    drag.asset=selectedAssetId_;
+    drag.sequence=QString::fromStdString(seq.sequenceId);
+    drag.revision=seq.revision;
+    drag.length=int(duration);
+    drag.token=QUuid::createUuid().toString(QUuid::WithoutBraces);
+    return {{"token",drag.token},{"projectId",projectId()},{"revision",revision()},{"duration",drag.length},{"audio",drag.audio},{"linked",drag.linked},
+            {"label",assetDisplayName(drag.asset)},{"id",drag.asset}};
+}
+
+bool Backend::dropSource(const QString& token,int frame,const QString& track,const QString& paired) {
+    if (token.isEmpty() || token!=sourceDrag_.token) {refresh(QStringLiteral("拖动已失效，请重新拖入")); return false;}
+    const auto drag=sourceDrag_;
+    sourceDrag_={};
+    if (!session_ || drag.owner.lock()!=session_ || selectedAssetId_!=drag.asset ||
+        frame<0 || frame>INT_MAX-drag.length) {refresh(QStringLiteral("原片或目标位置已变化，请重新拖入"));return false;}
+    auto& store=session_->store();
+    const auto seq=store.loadSequence(store.sequenceIds().front());
+    auto asset=store.getAsset(drag.asset.toStdString());
+    if (drag.revision!=seq.revision || seq.sequenceId!=drag.sequence.toStdString() ||
+        !asset || !asset->originalPath || !QFileInfo::exists(QString::fromStdString(*asset->originalPath))) {
+        refresh(QStringLiteral("工程或素材已变化，请重新拖入"));return false;
+    }
+    const montaduo::HalfOpenRange range{frame,frame+drag.length};
+    std::vector<montaduo::Command> ops;
+    const auto link=drag.linked?std::optional<std::string>(newClipId("link")):std::nullopt;
+    auto add=[&](const QString& id, bool audio) {
+        const auto* dest=montaduo::findTrack(seq,id.toStdString());
+        if (!dest || dest->locked || (dest->kind==montaduo::TrackKind::Audio)!=audio ||
+            montaduo::hasCollision(*dest,range)) return false;
+        ops.emplace_back(montaduo::InsertClip{dest->trackId,newClipId(audio?"drop-a":"drop-v"),asset->assetVersionId,range,drag.start,drag.end,link});
+        return true;
+    };
+    if (!add(track,drag.audio) || (drag.linked && !add(paired,true))) {
+        refresh(QStringLiteral("请拖到未锁定且有足够空位的匹配轨道"));return false;
+    }
+    pause();
+    if (!commitOps(std::move(ops),QStringLiteral("拖入原片"),&seq)) return false;
+    activateMonitor("program");
+    setPlayhead(frame);
     return true;
 }
 
@@ -1952,12 +2093,7 @@ bool Backend::placeFromMarks(bool overwrite,bool push,bool preview) {
     }
     const auto srcStart = sourceBoundary(markIn_,false);
     const auto srcEnd = sourceBoundary(markOut_,true);
-    const auto numerator = seq.frameRate.num * srcStart.timeBase.num;
-    const auto denominator = seq.frameRate.den * srcStart.timeBase.den;
-    if (numerator <= 0 || denominator <= 0) return false;
-    const auto ticks = srcEnd.pts-srcStart.pts;
-    const auto dur = montaduo::mulDivChecked(ticks, numerator, denominator, false)
-        + (ticks % (denominator / std::gcd(numerator,denominator)) != 0);
+    const auto dur=markedDuration(seq.frameRate,srcStart,srcEnd);
     if (dur <= 0 || dur > INT_MAX - playhead_) return false;
     montaduo::HalfOpenRange timeline{playhead_, playhead_ + dur};
     const auto clipId = newClipId(overwrite ? "ow" : "ins");
@@ -2181,6 +2317,21 @@ bool Backend::setTrackLocked(const QString& trackId, bool locked) {
 
 bool Backend::setTrackMuted(const QString& trackId, bool muted) {
     return commitOps({montaduo::SetTrackMute{trackId.toStdString(), muted}}, muted ? "Mute track" : "Unmute track");
+}
+
+bool Backend::seedDragFixture(int total) {
+    if (!session_ || total<4 || total>1000) return false;
+    auto& store=session_->store();
+    const auto seq=store.loadSequence(store.sequenceIds().front());
+    std::vector<montaduo::Command> ops;
+    for (int i=int(seq.audioTracks.size());i<6;++i)
+        ops.emplace_back(montaduo::AddTrack{"A"+std::to_string(i+1),montaduo::TrackKind::Audio,-1});
+    for (int i=0;i<total-3;++i) {
+        const int start=600+(i/5)*30;
+        ops.emplace_back(montaduo::InsertClip{"A"+std::to_string(2+i%5),"bench-"+std::to_string(i),
+            selectedAssetId_.toStdString(),{start,start+24},{0,{1,48000}},{48000,{1,48000}},{}});
+    }
+    return commitOps(std::move(ops),"Drag fixture",&seq);
 }
 
 bool Backend::seedTestTimeline() {
@@ -3006,6 +3157,7 @@ void Backend::clearPendingSwitch() {
 void Backend::clearCanvasBindingKeepBridge() {
     liveCanvasId_.clear();
     appliedContentFingerprint_.clear();
+    appliedGraphFingerprint_.clear();
     liveCanvasName_.clear();
     canvasName_ = QStringLiteral("未选画布");
     savedCanvasRevision_ = -1;
@@ -3379,6 +3531,7 @@ bool Backend::renameAsset(const QString& assetVersionId, const QString& alias)
         refresh(projectWriteFailure(e));
         return false;
     }
+    invalidateNames();
     refresh(result.ok ? ("Renamed to " + alias.trimmed() + " revision " + QString::number(result.newRevision))
                       : QString::fromStdString(result.error ? result.error->message : "rename failed"));
     return result.ok;
@@ -4014,7 +4167,7 @@ QString Backend::cachedThumbUrl(const montaduo::project::AssetVersionRecord& rec
     const auto id = QString::fromStdString(rec.assetVersionId);
     const auto idx = loadThumbIndex(dir);
     const auto entry = idx.value(id).toObject();
-    if (entry.isEmpty()) return {};
+    if (entry.isEmpty() || entry.value("appearance").toString()!=("wave3/"+skinToken("accent"))) return {};
     const auto fileName = entry.value("file").toString(id + ".png");
     const auto png = dir + "/" + fileName;
     if (!QFileInfo::exists(png) || QFileInfo(png).size() < 32) return {};
@@ -4033,6 +4186,43 @@ QString Backend::assetThumbPath(const QString& assetVersionId) const {
     return QFileInfo::exists(png) ? png : QString{};
 }
 
+#ifdef MONTADUO_HAS_MEDIA
+static QThreadPool* waveformPool() {
+    static QThreadPool pool;
+    static const bool configured=[] {pool.setMaxThreadCount(1);return true;}();
+    Q_UNUSED(configured)
+    return &pool;
+}
+
+static QImage waveform(const QString& path, const QString& hash, QSize size, const QString& accent,
+                       montaduo::SourceTime from={},montaduo::SourceTime to={}) {
+    const auto info=QFileInfo(path);
+    const auto identity=path+"|"+hash+"|"+QString::number(info.size())+"|"+QString::number(info.lastModified().toMSecsSinceEpoch());
+    const auto values=montaduo::media::audioEnvelope(montaduo::pathFromUtf8(path.toStdString()),identity.toStdString(),size.width(),from,to);
+    if (values.empty()) return {};
+    QImage image(size,QImage::Format_RGB32);
+    image.fill(QColor("#161c23"));
+    QPainter paint(&image);
+    QColor ink(accent),soft(ink);
+    soft.setAlpha(100);
+    const int middle=size.height()/2;
+    const double scale=std::max(1,middle-2)*.95;
+    paint.setPen(soft);
+    paint.drawLine(0,middle,size.width()-1,middle);
+    for (int x=0;x<size.width();++x) {
+        const auto& v=values[x];
+        if (!v.count || v.squares==0) continue;
+        int high=std::max(0,qRound(scale*v.high)), low=std::max(0,qRound(-scale*v.low));
+        paint.setPen(soft);
+        paint.drawLine(x,middle-high,x,middle+low);
+        const int body=qRound(scale*v.rms());
+        paint.setPen(ink);
+        paint.drawLine(x,middle-std::min(high,body),x,middle+std::min(low,body));
+    }
+    return image;
+}
+#endif
+
 static bool generateThumb(const montaduo::project::AssetVersionRecord& rec, const QString& dir,
                           montaduo::Rational fps,const QString& accent) {
     QString mediaPath;
@@ -4042,28 +4232,14 @@ static bool generateThumb(const montaduo::project::AssetVersionRecord& rec, cons
     img.fill(QColor("#090a0c"));
     bool painted = false;
 #ifdef MONTADUO_HAS_MEDIA
-    montaduo::media::Engine engine;
-    auto* media_=&engine;
-    if (engine.prepareSource(kBinThumbW,kBinThumbH,fps)) {
-        const auto fsPath = std::filesystem::path(mediaPath.toStdWString());
-        if (looksAudioPath(mediaPath)) {
-            std::vector<float> peaks;
-            const int buckets = kBinThumbW;
-            int64_t endFr = rec.frames(fps);
-            if (endFr <= 0) return false;
-            if (media_->getMediaAudioPeaks(fsPath, 0, endFr, buckets, peaks) && !peaks.empty()) {
-                img.fill(QColor("#1a1d22"));
-                QPainter p(&img);
-                p.setPen(QPen(QColor(accent), 1));
-                const int mid = kBinThumbH / 2;
-                for (int x = 0; x < static_cast<int>(peaks.size()) && x < kBinThumbW; ++x) {
-                    const int amp = std::max(1, static_cast<int>(peaks[static_cast<size_t>(x)] * (kBinThumbH / 2.0)));
-                    p.drawLine(x, mid - amp, x, mid + amp);
-                }
-                p.end();
-                painted = true;
-            }
-        } else {
+    if (rec.kind?rec.kind==montaduo::project::MediaKind::Audio:looksAudioPath(mediaPath)) {
+        img=waveform(mediaPath,QString::fromStdString(rec.sha256.value_or("")),{kBinThumbW*3,kBinThumbH*3},accent);
+        painted=!img.isNull();
+    } else {
+        montaduo::media::Engine engine;
+        auto* media_=&engine;
+        if (engine.prepareSource(kBinThumbW,kBinThumbH,fps)) {
+            const auto fsPath = std::filesystem::path(mediaPath.toStdWString());
             int w = 0, h = 0;
             std::vector<uint8_t> rgb;
             const int64_t frames[] = {12, 1, 0, 24};
@@ -4090,7 +4266,7 @@ static bool generateThumb(const montaduo::project::AssetVersionRecord& rec, cons
     QDir().mkpath(dir);
     const auto id = QString::fromStdString(rec.assetVersionId);
     const auto hash=computeFileSha(mediaPath);
-    const auto config=id+"|"+hash+"|"+QString::fromStdString(fps.toString())+"|"+QString::number(kBinThumbW)+"|"+accent;
+    const auto config="wave3|"+id+"|"+hash+"|"+QString::fromStdString(fps.toString())+"|"+QString::number(kBinThumbW)+"|"+accent;
     const auto fileName=QString::fromLatin1(QCryptographicHash::hash(config.toUtf8(),QCryptographicHash::Sha256).toHex())+".png";
     const auto png = dir + "/" + fileName;
     QSaveFile output(png);
@@ -4100,6 +4276,7 @@ static bool generateThumb(const montaduo::project::AssetVersionRecord& rec, cons
     auto idx = loadThumbIndex(dir);
     auto entry = sourceFingerprint(mediaPath, hash);
     entry.insert("file", fileName);
+    entry.insert("appearance","wave3/"+accent);
     idx.insert(id, entry);
     saveThumbIndex(dir, idx);
     return true;
@@ -4144,7 +4321,15 @@ void Backend::nextThumb() {
             if (task->result() && session_ && dir==thumbCacheDir() && thumbUsers_.contains(id)) {
                 const auto latest=session_->store().getAsset(id.toStdString());
                 if (latest && latest->originalPath==rec->originalPath && latest->sha256==rec->sha256)
-                    emit thumbReady(id,cachedThumbUrl(*latest));
+                {
+                    const auto url=cachedThumbUrl(*latest);
+                    emit thumbReady(id,url);
+                    if (id==selectedAssetId_ && id==audioDemand_ && !url.isEmpty()) {
+                        sourceFrame_=QImage(QUrl(url).toLocalFile());
+                        publishMonitorFrame(false,sourceFrame_);
+                        emit framesChanged();
+                    }
+                }
             }
             nextThumb();
         });
@@ -4243,6 +4428,7 @@ bool Backend::editBin(const QStringList& ids,const QString& action,const QString
         std::vector<montaduo::Id> keys;
         for (const auto& id:ids) keys.push_back(id.toStdString());
         auto r=store.editBin(keys,action.toStdString(),value.trimmed().toStdString(),QUuid::createUuid().toString().toStdString());
+        invalidateNames();
         if (r.ok && action=="remove" && ids.contains(selectedAssetId_)) selectAsset({});
         refresh(r.ok?QStringLiteral("已更新素材箱"):QString::fromStdString(r.error->message));
         return r.ok;
@@ -4250,6 +4436,34 @@ bool Backend::editBin(const QStringList& ids,const QString& action,const QString
         refresh(projectWriteFailure(e));
         return false;
     } catch (const std::exception& ex) { refresh(QString::fromUtf8(ex.what())); return false; }
+}
+
+static void insertAssetNames(const montaduo::project::ProjectStore::BinItem& item,QJsonObject& o) {
+    const auto* rec=&item.asset;
+    const auto alias=QString::fromStdString(rec->alias).trimmed();
+    const auto original=QString::fromStdString(item.importedAlias).trimmed();
+    auto title=QString::fromStdString(item.nodeTitle).trimmed();
+    if (title==QString::fromStdString(rec->assetVersionId)) title.clear();
+    const auto local=alias==original && !title.isEmpty() ? title : alias;
+    o.insert("alias",local);
+    o.insert("nodeTitle",title);
+    if (!title.isEmpty() && !local.isEmpty() && local!=title && local!=QString::fromStdString(rec->assetVersionId))
+        title+=" · "+local;
+    if (title.isEmpty() && local!=QString::fromStdString(rec->assetVersionId)) title=local;
+    if (title.isEmpty() && rec->originalPath) title=QFileInfo(QString::fromStdString(*rec->originalPath)).completeBaseName();
+    o.insert("displayName",title.isEmpty()?QString::fromStdString(rec->kindName()):title);
+}
+
+QString Backend::assetDisplayName(const QString& id) const {
+    if (!session_ || id.isEmpty()) return {};
+    if (auto it=displayNames_.constFind(id);it!=displayNames_.cend()) return it.value();
+    const auto matches=session_->store().binPage({},{{"assetVersionId",id.toStdString()}});
+    if (matches.empty()) return {};
+    QJsonObject names;
+    insertAssetNames(matches.front(),names);
+    const auto title=names.value("displayName").toString();
+    displayNames_.insert(id,title);
+    return title;
 }
 
 QString Backend::binJson(const QString& scope, const QString& text,int limit,int offset,const QString& filters) const {
@@ -4267,7 +4481,7 @@ QString Backend::binJson(const QString& scope, const QString& text,int limit,int
         QJsonObject o;
         const auto* rec=&item.asset;
         o.insert("assetVersionId",QString::fromStdString(rec->assetVersionId));
-        o.insert("alias",QString::fromStdString(rec->alias));
+        insertAssetNames(item,o);
         o.insert("favorite",item.favorite);
         o.insert("folder",QString::fromStdString(item.folder));
         o.insert("references",item.refs);
@@ -4812,6 +5026,7 @@ void Backend::switchToPendingCanvas() {
         QString error;
         QString status;
         QString fingerprint;
+        QString graphFingerprint;
         enum class Branch { Hot, Cold, Full } branch{Branch::Full};
         int mediaCopyFiles{0};
         qint64 mediaCopyBytes{0};
@@ -4851,7 +5066,9 @@ void Backend::switchToPendingCanvas() {
         liveCanvasId_ = id;
         liveCanvasName_ = name;
         canvasName_ = name;
+        invalidateNames();
         appliedContentFingerprint_ = result.fingerprint;
+        appliedGraphFingerprint_ = result.fingerprint.isEmpty()?QString{}:result.graphFingerprint;
         const bool selectPreview = selectedAssetId_.isEmpty() && !result.firstPlayable.isEmpty();
 
         if (!result.skipRebuild) {
@@ -4862,11 +5079,12 @@ void Backend::switchToPendingCanvas() {
         refresh(legacy ? result.status + QStringLiteral(" · 当前比格熊版本仅支持同步视频") : result.status);
     });
     const QString applied = appliedContentFingerprint_;
-    job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, same]() -> Result {
+    job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, graph=appliedGraphFingerprint_, same]() -> Result {
         try {
             Result result;
             const auto signature = montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
             result.fingerprint = signature.contentFingerprint;
+            result.graphFingerprint=signature.graphFingerprint;
 
             // Validate live packet before any cache hit.
             if (snapshot.value(QStringLiteral("partial")).toBool(false))
@@ -4972,6 +5190,8 @@ void Backend::switchToPendingCanvas() {
                 result.fingerprint.clear();
                 return result;
             }
+            result.skipRebuild=same && current && graph==result.graphFingerprint &&
+                !imported.stats.copiedFiles && !imported.report.added && !imported.report.availabilityChanges;
             // Publish clean seed from this candidate only when it was freshly created for this switch
             // (no prior dirty timeline). For same-session updates, seed from an isolated copy of the
             // authoritative save baseline + live import — skip if that would be too expensive; try
@@ -5387,6 +5607,7 @@ bool Backend::openHostCanvas(const QString& path)
             const int count = target->store().importCanvas(json);
             if (session_ == target) {
                 rebuildEngine();
+                invalidateNames();
                 refresh(QStringLiteral("已导入 %1 个画布版本").arg(count));
             }
         } catch (const std::exception& error) {
@@ -5426,6 +5647,7 @@ bool Backend::importCanvasFile(const QString& path)
         if (!label.isEmpty() && QFileInfo(projectPath()).absolutePath() != canvasProjectsPath())
             canvasName_ = label;
         rebuildEngine();
+        invalidateNames();
         refresh(QStringLiteral("已导入 %1 个画布版本").arg(n));
         emit projectChanged();
         emit selectionChanged();
@@ -6002,18 +6224,21 @@ bool Backend::previewClipGain(double gainDb)
 #endif
 }
 
-QString Backend::clipPreviewUrl(const QString& clipId, int width, int height)
+QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bool defer)
 {
     if (!session_ || clipId.isEmpty()) return {};
     width = std::max(8, std::min(width, 800));
     height = std::max(8, std::min(height, 240));
-    auto seq = session_->store().loadSequence(session_->store().sequenceIds().front());
-    const auto* clip = montaduo::findClip(seq, clipId.toStdString());
-    if (!clip) return {};
+    const auto& seq=viewSequence();
+    const auto item=stripClips_.find(clipId.toStdString());
+    if (item==stripClips_.end()) return {};
+    const auto* clip=item->second;
     const auto rec = session_->store().getAsset(clip->assetVersionId);
     QString mediaPath;
     if (rec && rec->originalPath) mediaPath = QString::fromStdString(*rec->originalPath);
-    const auto keySrc = QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
+    const auto accent=skinToken("accent");
+    const auto keySrc = "strip3|"+accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
+        + QString::fromStdString(clip->sourceStart.timeBase.toString())+"|"+QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
         + QString::number(clip->sourceStart.pts) + "|" + QString::number(clip->sourceEnd.pts) + "|"
         + QString::number(width) + "x" + QString::number(height) + "|" + mediaPath;
     const auto digest = QCryptographicHash::hash(keySrc.toUtf8(), QCryptographicHash::Sha1).toHex();
@@ -6025,27 +6250,34 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height)
 
     QImage img(width, height, QImage::Format_RGB888);
     img.fill(QColor("#2a2e36"));
-    const bool audioClip = looksAudioPath(mediaPath) || (clip->trackId.size() && clip->trackId[0] == 'A');
+    const auto* lane=montaduo::findTrack(seq,clip->trackId);
+    const bool audioClip=lane && lane->kind==montaduo::TrackKind::Audio;
 #ifdef MONTADUO_HAS_MEDIA
     if (media_ && media_->ok() && !mediaPath.isEmpty() && QFileInfo::exists(mediaPath)) {
         const auto fsPath = std::filesystem::path(mediaPath.toStdWString());
         const int64_t src0 = montaduo::ticksToProjectFrame(clip->sourceStart.pts,clip->sourceStart.timeBase,seq.frameRate);
         const int64_t src1 = std::max(src0 + 1, montaduo::ticksToProjectFrame(clip->sourceEnd.pts,clip->sourceEnd.timeBase,seq.frameRate));
         if (audioClip) {
-            const int buckets = std::max(8, width);
-            std::vector<float> peaks;
-            if (media_->getMediaAudioPeaks(fsPath, src0, src1, buckets, peaks)) {
-                img.fill(QColor("#1a1d22"));
-                QPainter p(&img);
-                p.setRenderHint(QPainter::Antialiasing, false);
-                p.setPen(QPen(QColor(skinToken("accent")), 1));
-                const int mid = height / 2;
-                for (int x = 0; x < static_cast<int>(peaks.size()) && x < width; ++x) {
-                    const int amp = std::max(1, static_cast<int>(peaks[static_cast<size_t>(x)] * (height / 2.0)));
-                    p.drawLine(x, mid - amp, x, mid + amp);
-                }
-                p.end();
+            const auto make=[outPath,mediaPath,accent,width,height,from=clip->sourceStart,to=clip->sourceEnd,
+                             hash=QString::fromStdString(rec?rec->sha256.value_or(""):"")] {
+                try {
+                    auto strip=waveform(mediaPath,hash,{width,height},accent,from,to);
+                    QSaveFile file(outPath);
+                    return !strip.isNull() && file.open(QIODevice::WriteOnly) && strip.save(&file,"PNG") && file.commit();
+                } catch (...) {return false;}
+            };
+            if (!defer) return make()?QUrl::fromLocalFile(outPath).toString():QString{};
+            if (!pendingStrips_.contains(outPath)) {
+                pendingStrips_.insert(outPath);
+                auto* watcher=new QFutureWatcher<bool>(this);
+                connect(watcher,&QFutureWatcher<bool>::finished,this,[this,watcher,outPath,clipId,owner=session_]{
+                    pendingStrips_.remove(outPath);
+                    watcher->deleteLater();
+                    if (watcher->result() && session_==owner) emit stripReady(clipId);
+                });
+                watcher->setFuture(QtConcurrent::run(waveformPool(),make));
             }
+            return {};
         } else {
             const int tileW = std::max(16, height * 16 / 9);
             const int tiles = std::max(1, (width + tileW - 1) / tileW);

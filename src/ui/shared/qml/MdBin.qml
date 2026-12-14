@@ -6,6 +6,7 @@ import MontaDuo
 
 Rectangle {
     id: root
+    readonly property bool draggingAsset: ghost.shown
     objectName: "mediaBin"
     color: backend.displaySkin.bgRaised
     border.color: (backend.agentRunActive && backend.agentFollowLive) ? backend.displaySkin.accentFill : backend.displaySkin.border
@@ -14,8 +15,8 @@ Rectangle {
     property string viewMode: "list"
     property var hits: []
     property string mediaFilter: ""
-    signal assetDragMoved(point scenePosition, string alias, int duration)
-    signal assetDragFinished(point scenePosition, string assetId, string alias, int duration)
+    signal assetDragMoved(point scenePosition, string alias, int duration, var info)
+    signal assetDragFinished(point scenePosition, string assetId, string alias, int duration, var info)
     signal assetDragCanceled()
 
     property int page: 0
@@ -125,32 +126,48 @@ Rectangle {
         id: area
         required property Item tile
         property point pressPoint
+        property var info
+        function abortDrag() {
+            info=null
+            ghost.shown=false
+            root.assetDragCanceled()
+        }
+        Shortcut {sequence:"Esc";enabled:area.pressed && ghost.shown;onActivated:area.abortDrag()}
+        Connections {
+            target: area.Window.window
+            function onActiveChanged() { if (area.pressed && !area.Window.window.active) area.abortDrag() }
+        }
         preventStealing: true
         hoverEnabled: true
         cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
 
         onPressed: function(mouse) {
             pressPoint = area.mapToItem(ghost.parent, mouse.x, mouse.y)
+            info={projectId:backend.projectId,revision:backend.revision,audio:tile.modelData.mediaKind==="audio",
+                  duration:tile.modelData.durationFrames||0}
             ghost.assetId = tile.assetId
-            ghost.label = tile.modelData.alias || ""
+            ghost.label = tile.modelData.displayName || tile.modelData.alias || ""
         }
         onPositionChanged: function(mouse) {
-            if (!pressed) return
+            if (!pressed || !info) return
             const point = area.mapToItem(ghost.parent, mouse.x, mouse.y)
             if (!ghost.shown && Math.abs(point.x - pressPoint.x) + Math.abs(point.y - pressPoint.y) < 6)
                 return
             ghost.x = point.x
             ghost.y = point.y
             ghost.shown = true
-            root.assetDragMoved(area.mapToItem(null, mouse.x, mouse.y), ghost.label, tile.modelData.durationFrames || 0)
+            info.noSnap=!!(mouse.modifiers & Qt.AltModifier)
+            root.assetDragMoved(area.mapToItem(null, mouse.x, mouse.y), ghost.label, info.duration,info)
         }
         onReleased: function(mouse) {
+            if (!info) return
             if (!ghost.shown) {
                 if (containsMouse) root.choose(tile.assetId,mouse.modifiers)
                 return
             }
             ghost.shown = false
-            root.assetDragFinished(area.mapToItem(null, mouse.x, mouse.y), ghost.assetId, ghost.label, tile.modelData.durationFrames || 0)
+            info.noSnap=!!(mouse.modifiers & Qt.AltModifier)
+            root.assetDragFinished(area.mapToItem(null, mouse.x, mouse.y), ghost.assetId, ghost.label, info.duration,info)
         }
         onCanceled: {
             ghost.shown = false
@@ -319,6 +336,8 @@ Rectangle {
                 required property int index
                 objectName: "binAsset"
                 property string assetId: modelData.assetVersionId || ""
+                HoverHandler { id: nameHover }
+                MdToolTip { anchorItem: parent; text: modelData.displayName || ""; interested: nameHover.hovered && !ghost.visible; pressed: false }
                 width: ListView.view.width
                 height: 52
                 color: (root.selected.length ? root.selected.includes(row.assetId) : backend.selectedAssetId === row.assetId) ? backend.displaySkin.selectedRow : (index % 2 ? backend.displaySkin.bgTrack : backend.displaySkin.bgSunken)
@@ -378,7 +397,7 @@ Rectangle {
                             visible: !aliasEdit.visible
                             width: parent.width
                             elide: Text.ElideRight
-                            text: modelData.alias || modelData.assetVersionId
+                            text: modelData.displayName || modelData.alias || ""
                             color: backend.displaySkin.text
                             font.pixelSize: 14
                             font.weight: Font.DemiBold
@@ -441,6 +460,8 @@ Rectangle {
                 required property int index
                 objectName: "binAsset"
                 property string assetId: modelData.assetVersionId || ""
+                HoverHandler { id: nameHover }
+                MdToolTip { anchorItem: parent; text: modelData.displayName || ""; interested: nameHover.hovered && !ghost.visible; pressed: false }
                 width: cardView.cardWidth
                 height: cardView.cellHeight - cardView.cardGap
                 color: (root.selected.length ? root.selected.includes(card.assetId) : backend.selectedAssetId === card.assetId) ? backend.displaySkin.clipVideo : backend.displaySkin.bgTrack
@@ -482,7 +503,7 @@ Rectangle {
                             visible: status === Image.Ready
                         }
                     }
-                    Text { width: parent.width; elide: Text.ElideRight; text: modelData.alias || modelData.assetVersionId; color: backend.displaySkin.text; font.pixelSize: 11 }
+                    Text { width: parent.width; elide: Text.ElideRight; text: modelData.displayName || modelData.alias || ""; color: backend.displaySkin.text; font.pixelSize: 11 }
                     Text { width: parent.width; text: modelData.versionLabel || ""; color: backend.displaySkin.textMuted; font.pixelSize: 10 }
                 }
                 AssetDragArea {

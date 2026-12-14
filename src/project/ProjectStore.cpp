@@ -5,6 +5,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include <chrono>
+#include <unordered_map>
 #include "Sha256.h"
 #include "common/PathUtf8.h"
 #include <cstdlib>
@@ -81,6 +82,11 @@ nlohmann::json receiptJson(const CommitResult& result, const EditBatch& batch) {
 
 static void ensureBin(sqlite3* db) {
     check(sqlite3_exec(db, R"SQL(
+        CREATE TABLE IF NOT EXISTS canvas_title(
+            node_id TEXT PRIMARY KEY, title TEXT NOT NULL, normalized TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS canvas_import_alias(
+            version_id TEXT PRIMARY KEY, original TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS canvas_local_alias(version_id TEXT PRIMARY KEY);
         CREATE INDEX IF NOT EXISTS ix_intent_asset ON intent(asset_version_id,revision);
         CREATE INDEX IF NOT EXISTS ix_generation_asset ON generation(asset_version_id);
         CREATE INDEX IF NOT EXISTS ix_token_asset ON short_token(asset_version_id);
@@ -140,6 +146,24 @@ void persistHistory(sqlite3* db, const HistoryStack& undo, const HistoryStack& r
     };
     insertAll("undo", undo);
     insertAll("redo", redo);
+}
+
+// The revision guard and transaction cover both the sequence and its history.
+// A normal edit keeps the existing prefix. Rewriting up to 50 large snapshots
+// on every pointer release makes a long editing session progressively slower.
+void appendHistory(sqlite3* db, const HistoryStack& pending) {
+    const auto& state = *pending.back();
+    check(sqlite3_exec(db, "DELETE FROM history_stack WHERE kind='redo'", nullptr, nullptr, nullptr),
+          db, "clear redo");
+    auto stmt = prepare(db, "INSERT INTO history_stack(kind,revision,snapshot_json,request_id) VALUES('undo',?,?,?)");
+    bindInt64(stmt.get(), 1, state.revision);
+    bindText(stmt.get(), 2, state.snapshotJson);
+    bindText(stmt.get(), 3, state.requestId);
+    check(sqlite3_step(stmt.get()), db, "insert history");
+    auto prune = prepare(db, "DELETE FROM history_stack WHERE id <= (SELECT id FROM history_stack "
+                             "WHERE kind='undo' ORDER BY id DESC LIMIT 1 OFFSET ?)");
+    bindInt64(prune.get(), 1, static_cast<int64_t>(pending.size()));
+    check(sqlite3_step(prune.get()), db, "prune history");
 }
 
 void loadHistory(sqlite3* db, HistoryStack& undo, HistoryStack& redo) {
@@ -545,9 +569,14 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
 }
 
 std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before,const Sequence& after) const {
+    std::unordered_map<Id, const Clip*> originals;
+    for (const auto* tracks : {&before.videoTracks, &before.audioTracks})
+        for (const auto& track : *tracks) for (const auto& clip : track.clips)
+            originals.emplace(clip.clipId, &clip);
     for (const auto* tracks : {&after.videoTracks, &after.audioTracks}) {
         for (const auto& track : *tracks) for (const auto& clip : track.clips) {
-            const auto* old=findClip(before,clip.clipId);
+            const auto it = originals.find(clip.clipId);
+            const auto* old = it == originals.end() ? nullptr : it->second;
             if (old && *old==clip && before.frameRate==after.frameRate) continue;
             const auto asset=getAssetUnlocked(clip.assetVersionId);
             if (!asset || !asset->kind) continue;
@@ -856,7 +885,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
     }
     auto pending = undo_;
     stageUndo(pending, before.revision, before, batch.requestId);
-    persistHistory(db_.get(), pending, {});
+    appendHistory(db_.get(), pending);
     if (const char* crash = std::getenv("MONTADUO_TEST_CRASH")) {
         // Acceptance hook: abort without running Transaction::commit so WAL recovery
         // must restore the complete pre-transaction revision.
@@ -887,12 +916,13 @@ void ProjectStore::stageUndo(HistoryStack& pending, int64_t revisionBefore, cons
 }
 
 static nlohmann::json binState(sqlite3* db, const Id& id) {
-    auto stmt=prepare(db,"SELECT a.alias,b.folder,b.favorite,b.removed FROM asset_version a LEFT JOIN bin_state b "
+    auto stmt=prepare(db,"SELECT a.alias,b.folder,b.favorite,b.removed,EXISTS(SELECT 1 FROM canvas_local_alias l WHERE l.version_id=a.asset_version_id) FROM asset_version a LEFT JOIN bin_state b "
                          "ON b.id=a.asset_version_id WHERE a.asset_version_id=?");
     bindText(stmt.get(),1,id);
     if (sqlite3_step(stmt.get())!=SQLITE_ROW) throw std::runtime_error("素材不存在");
     return {{"assetVersionId",id},{"alias",columnText(stmt.get(),0)},{"folder",columnText(stmt.get(),1)},
-            {"favorite",sqlite3_column_int(stmt.get(),2)},{"removed",sqlite3_column_int(stmt.get(),3)}};
+            {"favorite",sqlite3_column_int(stmt.get(),2)},{"removed",sqlite3_column_int(stmt.get(),3)},
+            {"localAlias",sqlite3_column_int(stmt.get(),4)!=0}};
 }
 
 static void applyAliasExtrasLocked(sqlite3* db, const nlohmann::json& snap) {
@@ -907,6 +937,13 @@ static void applyAliasExtrasLocked(sqlite3* db, const nlohmann::json& snap) {
             bindInt64(stmt.get(),3,item.at("favorite").get<int>());
             bindInt64(stmt.get(),4,item.at("removed").get<int>());
             check(sqlite3_step(stmt.get()),db,"bin edit");
+        }
+        if (item.contains("localAlias")) {
+            auto flag=prepare(db,item.at("localAlias").get<bool>()
+                ?"INSERT OR IGNORE INTO canvas_local_alias VALUES(?)"
+                :"DELETE FROM canvas_local_alias WHERE version_id=?");
+            bindText(flag.get(),1,id);
+            check(sqlite3_step(flag.get()),db,"local alias");
         }
         if (binState(db,id).at("alias")==alias) continue;
         for (auto sql:{"UPDATE asset_version SET alias=? WHERE asset_version_id=?",
@@ -1054,8 +1091,12 @@ CommitResult ProjectStore::editBin(const std::vector<Id>& selected,const std::st
         if (!seen.insert(id).second) continue;
         if (!getAssetUnlocked(id)) return fail("asset_not_found",id);
         auto state=binState(db_.get(),id), old=state;
-        if (action=="rename" && !value.empty())
+        if (action=="rename" && !value.empty()) {
             state["alias"]=selected.size()==1?value:value+"-"+std::to_string(seen.size());
+            auto source=prepare(db_.get(),"SELECT 1 FROM canvas_import_alias WHERE version_id=?");
+            bindText(source.get(),1,id);
+            if (sqlite3_step(source.get())==SQLITE_ROW) state["localAlias"]=true;
+        }
         else if (action=="folder") state["folder"]=value;
         else if (action=="favorite") state["favorite"]=value=="1"?1:0;
         else if (action=="restore") state["removed"]=0;
@@ -1090,7 +1131,7 @@ CommitResult ProjectStore::editBin(const std::vector<Id>& selected,const std::st
     persistSequence(db_.get(), seq);
     auto pending = undo_;
     stageUndo(pending, before.revision, before, requestId, extras);
-    persistHistory(db_.get(), pending, {});
+    appendHistory(db_.get(), pending);
     tx.commit();
     undo_.swap(pending);
     redo_.clear();
@@ -1299,15 +1340,31 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
     if (ranked) {
         query.limit=-1;
         query.offset=0;
-        for (const auto& hit:search(query)) matches.push_back(hit.assetVersionId);
+        std::unordered_set<Id> matched;
+        for (const auto& hit:search(query))
+            if (matched.insert(hit.assetVersionId).second) matches.push_back(hit.assetVersionId);
+        auto names=prepare(db_.get(),"SELECT a.asset_version_id FROM asset_version a "
+            "JOIN canvas_title n ON n.node_id=a.source_node_id WHERE instr(n.normalized,?)>0 ORDER BY a.asset_version_id");
+        bindText(names.get(),1,normalizeText(query.text));
+        for (;;) {
+            const int rc=sqlite3_step(names.get());
+            check(rc,db_.get(),"find canvas title");
+            if (rc==SQLITE_DONE) break;
+            auto id=columnText(names.get(),0);
+            if (matched.insert(id).second) matches.push_back(id);
+        }
         if (matches.empty()) return {};
     }
     std::string sql=R"SQL(
         SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,
           a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,
           i.kind,i.has_audio,i.sample_rate,i.channels,t.keywords,t.mood,t.synopsis,s.shot_index,
-          b.folder,b.favorite,(SELECT count(*) FROM clip c WHERE c.asset_version_id=a.asset_version_id) AS refs
+          b.folder,b.favorite,(SELECT count(*) FROM clip c WHERE c.asset_version_id=a.asset_version_id) AS refs,
+          n.title,CASE WHEN local.version_id IS NULL THEN orig.original END
         FROM asset_version a
+        LEFT JOIN canvas_title n ON n.node_id=a.source_node_id
+        LEFT JOIN canvas_import_alias orig ON orig.version_id=a.asset_version_id
+        LEFT JOIN canvas_local_alias local ON local.version_id=a.asset_version_id
         LEFT JOIN media_object m USING(media_object_id)
         LEFT JOIN asset_media_info i USING(asset_version_id)
         LEFT JOIN source_node s USING(source_node_id)
@@ -1317,6 +1374,8 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
     )SQL";
     if (ranked) sql+=" JOIN json_each(?1) r ON r.value=a.asset_version_id ";
     sql+=" WHERE COALESCE(b.removed,0)=?2 ";
+    const auto version=filters.value("assetVersionId",std::string{});
+    if (!version.empty()) sql+=" AND a.asset_version_id=?11 ";
     if (query.scope=="current") sql+=" AND a.is_current=1";
     if (query.scope=="history") sql+=" AND a.is_current=0";
     if (filters.value("favorite",false)) sql+=" AND b.favorite=1";
@@ -1340,6 +1399,7 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
         bindText(stmt.get(),param++,filters.value(key,std::string{}));
     bindInt64(stmt.get(),9,offline?-1:limit);
     bindInt64(stmt.get(),10,offline?0:offset);
+    if (!version.empty()) bindText(stmt.get(),11,version);
     std::vector<BinItem> result;
     int skipped=0;
     while (limit<0 || int(result.size())<limit) {
@@ -1353,7 +1413,7 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
             if (skipped++<offset) continue;
         }
         result.push_back({std::move(a),columnText(stmt.get(),22),sqlite3_column_int(stmt.get(),23)!=0,
-                          sqlite3_column_int(stmt.get(),24)});
+                          sqlite3_column_int(stmt.get(),24),columnText(stmt.get(),25),columnText(stmt.get(),26)});
     }
     return result;
 }

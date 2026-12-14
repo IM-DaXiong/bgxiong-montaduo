@@ -130,7 +130,7 @@ if(MONTADUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cp
   endif()
   set(_media_root "${MONTADUO_THIRD_PARTY}/vcpkg-ffmpeg-9.0.2-install/x64-windows")
   find_path(MD_AV_HEADERS libavformat/avformat.h HINTS "${_media_root}/include" REQUIRED)
-  target_sources(montaduo_project PRIVATE src/media/MediaProbe.cpp)
+  target_sources(montaduo_project PRIVATE src/media/MediaProbe.cpp src/media/AudioEnvelope.cpp)
   target_compile_definitions(montaduo_project PRIVATE MONTADUO_MEDIA_PROBE)
   target_include_directories(montaduo_project PRIVATE "${MD_AV_HEADERS}")
   foreach(lib avformat avcodec avutil)
