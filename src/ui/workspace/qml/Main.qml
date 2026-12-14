@@ -461,7 +461,7 @@ ApplicationWindow {
                             onClicked: {
                                 if (modelData.kind === "min") backend.minimizeMainWindow()
                                 else if (modelData.kind === "max") root.toggleMaximized()
-                                else backend.closeMainWindow()
+                                else root.close()
                             }
                         }
                         MdToolTip {
@@ -710,21 +710,70 @@ ApplicationWindow {
         }
     }
 
-    property bool closeApproved: false
+    // Keep the event loop alive for the save watcher. Never destroy the window
+    // before the user has decided, or while a failed save may need recovery.
+    property string closePhase: ""
+    property int previousVisibility: Window.Windowed
+    function hideForClose(phase) {
+        if (visible) previousVisibility = visibility
+        closePhase = phase
+        hide()
+    }
+    function restoreAfterClose() {
+        if (!closePhase) return
+        closePhase = ""
+        visibility = previousVisibility
+        requestActivate()
+    }
+    function finishClose() {
+        if (closePhase === "quit") return
+        if (backend.exporting) {
+            hideForClose("exporting")
+            backend.pause()
+            return
+        }
+        hideForClose("quit")
+        Qt.callLater(function() { Qt.exit(0) })
+    }
+    function checkClose() {
+        if (backend.canvasBusy) {
+            hideForClose("waiting")
+            backend.pause()
+        } else if (backend.requestCanvasClose()) {
+            finishClose()
+        } else {
+            restoreAfterClose()
+        }
+    }
     onClosing: function(event) {
-        event.accepted = closeApproved || backend.requestCanvasClose()
+        event.accepted = false
+        if (!closePhase && !canvasDialog.visible) checkClose()
     }
 
     Connections {
         target: backend
         function onConfirmCanvasChange(name, purpose) {
+            root.restoreAfterClose()
             canvasDialog.projectToSave = name
             canvasDialog.purpose = purpose || "switch"
             canvasDialog.open()
         }
-        function onCanvasCloseApproved() {
-            root.closeApproved = true
-            root.close()
+        function onCloseSaveStarted() {
+            root.hideForClose("saving")
+            backend.pause()
+        }
+        function onExportChanged() {
+            if (root.closePhase === "exporting" && !backend.exporting) root.finishClose()
+        }
+        function onCanvasCloseApproved() { root.finishClose() }
+        function onCanvasWorkflowChanged() {
+            if (!root.closePhase || backend.canvasBusy) return
+            // Completion handlers publish idle before success, failure or a new job.
+            Qt.callLater(function() {
+                if (backend.canvasBusy) return
+                if (root.closePhase === "waiting") root.checkClose()
+                else if (root.closePhase === "saving") root.restoreAfterClose()
+            })
         }
     }
 
@@ -858,6 +907,7 @@ ApplicationWindow {
 
     MdDialog {
         id: canvasDialog
+        objectName: "canvasLeaveDialog"
         heading: "保存剪辑进度"
         anchors.centerIn: parent
         width: Math.min(480, root.width * 0.95)

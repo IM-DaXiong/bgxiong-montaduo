@@ -4180,21 +4180,6 @@ void Backend::minimizeMainWindow()
     }
 }
 
-void Backend::closeMainWindow()
-{
-    QWindow* best = nullptr;
-    for (auto* w : QGuiApplication::topLevelWindows()) {
-        if (!w || !w->isVisible()) continue;
-        if (w->title().contains(QString::fromUtf8("剪辑台"))) {
-            best = w;
-            break;
-        }
-        if (!best || (w->width() * w->height() > best->width() * best->height())) best = w;
-    }
-    if (best) best->close();
-    QCoreApplication::quit();
-}
-
 QString Backend::ensureBinThumbs() {
     QJsonObject out;
     int generated = 0, reused = 0, failed = 0;
@@ -5301,8 +5286,11 @@ void Backend::saveCopyAsync(const QString& norm, bool leaving, bool portable) {
         job->deleteLater();
         canvasJob_ = false;
         emit canvasWorkflowChanged();
-        if (session_!=target) return;
-        if (!error.isEmpty()) { refresh(mapProjectError(error)); return; }
+        if (session_!=target || !error.isEmpty()) {
+            if (leaving) clearPendingSwitch();
+            if (session_==target) refresh(mapProjectError(error));
+            return;
+        }
         refresh(QStringLiteral("已保存工程副本到 %1").arg(norm));
         if (!leaving) return;
         if (revision()!=rev || canvasMediaEdits_!=edits) {
@@ -5344,13 +5332,16 @@ void Backend::resolveCanvasChange(const QString& action) {
             const auto norm = normalizeProjectDir(path);
             QString err;
             if (!preflightDirectory(SwitchPurpose::CreateDir, norm, &err)) {
+                clearPendingSwitch();
                 refresh(err);
                 return;
             }
+            if (pendingSwitch_.purpose == SwitchPurpose::Close) emit closeSaveStarted();
             saveCopyAsync(norm,true);
             return;
         }
         pendingSwitch_.savingContinuation = true;
+        if (pendingSwitch_.purpose == SwitchPurpose::Close) emit closeSaveStarted();
         saveCanvas();
     } else if (action == QLatin1String("discard")) {
         finishCanvasChange();

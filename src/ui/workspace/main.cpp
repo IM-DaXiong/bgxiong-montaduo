@@ -2,6 +2,7 @@
 #include "CaptionAsr.h"
 #include <QDir>
 #include <QUuid>
+#include <QLockFile>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QGuiApplication>
@@ -3024,6 +3025,64 @@ int main(int argc, char* argv[]) {
                 settle();return true;
             };
             auto click=[&](QQuickItem* item){return item && drag(item,item->width()/2,item->width()/2);};
+            if (arguments.contains("--self-test-close-export")) {
+                const auto first=tmp.filePath("a.mp4"), second=tmp.filePath("b.mp4");
+                if (!backend.exportMediaFile(first) || !backend.exportMediaFile(second)) return 351;
+                win->close();
+                if (win->isVisible() || win->property("closePhase").toString()!="exporting") return 352;
+                if (!waitUntil(backend,[&]{return !backend.exporting();},60000) ||
+                    win->property("closePhase").toString()!="quit" ||
+                    !QFileInfo(first).size() || !QFileInfo(second).size()) return 353;
+                return 0;
+            }
+            if (arguments.contains("--self-test-close")) {
+                QStandardPaths::setTestModeEnabled(true);
+                const auto id=QString::fromLatin1(QCryptographicHash::hash(QUuid::createUuid().toRfc4122(),QCryptographicHash::Sha256).toHex());
+                const auto bridge=tmp.filePath("bridge");
+                QDir().mkpath(bridge);
+                backend.startCanvasBridge(bridge);
+                QFile request(QDir(bridge).filePath("request"));
+                if (!request.open(QIODevice::ReadOnly)) return 341;
+                const auto token=QString::fromLatin1(request.readAll()).trimmed();
+                request.close();
+                const QJsonObject row{{"assetVersionId",id},{"sourceNodeId","one"},{"alias","QA"},
+                    {"mediaPath",arguments.last()},{"isCurrent",true},{"shotIndex",1},{"prompt","qa"}};
+                const QJsonObject canvas{{"schemaVersion",1},{"projectId",id},{"canvasKind","free"},
+                    {"canvasId","close-qa"},{"episodeId",QJsonValue::Null},{"name","Close QA"},{"versions",QJsonArray{row}}};
+                if (writeBridgeReply(bridge,token,canvas).isEmpty() ||
+                    !waitUntil(backend,[&]{return !backend.canvasBusy() && backend.canSaveCanvas();}) ||
+                    !backend.setMarker(0,"keep")) return 342;
+                auto* dialog=win->findChild<QObject*>("canvasLeaveDialog");
+                auto choose=[&](const QString& action){
+                    if (!dialog || !dialog->property("visible").toBool()) return false;
+                    dialog->setProperty("choice",action);
+                    return QMetaObject::invokeMethod(dialog,"close");
+                };
+                if (!click(lookup(root,"winClose")) || !choose("cancel")) return 343;
+                settle();
+                if (!win->isVisible()) return 344;
+                const auto dir=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/projects/canvas-saves/"+id;
+                if (!QDir().mkpath(dir)) return 345;
+                QFile pointerFile(dir+"/current");
+                if (!pointerFile.open(QIODevice::WriteOnly|QIODevice::NewOnly)) return 346;
+                pointerFile.write("invalid");
+                pointerFile.close();
+                bool hid=false;
+                QObject tmpContext;
+                QObject::connect(win,&QWindow::visibleChanged,&tmpContext,[&](bool visible){if (!visible) hid=true;});
+                win->close(); settle();
+                if (!choose("save") || !waitUntil(backend,[&]{return hid && win->isVisible() && !backend.canvasBusy();}) ||
+                    !backend.sequenceJson().contains("keep") || !pointerFile.remove()) return 347;
+                win->close(); settle();
+                QLockFile lock(dir+"/project.lock");
+                if (!lock.tryLock() || !choose("save") || !waitUntil(backend,[&]{return !win->isVisible() && backend.canvasBusy();},1000)) return 348;
+                settle();
+                if (win->isVisible() || !backend.canvasBusy()) return 349;
+                lock.unlock();
+                if (!waitUntil(backend,[&]{return win->property("closePhase").toString()=="quit";}) ||
+                    win->isVisible() || !pointerFile.exists()) return 350;
+                return 0;
+            }
             for (bool program:{false,true}) {
                 auto* deck=lookup(root,program?"programMonitor":"sourceMonitor");
                 auto* seek=lookup(deck,"monitorScrubMouse");

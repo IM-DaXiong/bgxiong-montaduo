@@ -37,6 +37,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString formatSummary READ formatSummary NOTIFY projectChanged)
     Q_PROPERTY(int revision READ revision NOTIFY projectChanged)
     Q_PROPERTY(QString sequenceJson READ sequenceJson NOTIFY projectChanged)
+    Q_PROPERTY(bool exporting READ exporting NOTIFY exportChanged)
     Q_PROPERTY(QVariantList exportJobs READ exportJobs NOTIFY exportChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY projectChanged)
     Q_PROPERTY(QString proxyState READ proxyState NOTIFY proxyChanged)
@@ -208,7 +209,6 @@ public:
     Q_INVOKABLE QString ensureBinThumbs();
     Q_INVOKABLE void requestThumb(const QString& id, bool visible);
     Q_INVOKABLE void minimizeMainWindow();
-    Q_INVOKABLE void closeMainWindow();
     Q_INVOKABLE bool dropOnTimeline(const QString& assetId, int atFrame, const QString& trackId = {});
     Q_INVOKABLE bool importAndDropUrls(const QVariant& urls, int atFrame, const QString& trackId = {});
     Q_INVOKABLE bool arrangeByShot();
@@ -335,6 +335,7 @@ signals:
     void importRequested();
     void canvasWorkflowChanged();
     void confirmCanvasChange(const QString& name, const QString& purpose);
+    void closeSaveStarted();
     void canvasCloseApproved();
     void recentProjectsChanged();
     void agentRunChanged();
