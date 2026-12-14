@@ -501,12 +501,14 @@ private:
 #ifdef MONTADUO_HAS_MEDIA
     std::unique_ptr<montaduo::media::Engine> listener_;
 #endif
+    QString renderTargetIssue(const QString& path, const QJsonObject& expected = {});
     struct RenderJob {
         int id;
         QString path;
         QByteArray snapshot;
         qint64 revision;
         QString status;
+        QJsonObject target;
         bool canceled{};
         int percent{};
         QString error;

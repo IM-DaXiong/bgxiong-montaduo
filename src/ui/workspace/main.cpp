@@ -2411,6 +2411,31 @@ int main(int argc, char* argv[]) {
         auto samples=check.readAllStandardOutput();
         if (samples.size()<960000 || samples==QByteArray(samples.size(),0) || !backend.undo()) return 326;
         std::cout<<"PASS active cancel, retained target, frozen retry, late cancel"<<std::endl;
+        const auto unused=tmp.filePath("unused.png");
+        QImage still(64,64,QImage::Format_RGB32);
+        still.fill(Qt::yellow);
+        if (!still.save(unused) || !backend.importFiles({unused})) return 327;
+        if (backend.exportMediaFile(unused) || QImage(unused)!=still) return 328;
+        const auto changed=tmp.filePath("changed.png");
+        if (!backend.exportMediaFile(changed) || !still.save(changed) || !drain() ||
+            lastJob()["state"]!="failed" || QImage(changed)!=still) return 329;
+        std::cout<<"PASS unused original and changed destination protected"<<std::endl;
+        const auto late=tmp.filePath("late.mp4");
+        if (!backend.exportMediaFile(late)) return 330;
+        bool wrote=false;
+        const auto change=QObject::connect(&backend,&Backend::exportChanged,&app,[&] {
+            if (!wrote && lastJob()["state"]=="running" && lastJob()["percent"].toInt()>0) {
+                QFile file(late);
+                wrote=file.open(QIODevice::WriteOnly|QIODevice::NewOnly) && file.write("new") == 3;
+            }
+        });
+        const bool finished=drain();
+        QObject::disconnect(change);
+        QFile saved(late);
+        if (!finished || !wrote || lastJob()["state"]!="failed" ||
+            !lastJob()["error"].toString().contains("已变化") ||
+            !saved.open(QIODevice::ReadOnly) || saved.readAll()!="new") return 331;
+        std::cout<<"PASS external write during encoding preserved"<<std::endl;
         QFile captions(tmp.filePath("sample.srt"));
         if (!captions.open(QIODevice::WriteOnly)) return 201;
         captions.write("1\r\n00:00:01,000 --> 00:00:02,000\r\n中文 😀\r\n多行字幕\r\n\r\n2\r\n00:00:01,750 --> 00:00:03,000\r\n第二句\r\n");

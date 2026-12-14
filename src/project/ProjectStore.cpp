@@ -1220,6 +1220,23 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
     indexAssetLocked(db,record,state==SQLITE_ROW);
 }
 
+// Include unplaced, disabled and historical versions. Do not resolve every
+// asset on disk here: some originals can live on disconnected network drives.
+std::vector<std::string> ProjectStore::mediaPaths() const {
+    std::lock_guard lock(*mutex_);
+    auto stmt = prepare(db_.get(), "SELECT original_path,relative_path FROM media_object");
+    std::vector<std::string> paths;
+    int rc;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        const auto original = columnText(stmt.get(), 0);
+        const auto relative = columnText(stmt.get(), 1);
+        if (!original.empty()) paths.push_back(original);
+        if (!relative.empty()) paths.push_back(pathToUtf8(root_ / pathFromUtf8(relative)));
+    }
+    check(rc, db_.get(), "read protected media paths");
+    return paths;
+}
+
 std::optional<AssetVersionRecord> ProjectStore::getAsset(const Id& assetVersionId) const {
     std::lock_guard lock(*mutex_);
     return getAssetUnlocked(assetVersionId);

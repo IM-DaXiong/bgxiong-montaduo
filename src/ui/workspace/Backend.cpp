@@ -5740,8 +5740,29 @@ bool Backend::exportMediaPrompt(const QString& format,bool range,const QVariantM
 #endif
 }
 
-static QString renderTargetIssue(const QString& path) {
+QString Backend::renderTargetIssue(const QString& path, const QJsonObject& expected) {
     const QFileInfo destination(path);
+    if (!expected.isEmpty() && !samePathSizeMtime(expected,sourceFingerprint(path)))
+        return QStringLiteral("目标文件已变化，请另选文件重新导出");
+    if (session_) {
+        try {
+            const auto absolute=destination.absoluteFilePath();
+            const auto canonical=destination.canonicalFilePath();
+#ifdef Q_OS_WIN
+            constexpr auto sensitivity=Qt::CaseInsensitive;
+#else
+            constexpr auto sensitivity=Qt::CaseSensitive;
+#endif
+            for (const auto& media:session_->store().mediaPaths()) {
+                const auto original=QDir::cleanPath(QString::fromStdString(media));
+                if (original.compare(absolute,sensitivity)==0 ||
+                    (!canonical.isEmpty() && original.compare(canonical,sensitivity)==0))
+                    return QStringLiteral("请另选文件，不能覆盖原素材");
+            }
+        } catch (const std::exception&) {
+            return QStringLiteral("无法核对工程素材，请检查工程连接后重试");
+        }
+    }
     if (!destination.exists()) return {};
     if (!destination.isFile() || !destination.isWritable())
         return QStringLiteral("目标不可写，请更换文件或目录");
@@ -5810,6 +5831,7 @@ bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& 
         }
     }
     const QFileInfo destination(path);
+    const auto target=sourceFingerprint(path);
     if (const auto issue=renderTargetIssue(path); !issue.isEmpty()) {
         refresh(issue);
         return false;
@@ -5828,7 +5850,7 @@ bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& 
     const auto snapshot=QByteArray::fromStdString(nlohmann::json{
         {"output",parsed},{"sequence",montaduo::toJson(sequence)},{"media",media},{"beginFrame",first},{"endFrame",last}
     }.dump());
-    renders_.append(RenderJob{++nextRender_,path,snapshot,revision,"queued"});
+    renders_.append(RenderJob{++nextRender_,path,snapshot,revision,"queued",target});
     exportInProgress_=true;
     emit exportChanged();
     refresh(QStringLiteral("已加入导出队列"));
@@ -5891,7 +5913,7 @@ void Backend::startRender() {
     const auto snapshot=it->snapshot;
     runningRender_=it->id;
     it->status="running";
-    if (const auto issue=renderTargetIssue(path); !issue.isEmpty()) {
+    if (const auto issue=renderTargetIssue(path,it->target); !issue.isEmpty()) {
         it->error=issue;
         endRender(false);
         return;
@@ -5928,14 +5950,19 @@ void Backend::startRender() {
         bool promoted=false;
         const auto found=std::find_if(renders_.cbegin(),renders_.cend(),[this](const auto& j){return j.id==runningRender_;});
         if (found!=renders_.cend() && !found->canceled && code==0 && status==QProcess::NormalExit && QFileInfo(staged).size()>0) {
-            std::error_code ec;
-            std::filesystem::rename(montaduo::pathFromUtf8(staged.toStdString()),montaduo::pathFromUtf8(path.toStdString()),ec);
-            promoted=!ec;
+            const auto issue=renderTargetIssue(path,found->target);
+            if (issue.isEmpty()) {
+                std::error_code ec;
+                std::filesystem::rename(montaduo::pathFromUtf8(staged.toStdString()),montaduo::pathFromUtf8(path.toStdString()),ec);
+                promoted=!ec;
+            } else {
+                for (auto& job:renders_) if (job.id==runningRender_) job.error=issue;
+            }
         }
         if (!promoted) {
             const auto message=worker->readAllStandardOutput()+worker->readAllStandardError();
             qWarning().noquote()<<message;
-            for (auto& j:renders_) if (j.id==runningRender_ && !j.canceled)
+            for (auto& j:renders_) if (j.id==runningRender_ && !j.canceled && j.error.isEmpty())
                 j.error=message.contains("media_changed")?"原件已变更":message.contains("short_")?"请提高帧率":
                     message.contains("media_graph")?"检查素材和效果":code==0?"请关闭目标文件":"检查参数及空间";
         }
