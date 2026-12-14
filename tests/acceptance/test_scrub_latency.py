@@ -29,6 +29,21 @@ if not (root/"prepared").exists():
         requestId="batch",expectedRevision=0,operations=ops)))["ok"]
     (root/"prepared").touch()
 if "--prepare" in sys.argv: sys.exit(0)
+if "--gop" in sys.argv:
+    long_gop=root/"long.mp4"
+    run("ffmpeg","-y","-nostdin","-loglevel","error","-f","rawvideo","-pix_fmt","gray",
+        "-s","320x180","-r",24,"-i",root/"counter.gray","-vf","scale=3840:-2:flags=neighbor",
+        "-pix_fmt","yuv420p","-c:v","libx264","-preset","veryfast","-g",120,"-sc_threshold",0,
+        "-bf",3,"-threads",4,long_gop)
+    for path in (source,long_gop):
+        kinds=run("ffprobe","-v","error","-select_streams","v","-show_entries","frame=pict_type",
+            "-of","csv=p=0",path)
+        print(path.name,"I",kinds.count(b"I"),"B",kinds.count(b"B"),flush=True)
+        assert b"B" in kinds and (path!=long_gop or kinds.count(b"I")==1)
+        for mode in (["reverse-edges"] if path==source else ["source","reverse-edges"]):
+            result=run(app,"--self-test-latency",mode,path)
+            print(mode,result.decode(errors="replace").strip(),flush=True)
+    sys.exit(0)
 for seq in ([True] if "--timeline" in sys.argv else [False,True]):
     for i in range(3):
         result=run(app,"--self-test-latency","timeline" if seq else "source",project if seq else source)

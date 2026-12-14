@@ -2126,7 +2126,9 @@ int main(int argc, char* argv[]) {
         auto measure=[&](const char* label,int width) {
             std::vector<double> submit,ready;
             for (int i=0;i<=100;++i) {
-                const int n=(i*433+11)%(program?24000:120);
+                const int n=arguments.contains("reverse-edges")
+                    ? (i<51 ? 119-i : 100-i)
+                    : (i*433+11)%(program?24000:120);
                 auto image=[&]{return program?backend.programFrame():backend.sourceFrame();};
                 auto prior=image().cacheKey();
                 t.restart();
@@ -2220,6 +2222,31 @@ int main(int argc, char* argv[]) {
             !backend.duckMusic(music,speech,12,3,rev,true).isEmpty() || !backend.undo()) return 262;
         std::cout<<"PASS duck preview, apply, stale reject and undo"<<std::endl;
         std::cout<<"PASS dummy recording, countdown cancel, two takes, mute, undo and discard"<<std::endl;
+        return 0;
+    }
+    if (arguments.contains("--self-test-reverse-audio")) {
+        QTemporaryDir tmp;
+        const int evidence=arguments.indexOf("--evidence");
+        if (!tmp.isValid() || evidence<1 || evidence+2>=arguments.size()) return 310;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!backend.createProject(tmp.filePath("test"),"audio","Test",320,180,30,1) ||
+            !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"A1")) return 311;
+        auto audioClip=[&] {
+            auto tracks=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["audioTracks"].toArray();
+            return tracks.first().toObject()["clips"].toArray().first().toObject();
+        };
+        const auto before=audioClip();
+        backend.selectClip(before["clipId"].toString());
+        if (!backend.processClip("reverse",1,true)) return 312;
+        QElapsedTimer timer;
+        timer.start();
+        while (backend.processingClip() && timer.elapsed()<120000) {app.processEvents();QThread::msleep(10);}
+        const auto after=audioClip();
+        if (backend.processingClip() || before["timeline"]!=after["timeline"] ||
+            before["assetVersionId"]==after["assetVersionId"]) return 313;
+        const auto file=tmp.filePath("test/media/"+after["assetVersionId"].toString()+".wav");
+        if (!QFile::copy(file,QDir(arguments[evidence+1]).filePath("reversed.wav"))) return 314;
+        if (!backend.undo() || audioClip()!=before || !backend.redo() || audioClip()!=after) return 315;
         return 0;
     }
     if (arguments.contains("--self-test-processing")) {
@@ -2337,6 +2364,53 @@ int main(int argc, char* argv[]) {
         backend.clearProgramMarks();
         backend.manageExport(job,"retry");
         if (!drain() || QFileInfo(wave).size()!=192044) return 178;
+        const auto target=tmp.filePath("busy.mp4");
+        QFile sentinel(target);
+        if (!sentinel.open(QIODevice::WriteOnly) || sentinel.write("old")!=3) return 316;
+        sentinel.close();
+        auto intact=[&] {
+            QFile file(target);
+            return file.open(QIODevice::ReadOnly) && file.readAll()=="old";
+        };
+        auto lastJob=[&] {return backend.exportJobs().last().toMap();};
+#ifdef Q_OS_WIN
+        auto hold=[&] {return CreateFileW(target.toStdWString().c_str(),GENERIC_READ,FILE_SHARE_READ,
+                                          nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);};
+        auto lock=hold();
+        if (lock==INVALID_HANDLE_VALUE) return 317;
+        const auto count=backend.exportJobs().size();
+        const auto rejected=!backend.exportMediaFile(target) && backend.exportJobs().size()==count;
+        CloseHandle(lock);
+        if (!rejected || !intact() || !backend.exportMediaFile(target)) return 318;
+        lock=hold();
+        if (lock==INVALID_HANDLE_VALUE) return 319;
+        const auto blocked=drain() && lastJob()["state"]=="failed" && !lastJob()["error"].toString().isEmpty();
+        CloseHandle(lock);
+        if (!blocked || !intact()) return 320;
+        std::cout<<"PASS locked before queue and before start"<<std::endl;
+#endif
+        if (!backend.exportMediaFile(target)) return 321;
+        const int running=lastJob()["id"].toInt();
+        bool stopped=false;
+        auto stop=QObject::connect(&backend,&Backend::exportChanged,&app,[&] {
+            if (!stopped && lastJob()["state"]=="running" && lastJob()["percent"].toInt()>0) {
+                stopped=true;
+                backend.manageExport(running,"cancel");
+            }
+        });
+        const bool drained=drain();
+        QObject::disconnect(stop);
+        if (!drained || !stopped || !intact() || lastJob()["state"]!="canceled") return 322;
+        backend.manageExport(running,"retry");
+        if (!backend.setTrackMuted("A1",true) || backend.revision()==revision || !drain()) return 323;
+        backend.manageExport(running,"cancel");
+        if (lastJob()["state"]!="done" || lastJob()["revision"].toLongLong()!=revision) return 324;
+        QProcess check;
+        check.start("ffmpeg",{"-nostdin","-v","error","-i",target,"-vn","-f","s16le","-"});
+        if (!check.waitForFinished(30000) || check.exitCode()!=0) return 325;
+        auto samples=check.readAllStandardOutput();
+        if (samples.size()<960000 || samples==QByteArray(samples.size(),0) || !backend.undo()) return 326;
+        std::cout<<"PASS active cancel, retained target, frozen retry, late cancel"<<std::endl;
         QFile captions(tmp.filePath("sample.srt"));
         if (!captions.open(QIODevice::WriteOnly)) return 201;
         captions.write("1\r\n00:00:01,000 --> 00:00:02,000\r\n中文 😀\r\n多行字幕\r\n\r\n2\r\n00:00:01,750 --> 00:00:03,000\r\n第二句\r\n");

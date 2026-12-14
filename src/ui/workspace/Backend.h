@@ -451,7 +451,7 @@ private:
     quint64 indexRequest_ = 0;
     std::vector<int64_t> pts_;
     montaduo::Rational sourceTimeBase_{1,24};
-    bool variable_ = false;
+    bool variable_ = false, largeCfr_ = false;
     int displayIndex(int frame) const;
     int frameSlot(int index) const;
     montaduo::SourceTime sourceBoundary(int frame, bool exclusive) const;

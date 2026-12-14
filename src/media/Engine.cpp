@@ -1471,7 +1471,7 @@ bool Engine::prepareSource(int width,int height,Rational rate) {
 }
 
 bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
-                              int maxW, int maxH, Rational rate) {
+                              int maxW, int maxH, Rational rate, bool randomAccess) {
 #ifdef MONTADUO_STILL_IMAGE
     const auto suffix=QString::fromStdString(media.extension().string()).toLower();
     if (suffix==".png" || suffix==".jpeg" || suffix==".jpg") {
@@ -1509,6 +1509,11 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
             mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "hwaccel", hwAccel_.c_str());
     }
     auto* prod = reinterpret_cast<mlt_producer>(sourceProducer_);
+    // A single requested frame has an explicit position, never an advancing
+    // transport. MLT's shuttle mode seeks to the preceding keyframe without
+    // the extra two-second B-frame preroll used at normal playback speed.
+    mlt_producer_set_speed(prod,randomAccess ? 2.0 : 1.0);
+    mlt_properties_set_int(MLT_PRODUCER_PROPERTIES(prod),"seek_threshold",randomAccess ? 8 : 64);
     mlt_producer_seek(prod, static_cast<mlt_position>(frame));
     mlt_frame fr = nullptr;
     mlt_service_get_frame(MLT_PRODUCER_SERVICE(prod), &fr, 0);

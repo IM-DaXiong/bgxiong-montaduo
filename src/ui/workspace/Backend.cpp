@@ -1,4 +1,5 @@
 #include "Backend.h"
+#include <QtEndian>
 #include "CaptionAsr.h"
 #include "CanvasSyncCache.h"
 #include <nlohmann/json.hpp>
@@ -674,9 +675,21 @@ QString Backend::search(const QString& text) const {
     return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
 }
 
+static QString projectWriteFailure(const montaduo::project::SqliteError& e) {
+    if ((e.code & 255) == SQLITE_FULL)
+        return QStringLiteral("工程空间不足，请释放磁盘空间后重试");
+    return QStringLiteral("无法写入工程，请检查目录权限和磁盘连接后重试");
+}
+
 bool Backend::undo() {
     if (!session_) return false;
-    const auto result = session_->store().undo({}, newClipId("ui-undo"));
+    montaduo::CommitResult result;
+    try {
+        result = session_->store().undo({}, newClipId("ui-undo"));
+    } catch (const montaduo::project::SqliteError& e) {
+        refresh(projectWriteFailure(e));
+        return false;
+    }
     refresh(result.ok ? QStringLiteral("已撤销") : QStringLiteral("没有可撤销的操作"));
     if (result.ok) rebuildEngine();
     return result.ok;
@@ -684,7 +697,13 @@ bool Backend::undo() {
 
 bool Backend::redo() {
     if (!session_) return false;
-    const auto result = session_->store().redo({}, newClipId("ui-redo"));
+    montaduo::CommitResult result;
+    try {
+        result = session_->store().redo({}, newClipId("ui-redo"));
+    } catch (const montaduo::project::SqliteError& e) {
+        refresh(projectWriteFailure(e));
+        return false;
+    }
     refresh(result.ok ? QStringLiteral("已重做") : QStringLiteral("没有可重做的操作"));
     if (result.ok) rebuildEngine();
     return result.ok;
@@ -1017,7 +1036,7 @@ void Backend::renderPendingScrub() {
         }
         renderPendingScrub();
     });
-    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame, previewLimit, rate=sourceRate_,proxy=proxyFile_]() -> QImage {
+    worker->setFuture(QtConcurrent::run([graph = scrubGraph_, source = sourceMedia_, program, frame, previewLimit, rate=sourceRate_,proxy=proxyFile_,randomAccess=largeCfr_]() -> QImage {
         try {
             if (!program) {
                 auto image=proxyFrame(proxy,frame);
@@ -1029,7 +1048,7 @@ void Backend::renderPendingScrub() {
             std::vector<uint8_t> pixels;
             const bool decoded = program
                 ? graph->programReady && graph->engine->getFrameRgb(frame, width, height, pixels, previewLimit)
-                : !source.empty() && graph->engine->getMediaFrameRgb(source, frame, width, height, pixels, 0, 0, rate);
+                : !source.empty() && graph->engine->getMediaFrameRgb(source, frame, width, height, pixels, 0, 0, rate,randomAccess);
             return decoded ? rgbToImage(width, height, pixels) : QImage{};
         } catch (const std::exception&) {
             return {};
@@ -1329,6 +1348,7 @@ void Backend::updateSourceLength() {
         }
         sourceTimeBase_ = info.timeBase;
         variable_ = info.variable;
+        largeCfr_ = !info.variable && std::max(info.width,info.height)>=3840;
         const auto key = selectedAssetId_ + "|" + QString::fromStdString(montaduo::pathToUtf8(sourceMedia_));
         if (indexedSource_ != key) {
             indexedSource_ = key;
@@ -1476,7 +1496,13 @@ bool Backend::commitOps(std::vector<montaduo::Command> ops, const QString& label
     batch.sequenceId = before.sequenceId;
     batch.expectedRevision = before.revision;
     batch.operations = std::move(ops);
-    const auto result = store.commit(batch);
+    montaduo::CommitResult result;
+    try {
+        result = store.commit(batch);
+    } catch (const montaduo::project::SqliteError& e) {
+        refresh(projectWriteFailure(e));
+        return false;
+    }
     if (result.ok && finishingTimelineGesture) rebuildEngine(true);
     refresh(result.ok ? (label + " revision " + QString::number(result.newRevision))
                       : QString::fromStdString(result.error ? result.error->message : "edit failed"));
@@ -3345,8 +3371,14 @@ bool Backend::openRecentProject(const QString& path)
 bool Backend::renameAsset(const QString& assetVersionId, const QString& alias)
 {
     if (!session_ || assetVersionId.isEmpty() || alias.trimmed().isEmpty()) return false;
-    const auto result = session_->store().commitAlias(assetVersionId.toStdString(), alias.trimmed().toStdString(),
+    montaduo::CommitResult result;
+    try {
+        result = session_->store().commitAlias(assetVersionId.toStdString(), alias.trimmed().toStdString(),
                                                       "ui-alias-" + std::to_string(session_->store().currentRevision() + 1));
+    } catch (const montaduo::project::SqliteError& e) {
+        refresh(projectWriteFailure(e));
+        return false;
+    }
     refresh(result.ok ? ("Renamed to " + alias.trimmed() + " revision " + QString::number(result.newRevision))
                       : QString::fromStdString(result.error ? result.error->message : "rename failed"));
     return result.ok;
@@ -3560,6 +3592,55 @@ bool Backend::endVoice(bool keep) {
     } catch (const std::exception&) {refresh("录音保存失败，请检查工程目录");return false;}
 }
 
+// Only used on our private, freshly encoded PCM16 WAV. Reverse whole sample
+// frames so channel order is preserved. Failed/cancelled staging files are discarded.
+static bool reverseStagedPcm(const QString& path, const std::atomic_bool& cancelled) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadWrite)) return false;
+    const auto header=file.read(12);
+    if (header.size()!=12 || !header.endsWith("WAVE") ||
+        (!header.startsWith("RIFF") && !header.startsWith("RF64"))) return false;
+    int stride=0;
+    while (!cancelled) {
+        const auto chunk=file.read(8);
+        if (chunk.size()!=8) return false;
+        const qint64 size=qFromLittleEndian<quint32>(chunk.constData()+4);
+        const auto start=file.pos();
+        if (chunk.startsWith("fmt ")) {
+            auto fmt=file.read(16);
+            if (size<16 || fmt.size()!=16 || qFromLittleEndian<quint16>(fmt.constData()+14)!=16) return false;
+            stride=qFromLittleEndian<quint16>(fmt.constData()+12);
+            if (stride!=2*qFromLittleEndian<quint16>(fmt.constData()+2)) return false;
+        } else if (chunk.startsWith("data")) {
+            // The muxer writes data last. RF64 uses a sentinel chunk size.
+            qint64 left=start, right=file.size();
+            if (!stride || (right-left)%stride || (size!=right-left && size!=0xffffffffLL)) return false;
+            auto readReversed=[&](qint64 offset,qint64 bytes,QByteArray& block) {
+                if (!file.seek(offset)) return false;
+                block=file.read(bytes);
+                if (block.size()!=bytes) return false;
+                auto* p=block.data();
+                for (qint64 i=0,j=bytes-stride;i<j;i+=stride,j-=stride)
+                    std::swap_ranges(p+i,p+i+stride,p+j);
+                return true;
+            };
+            while (right-left>stride) {
+                if (cancelled) return false;
+                const auto bytes=std::min<qint64>(262144/stride,(right-left)/stride/2)*stride;
+                right-=bytes;
+                QByteArray a,b;
+                if (!readReversed(left,bytes,a) || !readReversed(right,bytes,b) ||
+                    !file.seek(left) || file.write(b)!=bytes ||
+                    !file.seek(right) || file.write(a)!=bytes) return false;
+                left+=bytes;
+            }
+            return !cancelled && file.flush();
+        }
+        if (!file.seek(start+size+(size&1))) return false;
+    }
+    return false;
+}
+
 // A retimed asset is a new, self-contained original in the project. All tools
 // (including older clients) consume its ordinary 1:1 source coordinates.
 bool Backend::processClip(const QString& action,double parameter,bool pitch) {
@@ -3729,7 +3810,6 @@ bool Backend::processClip(const QString& action,double parameter,bool pitch) {
             }
             if (audio) {
                 QStringList filters{"aresample=48000"};
-                if (reverse) filters<<"areverse";
                 if (freeze) filters<<"volume=0";
                 if (speed && pitch) filters<<"atempo="+number(factor);
                 if (speed && !pitch) filters<<"asetrate="+QString::number(qRound(48000*factor))<<"aresample=48000";
@@ -3738,7 +3818,11 @@ bool Backend::processClip(const QString& action,double parameter,bool pitch) {
                 filters<<"apad"<<("atrim=duration="+len)<<"asetpts=PTS-STARTPTS";
                 auto a=args;
                 a<<"-map"<<"0:a:0"<<"-vn"<<"-af"<<filters.join(',')<<"-c:a"<<"pcm_s16le"<<"-t"<<len<<audioOut;
-                if (!encode(a)) return {};
+                if (reverse) {
+                    a.insert(a.size()-1,"-rf64");
+                    a.insert(a.size()-1,"auto");
+                }
+                if (!encode(a) || (reverse && !reverseStagedPcm(audioOut,*token))) return {};
             }
             if (audio && video && !encode({"-nostdin","-v","error","-xerror","-i",videoOut,"-i",audioOut,
                                            "-map","0:v:0","-map","1:a:0","-c","copy",path})) return {};
@@ -4177,6 +4261,9 @@ bool Backend::editBin(const QStringList& ids,const QString& action,const QString
         if (r.ok && action=="remove" && ids.contains(selectedAssetId_)) selectAsset({});
         refresh(r.ok?QStringLiteral("已更新素材箱"):QString::fromStdString(r.error->message));
         return r.ok;
+    } catch (const montaduo::project::SqliteError& e) {
+        refresh(projectWriteFailure(e));
+        return false;
     } catch (const std::exception& ex) { refresh(QString::fromUtf8(ex.what())); return false; }
 }
 
@@ -5653,6 +5740,27 @@ bool Backend::exportMediaPrompt(const QString& format,bool range,const QVariantM
 #endif
 }
 
+static QString renderTargetIssue(const QString& path) {
+    const QFileInfo destination(path);
+    if (!destination.exists()) return {};
+    if (!destination.isFile() || !destination.isWritable())
+        return QStringLiteral("目标不可写，请更换文件或目录");
+#ifdef Q_OS_WIN
+    // Probe delete sharing without truncating or marking the target for deletion.
+    // Replacement still has to succeed after encoding.
+    const auto native=QDir::toNativeSeparators(destination.absoluteFilePath()).toStdWString();
+    const auto handle=CreateFileW(native.c_str(),DELETE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                                  nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (handle!=INVALID_HANDLE_VALUE) CloseHandle(handle);
+    else {
+        const auto error=GetLastError();
+        if (error==ERROR_SHARING_VIOLATION || error==ERROR_LOCK_VIOLATION)
+            return QStringLiteral("目标文件被占用，请关闭后重试或更换文件名");
+    }
+#endif
+    return {};
+}
+
 bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& settings) {
 #ifdef MONTADUO_HAS_MEDIA
     if (!session_ || session_->store().sequenceIds().empty()) return false;
@@ -5702,8 +5810,9 @@ bool Backend::exportMediaFile(const QString& path,bool range,const QVariantMap& 
         }
     }
     const QFileInfo destination(path);
-    if (destination.exists() && (!destination.isFile() || !destination.isWritable())) {
-        refresh("目标不可写，请更换文件或目录");return false;
+    if (const auto issue=renderTargetIssue(path); !issue.isEmpty()) {
+        refresh(issue);
+        return false;
     }
     auto options=QJsonObject::fromVariantMap(settings);
     options.insert("progress",true);
@@ -5782,6 +5891,11 @@ void Backend::startRender() {
     const auto snapshot=it->snapshot;
     runningRender_=it->id;
     it->status="running";
+    if (const auto issue=renderTargetIssue(path); !issue.isEmpty()) {
+        it->error=issue;
+        endRender(false);
+        return;
+    }
     auto* worker=exportWorker_=new QProcess(this);
     auto temporary=std::make_shared<QTemporaryDir>(QFileInfo(path).absolutePath()+"/.render-XXXXXX");
     if (!temporary->isValid()) {endRender(false);return;}

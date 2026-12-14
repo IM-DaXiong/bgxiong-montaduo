@@ -196,8 +196,39 @@ int main() {
             const auto renamed = store.commitAlias("av-alias", "after", "alias-1");
             CHECK(renamed.ok);
             CHECK(store.getAsset("av-alias")->alias == "after");
+            // Force a real SQLITE_FULL specifically during history persistence.
+            auto fullDuringHistory = [&](auto action) {
+                auto db = store.raw();
+                auto sql = [&](const char* s) {
+                    project::check(sqlite3_exec(db, s, nullptr, nullptr, nullptr), db, "capacity fixture");
+                };
+                auto revision = store.currentRevision();
+                sql("CREATE TABLE qa_growth(data BLOB);"
+                    "CREATE TEMP TRIGGER limited BEFORE INSERT ON main.history_stack BEGIN "
+                    "INSERT INTO qa_growth VALUES(zeroblob(1048576)); END;"
+                    "PRAGMA max_page_count=1;");
+                bool full = false;
+                try { action(); }
+                catch (const project::SqliteError& e) {
+                    full = e.code == SQLITE_FULL && std::string(e.what()).find("insert history") != std::string::npos;
+                }
+                sql("PRAGMA max_page_count=1073741823; DROP TRIGGER limited; DROP TABLE qa_growth;");
+                return full && store.currentRevision() == revision;
+            };
+            CHECK(fullDuringHistory([&] { store.undo({}, "fail-undo"); }));
+            CHECK(store.getAsset("av-alias")->alias == "after");
             const auto undone = store.undo(renamed.undoToken, "alias-undo");
             CHECK(undone.ok);
+            CHECK(store.getAsset("av-alias")->alias == "before");
+            CHECK(fullDuringHistory([&] { store.redo({}, "fail-redo"); }));
+            CHECK(fullDuringHistory([&] { store.commitAlias("av-alias", "bad", "fail-alias"); }));
+            EditBatch failed;
+            failed.projectId = "alias-demo";
+            failed.sequenceId = "seq-1";
+            failed.expectedRevision = store.currentRevision();
+            failed.requestId = "fail-edit";
+            failed.operations = {SetMarker{0, "full"}};
+            CHECK(fullDuringHistory([&] { store.commit(failed); }));
             CHECK(store.getAsset("av-alias")->alias == "before");
             const auto redone = store.redo(undone.undoToken, "alias-redo");
             CHECK(redone.ok);

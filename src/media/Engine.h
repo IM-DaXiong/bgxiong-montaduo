@@ -114,7 +114,7 @@ public:
                      int maxDimension = 0);
     bool prepareSource(int width, int height, Rational rate);
     bool getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
-                          int maxW = 0, int maxH = 0, Rational rate = {0,1});
+                          int maxW = 0, int maxH = 0, Rational rate = {0,1}, bool randomAccess = false);
     bool getMediaAudioPeaks(const std::filesystem::path& media, int64_t beginFrame, int64_t endFrame, int buckets,
                             std::vector<float>& peaks);
     void setHwAccel(std::string name);

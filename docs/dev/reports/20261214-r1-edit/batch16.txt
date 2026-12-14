@@ -1,0 +1,115 @@
+a14-results
+0 source open_ms=707
+4k first_ms=236
+4k n=100 errors=0 submit_ms=0.1952,0.2685 ready_ms=138.099,156.615
+proxy first_ms=18
+proxy n=100 errors=0 submit_ms=0.1491,0.3055 ready_ms=15.7597,30.97
+1 source open_ms=605
+4k first_ms=224
+4k n=100 errors=0 submit_ms=0.2038,0.3692 ready_ms=138.44,171.93
+proxy first_ms=32
+proxy n=100 errors=0 submit_ms=0.2153,0.4773 ready_ms=30.604,31.9865
+2 source open_ms=1658
+4k first_ms=230
+4k n=100 errors=0 submit_ms=0.2071,0.4229 ready_ms=139.999,171.313
+proxy first_ms=16
+proxy n=100 errors=0 submit_ms=0.1773,0.2314 ready_ms=16.0886,31.5153
+0 timeline open_ms=3607
+1000clips first_ms=57
+1000clips n=100 errors=0 submit_ms=0.0267,0.0558 ready_ms=62.4544,63.9529
+1 timeline open_ms=6861
+1000clips first_ms=67
+1000clips n=100 errors=0 submit_ms=0.0345,0.0628 ready_ms=77.2317,92.875
+2 timeline open_ms=5405
+1000clips first_ms=61
+1000clips n=100 errors=0 submit_ms=0.0273,0.0857 ready_ms=62.4876,78.4598
+
+a14-gop
+4k.mp4 I 15 B 60
+reverse-edges source open_ms=669
+4k first_ms=302
+4k n=100 errors=0 submit_ms=0.2034,0.4609 ready_ms=139.893,188.294
+proxy first_ms=16
+proxy n=100 errors=0 submit_ms=0.1749,0.2626 ready_ms=15.8659,31.6462
+long.mp4 I 1 B 74
+source source open_ms=612
+4k first_ms=235
+4k n=100 errors=0 submit_ms=0.2097,0.4497 ready_ms=280.023,433.844
+proxy first_ms=16
+proxy n=100 errors=0 submit_ms=0.1662,0.2108 ready_ms=15.785,31.542
+reverse-edges source open_ms=621
+4k first_ms=482
+4k n=100 errors=0 submit_ms=0.2018,0.346 ready_ms=280.647,405.149
+proxy first_ms=16
+proxy n=100 errors=0 submit_ms=0.1718,0.3096 ready_ms=15.879,30.9945
+
+proc16
+PASS 12-frame dissolve, linked crossfade, insufficient handles, undo
+speed source · 2×
+reverse source · 倒放
+freeze source · 定格
+denoise source · 降噪
+normalize source · 响度归一
+cancel 已取消处理
+speed 0 []
+reverse 0 []
+reverse stereo sample pairs 480000
+freeze 0 []
+denoise 0 []
+normalize 0 []
+reverse 600s stereo sample pairs 28800000 undo redo OK
+
+r1-domain
+PASS: domain split fixture, collision, lock, ripple, 23.976, idempotent commit, reopen, music budget gate, add-track, unlink, alias undo
+
+history16
+PASS same name and size rejected, matching content restored
+PASS last 50 edits undo and redo across process restarts
+
+export16
+0 first bytes=960512 status=已导出成片
+frames=240 pcmBytes=960512 same=1 revision=1
+PASS locked before queue and before start
+PASS active cancel, retained target, frozen retry, late cancel
+PASS subtitle SRT, VTT, undo, redo
+PASS PNG, frozen WAV range, queued cancel, preserve and retry
+b''
+0 first bytes=960512 status=已导出成片
+frames=240 pcmBytes=960512 same=1 revision=1
+PASS locked before queue and before start
+PASS active cancel, retained target, frozen retry, late cancel
+PASS subtitle SRT, VTT, undo, redo
+PASS PNG, frozen WAV range, queued cancel, preserve and retry
+b''
+0 first bytes=960512 status=已导出成片
+frames=240 pcmBytes=960512 same=1 revision=1
+PASS locked before queue and before start
+PASS active cancel, retained target, frozen retry, late cancel
+PASS subtitle SRT, VTT, undo, redo
+PASS PNG, frozen WAV range, queued cancel, preserve and retry
+b''
+
+qa16
+domain 0
+test_cli_edits 0
+test_p3_edits 0
+test_p1_resilience 0
+test_package 0
+test_visual 0
+test_captions 0
+render_snapshot_smoke 0
+test_p5_export_contract 0
+test_source_audio 0
+test_source_migration 0
+test_mcp_edits 0
+test_canvas_sync_cache 0
+host_canvas_smoke 0
+test_timeline_workspace 0
+mixed 0
+mixed canvas: typed import, replay, invalid packets, immutable IDs and unchanged sequence passed
+--self-test-bin 0
+--self-test-edits 0
+--self-test-actions 0
+--self-test-layout 0
+0 PASS vertical rate, JKL, EOF restart, audio tail black, VFR step and range
+history 0

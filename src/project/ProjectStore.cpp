@@ -124,11 +124,12 @@ void ensureHistory(sqlite3* db) {
           db, "history_stack schema");
 }
 
-void persistHistory(sqlite3* db, const std::vector<UndoState>& undo, const std::vector<UndoState>& redo) {
+void persistHistory(sqlite3* db, const HistoryStack& undo, const HistoryStack& redo) {
     ensureHistory(db);
     check(sqlite3_exec(db, "DELETE FROM history_stack;", nullptr, nullptr, nullptr), db, "clear history_stack");
-    auto insertAll = [&](const char* kind, const std::vector<UndoState>& items) {
-        for (const auto& state : items) {
+    auto insertAll = [&](const char* kind, const HistoryStack& items) {
+        for (const auto& item : items) {
+            const auto& state = *item;
             auto stmt = prepare(db, "INSERT INTO history_stack(kind,revision,snapshot_json,request_id) VALUES(?,?,?,?)");
             bindText(stmt.get(), 1, kind);
             bindInt64(stmt.get(), 2, state.revision);
@@ -141,7 +142,7 @@ void persistHistory(sqlite3* db, const std::vector<UndoState>& undo, const std::
     insertAll("redo", redo);
 }
 
-void loadHistory(sqlite3* db, std::vector<UndoState>& undo, std::vector<UndoState>& redo) {
+void loadHistory(sqlite3* db, HistoryStack& undo, HistoryStack& redo) {
     ensureHistory(db);
     auto stmt = prepare(db, "SELECT kind,revision,snapshot_json,request_id FROM history_stack ORDER BY id");
     while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
@@ -150,8 +151,7 @@ void loadHistory(sqlite3* db, std::vector<UndoState>& undo, std::vector<UndoStat
         state.snapshotJson = columnText(stmt.get(), 2);
         state.requestId = columnText(stmt.get(), 3);
         const auto kind = columnText(stmt.get(), 0);
-        if (kind == "redo") redo.push_back(std::move(state));
-        else undo.push_back(std::move(state));
+        (kind == "redo" ? redo : undo).push_back(std::make_shared<const UndoState>(std::move(state)));
     }
 }
 
@@ -645,7 +645,7 @@ void ProjectStore::saveRateCopy(const std::filesystem::path& destination,Rationa
             bindText(rev.get(),4,"frame_rate_copy");
             check(sqlite3_step(rev.get()),db,"rate revision");
             copy.persistSequence(db,seq);
-            copy.saveUndoLocked(db,before.revision,before,request);
+            stageUndo(copy.undo_,before.revision,before,request);
             copy.redo_.clear();
             persistHistory(db,copy.undo_,copy.redo_);
             tx.commit();
@@ -854,9 +854,9 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         bindText(cursor.get(), 2, *batch.runId);
         check(sqlite3_step(cursor.get()), db_.get(), "update event cursor");
     }
-    saveUndoLocked(db_.get(), before.revision, before, batch.requestId);
-    redo_.clear();
-    persistHistory(db_.get(), undo_, redo_);
+    auto pending = undo_;
+    stageUndo(pending, before.revision, before, batch.requestId);
+    persistHistory(db_.get(), pending, {});
     if (const char* crash = std::getenv("MONTADUO_TEST_CRASH")) {
         // Acceptance hook: abort without running Transaction::commit so WAL recovery
         // must restore the complete pre-transaction revision.
@@ -869,10 +869,12 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         }
     }
     tx.commit();
+    undo_.swap(pending);
+    redo_.clear();
     return result;
 }
 
-void ProjectStore::saveUndoLocked(sqlite3* /*db*/, int64_t revisionBefore, const Sequence& before, const Id& requestId,
+void ProjectStore::stageUndo(HistoryStack& pending, int64_t revisionBefore, const Sequence& before, const Id& requestId,
                                  const nlohmann::json& extras) {
     UndoState state;
     state.revision = revisionBefore;
@@ -880,8 +882,8 @@ void ProjectStore::saveUndoLocked(sqlite3* /*db*/, int64_t revisionBefore, const
     if (!extras.is_null() && !extras.empty()) snap["_extras"] = extras;
     state.snapshotJson = snap.dump();
     state.requestId = requestId;
-    undo_.push_back(std::move(state));
-    while (static_cast<int>(undo_.size()) > kUndoLimit) undo_.erase(undo_.begin());
+    pending.push_back(std::make_shared<const UndoState>(std::move(state)));
+    while (static_cast<int>(pending.size()) > kUndoLimit) pending.erase(pending.begin());
 }
 
 static nlohmann::json binState(sqlite3* db, const Id& id) {
@@ -949,7 +951,7 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
         check(sqlite3_step(stmt.get()), db_.get(), "max revision");
         return sqlite3_column_int64(stmt.get(), 0);
     }();
-    const auto& state = undo_.back();
+    const auto& state = *undo_.back();
     if (!undoToken.empty() && undoToken != "undo-" + std::to_string(state.revision + 1) &&
         undoToken != "undo-" + std::to_string(current)) {
         result.conflictCode = "undo_conflict";
@@ -972,11 +974,15 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     auto liveSnap = toJson(live);
     auto redoExtras = currentAliasExtras(db_.get(), before);
     if (!redoExtras.empty()) liveSnap["_extras"] = redoExtras;
-    redo_.push_back(UndoState{current, liveSnap.dump(), requestId});
-    undo_.pop_back();
-    persistHistory(db_.get(), undo_, redo_);
+    auto pending = redo_;
+    auto remaining = undo_;
+    pending.push_back(std::make_shared<const UndoState>(UndoState{current, liveSnap.dump(), requestId}));
+    remaining.pop_back();
+    persistHistory(db_.get(), remaining, pending);
     applyAliasExtrasLocked(db_.get(), before);
     tx.commit();
+    redo_.swap(pending);
+    undo_.swap(remaining);
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
@@ -991,7 +997,7 @@ CommitResult ProjectStore::redo(const Id& /*undoToken*/, const Id& requestId) {
         result.error = OperationError{-1, "nothing_to_redo", "redo stack is empty"};
         return result;
     }
-    const auto snap = nlohmann::json::parse(redo_.back().snapshotJson);
+    const auto snap = nlohmann::json::parse(redo_.back()->snapshotJson);
     auto restored = sequenceFromJson(snap);
     auto cur = prepare(db_.get(), "SELECT MAX(revision) FROM revision");
     check(sqlite3_step(cur.get()), db_.get(), "max");
@@ -1009,11 +1015,15 @@ CommitResult ProjectStore::redo(const Id& /*undoToken*/, const Id& requestId) {
     auto liveSnap = toJson(live);
     auto undoExtras = currentAliasExtras(db_.get(), snap);
     if (!undoExtras.empty()) liveSnap["_extras"] = undoExtras;
-    undo_.push_back(UndoState{current, liveSnap.dump(), requestId});
-    redo_.pop_back();
-    persistHistory(db_.get(), undo_, redo_);
+    auto pending = undo_;
+    auto remaining = redo_;
+    pending.push_back(std::make_shared<const UndoState>(UndoState{current, liveSnap.dump(), requestId}));
+    remaining.pop_back();
+    persistHistory(db_.get(), pending, remaining);
     applyAliasExtrasLocked(db_.get(), snap);
     tx.commit();
+    undo_.swap(pending);
+    redo_.swap(remaining);
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
@@ -1078,10 +1088,12 @@ CommitResult ProjectStore::editBin(const std::vector<Id>& selected,const std::st
     auto seq = before;
     seq.revision = next;
     persistSequence(db_.get(), seq);
-    saveUndoLocked(db_.get(), before.revision, before, requestId, extras);
-    redo_.clear();
-    persistHistory(db_.get(), undo_, redo_);
+    auto pending = undo_;
+    stageUndo(pending, before.revision, before, requestId, extras);
+    persistHistory(db_.get(), pending, {});
     tx.commit();
+    undo_.swap(pending);
+    redo_.clear();
     result.ok = true;
     result.newRevision = next;
     result.receiptId = "rcpt-" + requestId;

@@ -110,6 +110,8 @@ struct UndoState {
     std::string requestId;
 };
 
+using HistoryStack = std::vector<std::shared_ptr<const UndoState>>;
+
 class ProjectStore {
 public:
     static ProjectStore create(const std::filesystem::path& directory, const std::string& projectId,
@@ -187,7 +189,7 @@ private:
     std::optional<OperationError> validateEdits(const Sequence&,const Sequence&) const;
     void persistSequence(sqlite3* db, const Sequence& seq);
     Sequence readSequence(sqlite3* db, const Id& sequenceId) const;
-    void saveUndoLocked(sqlite3* db, int64_t revisionBefore, const Sequence& before, const Id& requestId,
+    static void stageUndo(HistoryStack& pending, int64_t revisionBefore, const Sequence& before, const Id& requestId,
                         const nlohmann::json& extras = {});
     std::optional<AssetVersionRecord> getAssetUnlocked(const Id& id) const;
     void upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& record);
@@ -196,8 +198,8 @@ private:
     std::filesystem::path root_;
     Id projectId_;
     DbPtr db_;
-    std::vector<UndoState> undo_;
-    std::vector<UndoState> redo_;
+    HistoryStack undo_;
+    HistoryStack redo_;
 };
 
 }  // namespace montaduo::project
