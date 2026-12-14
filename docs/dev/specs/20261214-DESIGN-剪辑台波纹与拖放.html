@@ -1,0 +1,28 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>剪辑台 · 波纹与拖放 R1</title>
+<style>
+*{box-sizing:border-box}body{margin:4vw auto;width:min(1100px,94vw);background:#11151b;color:#ebeff4;font:15px/1.6 "Microsoft YaHei",sans-serif}header,nav,.line{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}header{margin-bottom:18px}small,aside{color:#abc0ce}strong{font-size:22px}main{display:grid;grid-template-columns:1fr 2fr;gap:12px}section,article{background:#1b222d;border-radius:10px;padding:18px;min-width:0}article{margin-top:12px}button{border:1px solid #445361;background:#293543;color:#eee;border-radius:6px;padding:9px 13px;cursor:pointer}button:hover,button:focus{background:#385577}em{font-style:normal;color:#6bdfca}#src{touch-action:none;cursor:grab;background:#10161c;margin:14px 0 6px;position:relative}svg{display:block;width:100%;height:140px}#src:after{content:"";position:absolute;inset:0 25%;background:#3bcbc521;border-inline:2px solid #68e1c4}p{margin:14px 0}#tracks{margin:20px 0 12px;position:relative}.row{margin-bottom:4px;height:60px;position:relative;background:#111722}.row b{display:block;position:absolute;top:0;bottom:0;text-align:center;line-height:60px;background:#355b90;border:1px solid #192332;overflow:hidden;border-radius:4px}.row+ .row b{background:#206456}.row b.mid{border:2px solid #9ccefc}.row b.drop{background:#227b68;border:2px dashed #71e6ba}i{position:absolute;top:-10px;bottom:-4px;width:2px;background:#ffc167;pointer-events:none}#status{color:#ffc167}footer{margin-top:14px} @media(max-width:720px){main{grid-template-columns:1fr}body{font-size:13px}.row b{font-size:11px}}
+</style><header><strong>剪辑台　/　波纹与拖放</strong><small>交互草案 R1　·　2026-12-14　·　示意数据</small></header>
+<main><section><div class=line><b>媒体池</b><button id=rename>模拟改名同步</button></div><p>视频　雨夜 · 推镜</p><p>图片　雨夜 · 路灯</p><p><em id=title>音频　雨夜 · 街声</em></p><aside>本地别名　环境声</aside></section>
+<section><div class=line><b>原片　/　音频</b><em>入 24　出 71　·　48 帧</em></div><div id=src><svg id=wave viewBox="0 0 600 140" preserveAspectRatio="none"></svg></div><div class=line><small>拖动波形至 A1 空位</small><small>浅色峰值　深色能量</small></div></section></main>
+<article><nav><button id=l>向前剪　Ctrl Shift [</button><button id=r>向后剪　Ctrl Shift ]</button><button id=lock>锁定 A1</button><button id=reset>恢复示例</button></nav><div id=tracks><div class=row id=v></div><div class=row id=a></div><i id=head></i></div><div class=line><span id=status></span><small>可见区间　60–259 帧</small></div></article>
+<footer><small>演示范围　P1 来源名　·　P2 向左右波纹修剪　·　P3 双层波形　·　P4 / P5 拖动反馈与落位</small></footer>
+<script>
+const $=id=>document.getElementById(id)
+let cut=0,locked=false,drag=false,drop=null,renamed=false
+for(let x=0;x<600;x+=2){let k=x%151<12?.07:.65+.27*Math.sin(x*.06)**2;for(let [amp,color] of [[k*64,'#55998b'],[k*(18+17*Math.sin(x*.04)**2),'#206156']])$('wave').innerHTML+='<rect x="'+x+'" y="'+(70-amp)+'" width="1.7" height="'+2*amp+'" fill="'+color+'"/>'}
+function draw(msg,ghost=null){
+const pos=cut===32?100:132, block=(start,len,name,cls='')=>'<b class="'+cls+'" style="left:'+((start-60)/2)+'%;width:'+len/2+'%">'+name+'</b>'
+for(let key of ['v','a'])$(key).innerHTML=block(60,40,key==='v'?'V1':'A1')+block(100,80-cut,'推镜','mid')+block(180-cut,20,'后片')
+if(ghost!==null||drop!==null)$('a').innerHTML+=block(ghost??drop,48,'环境声','drop')
+$('head').style.left=(pos-60)/2+'%';$('lock').textContent=locked?'解锁 A1':'锁定 A1';$('status').textContent='播放头 '+pos+'　'+msg
+}
+function trim(n){if(locked)return draw('A1 已锁定，未修改');if(cut)return draw('已在剪点');cut=n;if(drop!==null)drop-=n;draw('已移除 '+n+' 帧，声画同步收拢')}
+$('l').onclick=()=>trim(32);$('r').onclick=()=>trim(48);$('reset').onclick=()=>{cut=0;drop=null;locked=false;draw('选中 [100,180)')};$('lock').onclick=()=>{locked=!locked;draw(locked?'A1 已锁定':'A1 已解锁')}
+$('rename').onclick=()=>{$('title').textContent=(renamed=!renamed)?'音频　雨夜 · 车流':'音频　雨夜 · 街声'}
+onkeydown=e=>{if(e.key==='Escape'){drag=false;draw('取消拖放')}if(!e.repeat&&e.ctrlKey&&e.shiftKey&&['BracketLeft','BracketRight'].includes(e.code)){e.preventDefault();trim(e.code==='BracketLeft'?32:48)}}
+$('src').onpointerdown=e=>{drag=true;$('src').setPointerCapture(e.pointerId)}
+function target(e){let t=$('a').getBoundingClientRect(),f=60+Math.round(200*(e.clientX-t.left)/t.width);if(Math.abs(f-200+cut)<=2)f=200-cut;return !locked&&drop===null&&e.clientY>=t.top&&e.clientY<t.bottom&&f>=200-cut&&f<=212?f:null}
+$('src').onpointermove=e=>{if(drag){let f=target(e);draw(f===null?'请放到 A1 空位':'预计落点 '+f,f)}}
+$('src').onpointerup=e=>{if(!drag)return;drag=false;let f=target(e);if(f!==null)drop=f;draw(f===null?'未落轨':'落轨 ['+f+','+(f+48)+')')}
+$('src').onpointercancel=()=>{drag=false;draw('取消拖放')};$('reset').click()
+</script></html>
