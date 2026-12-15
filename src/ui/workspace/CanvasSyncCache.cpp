@@ -14,6 +14,8 @@
 #include <QJsonValue>
 #include <QLockFile>
 #include <QSaveFile>
+#include <QScopeGuard>
+#include <utility>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QUuid>
@@ -96,6 +98,22 @@ QString sha256HexBytes(const QByteArray& bytes) {
     return toHexLower(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256));
 }
 
+static thread_local ProgressScope::Sink report;
+static thread_local QString stage;
+
+ProgressScope::ProgressScope(Sink sink) : previous(std::exchange(report, std::move(sink))) { stage.clear(); }
+ProgressScope::~ProgressScope() { report = std::move(previous); stage.clear(); }
+
+static void progress(const QString& text) {
+    stage = text;
+    if (report) report(text);
+}
+
+static void bytesProgress(const QString& action, qint64 done, qint64 size) {
+    if (report && size >= 1024 * 1024)
+        report(stage + QStringLiteral("\n%1 %2/%3 MB").arg(action).arg(done / 1048576.0, 0, 'f', 1).arg(size / 1048576.0, 0, 'f', 1));
+}
+
 QString sha256HexFile(const QString& path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return {};
@@ -104,6 +122,7 @@ QString sha256HexFile(const QString& path) {
         const auto chunk = file.read(1024 * 1024);
         if (chunk.isEmpty()) break;
         hash.addData(chunk);
+        bytesProgress(QStringLiteral("校验"), file.pos(), file.size());
     }
     return toHexLower(hash.result());
 }
@@ -178,6 +197,7 @@ SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool compu
     const auto versions = snapshot.value(QStringLiteral("versions")).toArray();
     rows.reserve(static_cast<size_t>(versions.size()));
     for (const auto& itemValue : versions) {
+        progress(QStringLiteral("核对源文件 %1/%2").arg(rows.size()).arg(versions.size()));
         const auto item = itemValue.toObject();
         auto assetVersionId = item.value(QStringLiteral("assetVersionId")).toString();
         if (assetVersionId.isEmpty()) assetVersionId = item.value(QStringLiteral("id")).toString();
@@ -288,6 +308,13 @@ RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const 
     QDir().mkpath(mediaRoot);
 
     for (qsizetype index = 0; index < versions.size(); ++index) {
+        auto update = [&](qsizetype done) {
+            progress(QStringLiteral("文件 %1/%2 · 复制 %3 · 复用 %4 · 失败 %5")
+                .arg(done).arg(versions.size()).arg(result.stats.copiedFiles)
+                .arg(result.stats.reusedFiles).arg(result.stats.missing));
+        };
+        update(index);
+        const auto finish = qScopeGuard([&] { update(index + 1); });
         auto row = versions.at(index).toObject();
         const auto version = row.value(QStringLiteral("assetVersionId")).toString();
         if (version.isEmpty()) continue;
@@ -338,6 +365,7 @@ RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const 
                 }
                 staged.addData(chunk);
                 written += chunk.size();
+                bytesProgress(QStringLiteral("复制"), written, expected);
             }
             if (written!=expected || QString::fromLatin1(staged.result().toHex())!=sourceSha || sha256HexFile(original)!=sourceSha) {
                 copy.cancelWriting();
@@ -487,7 +515,9 @@ CacheLookup readValidatedCache(const QString& projectId, const QString& expected
         lookup.reason = QStringLiteral("db-digest-mismatch");
         return lookup;
     }
+    int verified = 0;
     for (const auto& value : meta->media) {
+        progress(QStringLiteral("核对缓存文件 %1/%2").arg(verified++).arg(meta->media.size()));
         const auto row = value.toObject();
         if (row.value(QStringLiteral("unavailable")).toBool()) continue;
         const auto relative = row.value(QStringLiteral("relativePath")).toString();
@@ -576,7 +606,9 @@ PublishResult publishCacheGeneration(const QString& projectId,
         result.error = QStringLiteral("无法复制工程数据库");
         return result;
     }
+    int saved = 0;
     for (const auto& value : mediaManifest) {
+        progress(QStringLiteral("保存缓存文件 %1/%2").arg(saved++).arg(mediaManifest.size()));
         const auto row = value.toObject();
         if (row.value(QStringLiteral("unavailable")).toBool()) continue;
         const auto relative = row.value(QStringLiteral("relativePath")).toString();

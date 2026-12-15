@@ -25,6 +25,23 @@
 #include "media/Engine.h"
 #endif
 
+struct CanvasActivity {
+    qint64 lastMs = 0;
+    int phase = 0;
+    int done = -1;
+    bool advance(const QJsonObject& event, qint64 now) {
+        const auto name = event["phase"].toString();
+        const int next = event.contains("projectId") ? 1 : name == "scan" ? 2 : name == "probe" ? 3 : 0;
+        const int count = next == 1 ? 0 : event["done"].toInt(-1);
+        if (!next || next < phase || count < 0 || (phase == next && count <= done)) return false;
+        phase = next;
+        done = count;
+        lastMs = now;
+        return true;
+    }
+    bool expired(qint64 now) const { return now - lastMs >= 10 * 60 * 1000; }
+};
+
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool recognizing READ recognizing NOTIFY recognizingChanged)
@@ -246,9 +263,12 @@ public:
     bool openHostCanvas(const QString& path);
     void startCanvasBridge(const QString& directory);
     bool canvasLinked() const { return !canvasBridge_.isEmpty(); }
-    bool canvasBusy() const { return !canvasRequest_.isEmpty() || canvasJob_; }
+    bool canvasBusy() const { return !canvasRequest_.isEmpty() || !firstSync_.isEmpty() || canvasJob_; }
     bool canSaveCanvas() const;
     Q_INVOKABLE void syncCanvas();
+    Q_INVOKABLE void answerSync(bool accept);
+    Q_PROPERTY(QString syncProgress READ syncProgress NOTIFY syncProgressChanged)
+    QString syncProgress() const { return syncProgress_; }
     Q_INVOKABLE QString syncDiagJson() const;
     void resetSyncDiagCounters();
     Q_INVOKABLE void saveCanvas();
@@ -343,6 +363,8 @@ signals:
     void importingChanged();
     void importRequested();
     void canvasWorkflowChanged();
+    void syncProgressChanged();
+    void confirmFirstSync(QString name);
     void confirmCanvasChange(const QString& name, const QString& purpose);
     void closeSaveStarted();
     void canvasCloseApproved();
@@ -444,7 +466,14 @@ private:
     QString liveCanvasName_;
     QJsonObject pendingCanvas_;
     QTimer canvasPoll_;
-    int canvasPollCount_{0};
+    QElapsedTimer syncIdle_;
+    CanvasActivity syncActivity_;
+    QString syncProgress_, approvedCanvas_;
+    QJsonObject firstSync_;
+    void showSyncProgress(const QString& text);
+    void endCanvasRequest();
+    void checkFirstSync(const QJsonObject& canvas, bool preview);
+    bool syncPreview_{false};
     int savedCanvasRevision_{-1};
     int canvasMediaEdits_{0};
     int savedCanvasMediaEdits_{0};

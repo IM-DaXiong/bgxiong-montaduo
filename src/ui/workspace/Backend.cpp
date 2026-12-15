@@ -5,6 +5,7 @@
 #include <QtEndian>
 #include "CaptionAsr.h"
 #include "CanvasSyncCache.h"
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include "application/ProgramUpdate.h"
 #include "application/RulePackUpdate.h"
@@ -4929,7 +4930,7 @@ void Backend::syncCanvas() {
     canvasRequest_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const auto capPath=QDir(canvasBridge_).filePath(canvasRequest_ + ".cap.json");
     QSaveFile cap(capPath);
-    const auto bytes=QJsonDocument(QJsonObject{{"requestId",canvasRequest_},{"canvasSchemaVersions",QJsonArray{1,2}}}).toJson(QJsonDocument::Compact);
+    const auto bytes=QJsonDocument(QJsonObject{{"requestId",canvasRequest_},{"canvasSchemaVersions",QJsonArray{1,2}},{"confirmProgress",true}}).toJson(QJsonDocument::Compact);
     if (!cap.open(QIODevice::WriteOnly) || cap.write(bytes)!=bytes.size() || !cap.commit()) {
         canvasRequest_.clear();
         refresh(QStringLiteral("无法请求画布素材，请重试"));
@@ -4943,24 +4944,117 @@ void Backend::syncCanvas() {
         refresh(QStringLiteral("请从比格熊打开剪辑台后同步"));
         return;
     }
-    canvasPollCount_ = 0;
+    approvedCanvas_.clear();
+    syncActivity_ = {};
+    syncIdle_.start();
+    showSyncProgress(QStringLiteral("正在识别画布…"));
     canvasPoll_.start(100);
     emit canvasWorkflowChanged();
     refresh(QStringLiteral("正在同步画布…"));
 }
 
-void Backend::readCanvasReply() {
-    QFile reply(QDir(canvasBridge_).filePath(canvasRequest_ + ".json"));
-    const bool ready = reply.open(QIODevice::ReadOnly);
-    if (!ready && ++canvasPollCount_ < 300) return;
+void Backend::showSyncProgress(const QString& text) {
+    syncProgress_ = text;
+    emit syncProgressChanged();
+}
+
+void Backend::endCanvasRequest() {
     canvasPoll_.stop();
-    QFile::remove(QDir(canvasBridge_).filePath(canvasRequest_ + ".cap.json"));
+    if (!canvasRequest_.isEmpty()) for (const auto suffix : {".cap.json", ".progress.json", ".accept"})
+        QFile::remove(QDir(canvasBridge_).filePath(canvasRequest_ + suffix));
     canvasRequest_.clear();
+    showSyncProgress({});
     emit canvasWorkflowChanged();
-    if (!ready) {
-        refresh(QStringLiteral("同步超时，请确认比格熊正在运行"));
+}
+
+void Backend::checkFirstSync(const QJsonObject& canvas, bool preview) {
+    const auto id = canvas.value("projectId").toString();
+    if (!isCanvasProjectId(id)) {
+        if (preview) endCanvasRequest();
+        refresh(QStringLiteral("画布标识无效，请重新同步"));
         return;
     }
+    canvasPoll_.stop();
+    firstSync_ = canvas;
+    syncPreview_ = preview;
+    const QDir cache(montaduo::canvas_sync::projectCachePath(id));
+    QFile current(cache.filePath("current"));
+    const auto saved = [&] {
+        if (canvasProjectsPath().isEmpty()) return false;
+        if (QFileInfo(QDir(canvasProjectsPath()).filePath(id + "/project.montaduo")).isFile()) return true;
+        const QDir root(canvasSaveDirectory(id));
+        QFile pointer(root.filePath("current"));
+        if (!pointer.open(QIODevice::ReadOnly)) return false;
+        const auto gen = QString::fromLatin1(pointer.readAll()).trimmed();
+        return !QUuid::fromString(gen).isNull() && QFileInfo(root.filePath(gen + "/project.montaduo")).isFile();
+    };
+    if (appSettings().value("syncedCanvas/" + id).toBool() || saved() ||
+        (current.open(QIODevice::ReadOnly) && [&] {
+            const auto gen = QString::fromLatin1(current.readAll()).trimmed();
+            if (QUuid::fromString(gen).isNull()) return false;
+            QFile meta(cache.filePath(gen + "/meta.json"));
+            if (!meta.open(QIODevice::ReadOnly)) return false;
+            const auto info = montaduo::canvas_sync::metaFromJson(QJsonDocument::fromJson(meta.readAll()).object());
+            return info && info->projectId == id;
+        }())) {
+        answerSync(true);
+        return;
+    }
+    showSyncProgress(QStringLiteral("等待确认同步"));
+    emit canvasWorkflowChanged();
+    emit confirmFirstSync(canvas.value("name").toString());
+}
+
+void Backend::answerSync(bool accept) {
+    if (firstSync_.isEmpty()) return;
+    auto canvas = std::exchange(firstSync_, {});
+    if (!accept) {
+        endCanvasRequest();
+        refresh(QStringLiteral("已取消同步"));
+        return;
+    }
+    approvedCanvas_ = canvas.value("projectId").toString();
+    if (!syncPreview_) {
+        showSyncProgress({});
+        emit canvasWorkflowChanged();
+        acceptCanvasSnapshot(canvas);
+        return;
+    }
+    QSaveFile consent(QDir(canvasBridge_).filePath(canvasRequest_ + ".accept"));
+    if (!consent.open(QIODevice::WriteOnly) || !consent.commit()) {
+        endCanvasRequest();
+        refresh(QStringLiteral("无法确认，请重新同步"));
+        return;
+    }
+    showSyncProgress(QStringLiteral("正在读取画布…"));
+    syncActivity_.lastMs = syncIdle_.elapsed();
+    canvasPoll_.start(100);
+}
+
+void Backend::readCanvasReply() {
+    QFile reply(QDir(canvasBridge_).filePath(canvasRequest_ + ".json"));
+    if (!reply.open(QIODevice::ReadOnly)) {
+        QFile progress(QDir(canvasBridge_).filePath(canvasRequest_ + ".progress.json"));
+        if (progress.open(QIODevice::ReadOnly)) {
+            const auto packet = progress.readAll();
+            const auto event = QJsonDocument::fromJson(packet).object();
+            if (syncActivity_.advance(event, syncIdle_.elapsed())) {
+                if (event.contains("projectId")) {
+                    checkFirstSync(event, true);
+                    return;
+                }
+                const auto label = event["phase"].toString() == "scan"
+                    ? QStringLiteral("扫描节点 %1/%2")
+                    : QStringLiteral("检查文件 %1/%2 · 失败 ") + QString::number(event["failed"].toInt());
+                showSyncProgress(label.arg(event["done"].toInt()).arg(event["total"].toInt()));
+            }
+        }
+        if (!syncActivity_.expired(syncIdle_.elapsed())) return;
+        endCanvasRequest();
+        refresh(QStringLiteral("10 分钟无进展，请重新同步"));
+        return;
+    }
+    endCanvasRequest();
     const auto response = QJsonDocument::fromJson(reply.readAll()).object();
     reply.remove();
     if (response.contains("error") || !response.contains("canvas")) {
@@ -4971,7 +5065,12 @@ void Backend::readCanvasReply() {
         refresh(QStringLiteral("请先在比格熊打开画布，再点同步画布"));
         return;
     }
-    if (response.value("canvas").isObject()) acceptCanvasSnapshot(response.value("canvas").toObject());
+    if (response.value("canvas").isObject()) {
+        const auto canvas = response.value("canvas").toObject();
+        if (approvedCanvas_.isEmpty()) checkFirstSync(canvas, false);
+        else if (approvedCanvas_ == canvas.value("projectId").toString()) acceptCanvasSnapshot(canvas);
+        else refresh(QStringLiteral("画布已切换，请重新同步"));
+    }
     else refresh(response.value("error").toString(QStringLiteral("无法读取画布素材")));
 }
 
@@ -5027,6 +5126,7 @@ void Backend::switchToPendingCanvas() {
         QString status;
         QString fingerprint;
         QString graphFingerprint;
+        QString summary;
         enum class Branch { Hot, Cold, Full } branch{Branch::Full};
         int mediaCopyFiles{0};
         qint64 mediaCopyBytes{0};
@@ -5037,6 +5137,7 @@ void Backend::switchToPendingCanvas() {
     connect(job, &QFutureWatcher<Result>::finished, this, [this, job, same, id, name, jobSerial, legacy=snapshot.value("schemaVersion").toInt()==1] {
         const auto result = job->result();
         job->deleteLater();
+        showSyncProgress({});
         if (jobSerial != syncJobExpected_) {
             canvasJob_ = false;
             emit canvasWorkflowChanged();
@@ -5063,6 +5164,7 @@ void Backend::switchToPendingCanvas() {
             savedCanvasRevision_ = revision();
             savedCanvasMediaEdits_ = canvasMediaEdits_;
         }
+        if (!result.fingerprint.isEmpty()) appSettings().setValue("syncedCanvas/" + id, true);
         liveCanvasId_ = id;
         liveCanvasName_ = name;
         canvasName_ = name;
@@ -5076,10 +5178,32 @@ void Backend::switchToPendingCanvas() {
             rebuildEngine();
         }
         if (selectPreview) selectAsset(result.firstPlayable);
-        refresh(legacy ? result.status + QStringLiteral(" · 当前比格熊版本仅支持同步视频") : result.status);
+        const auto status = result.summary.isEmpty() ? result.status : result.status + " · " + result.summary;
+        refresh(legacy ? status + QStringLiteral(" · 当前比格熊版本仅支持同步视频") : status);
     });
+    struct Progress {
+        std::mutex lock;
+        QString message;
+    };
+    auto progress = std::make_shared<Progress>();
+    auto* timer = new QTimer(job);
+    connect(timer, &QTimer::timeout, this, [this, progress, jobSerial] {
+        if (!canvasJob_ || jobSerial != syncJobExpected_) return;
+        QString message;
+        {
+            std::lock_guard guard(progress->lock);
+            message = std::exchange(progress->message, {});
+        }
+        if (!message.isEmpty()) showSyncProgress(message);
+    });
+    timer->start(120);
+    showSyncProgress(QStringLiteral("核对源文件 0/%1").arg(snapshot["versions"].toArray().size()));
     const QString applied = appliedContentFingerprint_;
-    job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, graph=appliedGraphFingerprint_, same]() -> Result {
+    job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, graph=appliedGraphFingerprint_, same, progress]() -> Result {
+        montaduo::canvas_sync::ProgressScope scope([progress](const QString& message) {
+            std::lock_guard guard(progress->lock);
+            progress->message = message;
+        });
         try {
             Result result;
             const auto signature = montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
@@ -5116,7 +5240,7 @@ void Backend::switchToPendingCanvas() {
                 result.branch = Result::Branch::Hot;
                 result.skipRebuild = true;
                 fillAvailability(current);
-                result.status = QStringLiteral("内容未变，已复用缓存");
+                result.status = QStringLiteral("内容未变，已复用缓存 · %1 个文件").arg(result.count);
                 return result;
             }
 
@@ -5150,7 +5274,7 @@ void Backend::switchToPendingCanvas() {
                     result.branch = Result::Branch::Cold;
                     result.skipRebuild = false; // cold needs one engine init after activate
                     fillAvailability(next);
-                    result.status = QStringLiteral("已恢复画布素材");
+                    result.status = QStringLiteral("已恢复画布素材 · 复用 %1 个文件").arg(result.count);
                     return result;
                 }
             }
@@ -5176,10 +5300,14 @@ void Backend::switchToPendingCanvas() {
             result.count = imported.count;
             result.mediaCopyFiles = imported.stats.copiedFiles;
             result.mediaCopyBytes = imported.stats.copiedBytes;
+            const auto failures=std::max<qsizetype>(imported.report.issues.size(),
+                imported.stats.missing + snapshot["unavailable"].toArray().size());
+            result.summary = QStringLiteral("复制 %1 · 复用 %2 · 失败 %3")
+                .arg(imported.stats.copiedFiles).arg(imported.stats.reusedFiles)
+                .arg(failures);
             result.fingerprint = imported.fingerprint.isEmpty() ? result.fingerprint : imported.fingerprint;
             result.branch = Result::Branch::Full;
             fillAvailability(next);
-            const auto failures=imported.report.issues.size();
             result.count=imported.count;
             result.status = result.count == 0
                 ? QStringLiteral("当前画布没有可用素材")

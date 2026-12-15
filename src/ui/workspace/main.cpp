@@ -1238,6 +1238,7 @@ static int runCanvasSyncSelfTest(Backend& backend) {
         return canvas;
     };
 
+    QObject::connect(&backend, &Backend::confirmFirstSync, &backend, [&backend](const QString&) { backend.answerSync(true); });
     backend.startCanvasBridge(bridge);
     if (!backend.canvasLinked()) {
         std::cout << "canvas-sync bridge not linked\n";
@@ -1539,6 +1540,7 @@ static int runProjectSwitchSelfTest(Backend& backend) {
         row.insert(QStringLiteral("mediaPath"), mediaCopy);
         canvas.insert(QStringLiteral("versions"), QJsonArray{row});
 
+        QObject::connect(&backend, &Backend::confirmFirstSync, &backend, [&backend](const QString&) { backend.answerSync(true); });
         backend.startCanvasBridge(bridge);
         backend.syncCanvas();
         QString requestId;
@@ -2956,6 +2958,73 @@ int main(int argc, char* argv[]) {
     else if (!hostCanvas.isEmpty()) QTimer::singleShot(0, &backend, [&backend, hostCanvas]() {
         backend.openHostCanvas(hostCanvas);
     });
+    if (arguments.contains("--self-test-sync-dialog")) {
+        CanvasActivity idle;
+        if (idle.expired(599999) || !idle.advance({{"phase","probe"},{"done",3}},599999)
+            || idle.advance({{"phase","probe"},{"done",3}},700000)
+            || idle.advance({{"phase","probe"},{"done",2}},800000)
+            || idle.expired(1199998) || !idle.expired(1199999)) return 359;
+        QTemporaryDir tmp;
+        if (!tmp.isValid() || engine.rootObjects().isEmpty()) return 360;
+        QStandardPaths::setTestModeEnabled(true);
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        auto* win = qobject_cast<QQuickWindow*>(engine.rootObjects().front());
+        if (!win) return 361;
+        win->resize(1366,768);
+        win->show();
+        auto* dialog = win->findChild<QObject*>("firstSyncDialog");
+        if (!dialog) return 362;
+        auto key = [&](int k) {
+            for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+                QKeyEvent event(type,k,Qt::NoModifier);
+                QCoreApplication::sendEvent(win,&event);
+            }
+        };
+        const auto id = QString::fromLatin1(QCryptographicHash::hash(QUuid::createUuid().toRfc4122(),QCryptographicHash::Sha256).toHex());
+        backend.startCanvasBridge(tmp.path());
+        for (int attempt=0; attempt<3; ++attempt) {
+            if (attempt) backend.syncCanvas();
+            QFile req(tmp.filePath("request"));
+            if (!req.open(QIODevice::ReadOnly)) return 363;
+            const auto token = QString::fromLatin1(req.readAll()).trimmed();
+            req.close();
+            const auto consent = tmp.filePath(token + ".accept");
+            auto send = [&](const QJsonObject& event) {
+                QSaveFile file(tmp.filePath(token + ".progress.json"));
+                return file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(event).toJson())>0 && file.commit();
+            };
+            if (!send({{"projectId",id},{"name","同步测试"}})) return 364;
+            if (attempt<2) {
+                if (!waitUntil(backend,[&]{return dialog->property("opened").toBool();},3000)
+                    || QFile::exists(consent)) return 365;
+                key(attempt ? Qt::Key_Space : Qt::Key_Escape);
+                if (!attempt) {
+                    if (!waitUntil(backend,[&]{return !backend.canvasBusy();},2000) || QFile::exists(consent)) return 366;
+                    continue;
+                }
+            }
+            if (!waitUntil(backend,[&]{return QFile::exists(consent);},3000)) return 367;
+            const int steps = attempt==1 && arguments.contains("--slow-sync") ? 32 : 2;
+            for (int i=0;i<steps;++i) {
+                if (!send({{"phase","probe"},{"done",i},{"total",steps},{"failed",0}}) ||
+                    !waitUntil(backend,[&]{return backend.syncProgress().contains(QString("%1/%2").arg(i).arg(steps));},1500)) return 368;
+                if (steps>2) {
+                    QElapsedTimer interval;
+                    interval.start();
+                    waitUntil(backend,[&]{return interval.elapsed()>=1000;},1200);
+                }
+            }
+            const QJsonObject row{{"assetVersionId",id},{"sourceNodeId","one"},{"alias","QA"},
+                {"mediaPath",arguments.last()},{"isCurrent",true},{"shotIndex",1},{"prompt","qa"}};
+            const QJsonObject canvas{{"schemaVersion",1},{"projectId",id},{"canvasKind","free"},
+                {"canvasId","sync-qa"},{"episodeId",QJsonValue::Null},{"name","QA"},{"versions",QJsonArray{row}}};
+            if (writeBridgeReply(tmp.path(),token,canvas).isEmpty() ||
+                !waitUntil(backend,[&]{return !backend.canvasBusy() && backend.canSaveCanvas();}) ||
+                !backend.syncProgress().isEmpty()) return 369;
+        }
+        std::cout << "sync dialog PASS " << backend.syncDiagJson().toStdString() << std::endl;
+        return 0;
+    }
     if (arguments.contains("--self-test-library")) {
         QTemporaryDir tmp;
         if (!tmp.isValid() || engine.rootObjects().isEmpty()) return 315;
@@ -3249,6 +3318,7 @@ int main(int argc, char* argv[]) {
                 const auto id=QString::fromLatin1(QCryptographicHash::hash(QUuid::createUuid().toRfc4122(),QCryptographicHash::Sha256).toHex());
                 const auto bridge=tmp.filePath("bridge");
                 QDir().mkpath(bridge);
+                QObject::connect(&backend, &Backend::confirmFirstSync, &backend, [&backend](const QString&) { backend.answerSync(true); });
                 backend.startCanvasBridge(bridge);
                 QFile request(QDir(bridge).filePath("request"));
                 if (!request.open(QIODevice::ReadOnly)) return 341;

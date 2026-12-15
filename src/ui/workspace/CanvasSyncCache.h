@@ -5,11 +5,23 @@
 #include <QString>
 #include <cstdint>
 #include <optional>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace montaduo::canvas_sync {
+
+// Scoped to a single worker so concurrent projects never share counters.
+struct ProgressScope {
+    using Sink = std::function<void(const QString&)>;
+    explicit ProgressScope(Sink sink);
+    ~ProgressScope();
+    ProgressScope(const ProgressScope&) = delete;
+    ProgressScope& operator=(const ProgressScope&) = delete;
+private:
+    Sink previous;
+};
 
 struct SourceIdentity {
     bool readable{false};

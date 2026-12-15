@@ -10,6 +10,39 @@ ApplicationWindow {
     objectName: "mainWindow"
     MdCaptions { id: subtitles; anchors.centerIn: parent; width: Math.min(root.width-32,930); height: Math.min(root.height-32,590) }
     MdDialog {
+        id: syncDialog
+        objectName: "firstSyncDialog"
+        property string canvasName
+        heading: "同步画布"
+        anchors.centerIn: parent
+        width: Math.min(460, root.width * 0.95)
+        onOpened: syncOk.forceActiveFocus()
+        onClosed: backend.answerSync(false)
+        ColumnLayout {
+            width: syncDialog.availableWidth
+            spacing: 20
+            Text {
+                Layout.fillWidth: true
+                text: "是否同步「" + syncDialog.canvasName + "」的画布内容？"
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                maximumLineCount: 4
+                elide: Text.ElideRight
+                color: backend.displaySkin.text
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignHCenter
+                MdButton { text: "取消"; onClicked: syncDialog.close() }
+                MdButton {
+                    id: syncOk
+                    text: "确定"
+                    primary: true
+                    onClicked: { backend.answerSync(true); syncDialog.close() }
+                }
+            }
+        }
+    }
+    MdDialog {
         id: renderDialog
         objectName: "renderDialog"
         anchors.centerIn: parent
@@ -395,11 +428,13 @@ ApplicationWindow {
                 }
                 Item { Layout.fillWidth: true }
                 Text {
-                    text: backend.statusText
+                    text: backend.syncProgress || backend.statusText
                     color: backend.displaySkin.textMuted
                     font.pixelSize: 12
                     elide: Text.ElideRight
-                    Layout.maximumWidth: 180
+                    Layout.maximumWidth: backend.syncProgress ? 420 : 240
+                    maximumLineCount: 2
+                    wrapMode: Text.Wrap
                 }
                 MdIconButton { objectName: "headerAgent"; kind: "copyAgent"; tooltipText: "复制给智能体"; onClicked: backend.copyAgentHandoff() }
                 MdIconButton {
@@ -766,6 +801,10 @@ ApplicationWindow {
 
     Connections {
         target: backend
+        function onConfirmFirstSync(name) {
+            syncDialog.canvasName = name
+            syncDialog.open()
+        }
         function onConfirmCanvasChange(name, purpose) {
             root.restoreAfterClose()
             canvasDialog.projectToSave = name
