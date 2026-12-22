@@ -1,5 +1,6 @@
 #pragma once
 #include "Ids.h"
+#include "Curve.h"
 #include "Range.h"
 #include <algorithm>
 #include <optional>
@@ -14,6 +15,10 @@ struct MotionKey {
     int64_t frame{};
     double scale{1},rotationDeg{},x{},y{},opacity{1},gainDb{};
     std::string easing{"linear"};
+    std::string curve{};
+    std::string lastPreset{};
+    BezierHandle outHandle{};
+    BezierHandle inHandle{};
     friend bool operator==(const MotionKey&,const MotionKey&)=default;
 };
 
@@ -39,9 +44,30 @@ inline MotionKey motionAt(const Transform& t,double frame) {
     auto b=std::upper_bound(t.keys.begin(),t.keys.end(),frame,[](double f,const MotionKey& k){return f<k.frame;});
     if (b==t.keys.begin()) return *b;
     const auto& a=*std::prev(b);
-    if (b==t.keys.end() || a.easing=="hold") return a;
-    auto u=(frame-a.frame)/double(b->frame-a.frame);
-    if (a.easing=="smooth") u=u*u*(3-2*u);
+    if (b==t.keys.end()) return a;
+    double u = 0.0;
+    if (a.curve.empty()) {
+        if (a.easing=="hold") return a;
+        u=(frame-a.frame)/double(b->frame-a.frame);
+        if (a.easing=="smooth") u=u*u*(3-2*u);
+    } else {
+        if (a.curve=="hold") return a;
+        const double du = double(b->frame - a.frame);
+        if (a.curve=="linear" || du <= 1e-12) {
+            u = (du <= 1e-12) ? 0.0 : (frame - a.frame) / du;
+        } else {
+            BezierHandle outH = a.outHandle;
+            BezierHandle inH = b->inHandle;
+            if (a.curve != "custom") {
+                computePresetHandles(du, 1.0, a.curve, outH, inH);
+            }
+            const double x1 = a.frame + std::clamp(outH.du, 0.0, du);
+            const double y1 = outH.dv;
+            const double x2 = b->frame + std::clamp(inH.du, -du, 0.0);
+            const double y2 = 1.0 + inH.dv;
+            u = evalCubicBezierAtX(double(a.frame), 0.0, x1, y1, x2, y2, double(b->frame), 1.0, frame).y;
+        }
+    }
     auto lerp=[u](double x,double y){return x+(y-x)*u;};
     return {a.frame,lerp(a.scale,b->scale),lerp(a.rotationDeg,b->rotationDeg),lerp(a.x,b->x),
         lerp(a.y,b->y),lerp(a.opacity,b->opacity),lerp(a.gainDb,b->gainDb)};
@@ -69,6 +95,7 @@ struct Clip {
     bool enabled{true};
     bool pictureOnly{false};
     std::optional<Id> groupId;
+    std::optional<SpeedCurve> speed;
     friend bool operator==(const Clip&, const Clip&) = default;
 };
 

@@ -1,4 +1,6 @@
 #include "Engine.h"
+#include "domain/SpeedMap.h"
+#include <mutex>
 #include "common/PathUtf8.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -103,13 +105,15 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
     const double gain = mlt_properties_get_double(props, "amplitude");
     const double pan=mlt_properties_get_double(props,"pan");
     const auto* curve=static_cast<const Transform*>(mlt_properties_get_data(props,"automation",nullptr));
+    const auto* smap=static_cast<const SpeedMap*>(mlt_properties_get_data(props,"speedMap",nullptr));
     const double source=mlt_properties_get_double(props,"start");
     const double length = mlt_properties_get_double(props, "lengthFrames");
     const double fadeIn = mlt_properties_get_double(props, "attack");
     const double fadeOut = mlt_properties_get_double(props, "release");
     for (int i = 0; i < *samples; ++i) {
         const double x = offset + double(i) / *samples;
-        const double automation=curve?std::pow(10.,motionAt(*curve,source+x).gainDb/20.):1.;
+        const double srcPos = smap ? smap->sourceAtTimeline(x) : (source + x);
+        const double automation=curve?std::pow(10.,motionAt(*curve,srcPos).gainDb/20.):1.;
         const double envelope = gain * automation * (fadeIn > 0 ? std::clamp(x / fadeIn, 0., 1.) : 1.)
                                   * (fadeOut > 0 ? std::clamp((length - x) / fadeOut, 0., 1.) : 1.);
         for (int c = 0; c < *channels; ++c) {
@@ -131,6 +135,7 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
 struct VisualLayer {
     Transform t;
     double width,height,start,length,origin;
+    std::optional<SpeedMap> speedMap;
 };
 
 int paintVisual(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,int* h,int) {
@@ -138,7 +143,8 @@ int paintVisual(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w,i
     auto* layer=static_cast<const VisualLayer*>(mlt_properties_get_data(MLT_FILTER_PROPERTIES(filter),"visual",nullptr));
     const auto& t=layer->t;
     const auto at=mlt_filter_get_position(filter,frame)-layer->start;
-    const auto k=motionAt(t,layer->origin+at);
+    const double srcPos = layer->speedMap ? layer->speedMap->sourceAtTimeline(at) : (layer->origin + at);
+    const auto k=motionAt(t,srcPos);
     *format=mlt_image_rgba;
     if (mlt_frame_get_image(frame,data,format,w,h,1) || !*data || *format!=mlt_image_rgba) return 1;
     QImage output(*data,*w,*h,*w*4,QImage::Format_RGBA8888);
@@ -304,6 +310,258 @@ mlt_producer stillProducer(mlt_profile profile,const std::filesystem::path& path
     return producer;
 }
 #endif
+
+
+struct SpeedWarpState {
+    mlt_producer videoInner{nullptr};
+    mlt_producer audioInner{nullptr};
+    mlt_profile videoProfile{nullptr};
+    SpeedMap map;
+    int64_t duration{1};
+    bool hasVideo{true};
+    bool hasAudio{false};
+    double fps{25.0};
+    double videoFps{25.0};
+    mlt_position videoMaxFrame{-1};
+    int width{1920};
+    int height{1080};
+    double sar{1.0};
+    std::mutex mu;
+    mlt_position cachedVideoFrame{-1};
+    std::vector<uint8_t> cachedRgba;
+    int cachedW{0};
+    int cachedH{0};
+    int cachedReqW{0};
+    int cachedReqH{0};
+    struct AudioChunk {
+        mlt_position srcFrame{-1};
+        int rate{48000};
+        int channels{2};
+        int samples{0};
+        std::vector<float> pcm;
+    };
+    std::vector<std::shared_ptr<AudioChunk>> audioCache;
+    ~SpeedWarpState() {
+        if (videoInner && videoInner != audioInner) mlt_producer_close(videoInner);
+        if (audioInner) mlt_producer_close(audioInner);
+        if (videoProfile) mlt_profile_close(videoProfile);
+    }
+};
+
+int speedWarpGetImage(mlt_frame frame, uint8_t** image, mlt_image_format* format, int* width, int* height, int) {
+    auto* st = static_cast<SpeedWarpState*>(mlt_properties_get_data(MLT_FRAME_PROPERTIES(frame), "md_warp_st", nullptr));
+    if (!st || !st->videoInner) return 1;
+    const int64_t pos = mlt_properties_get_int64(MLT_FRAME_PROPERTIES(frame), "md_warp_pos");
+    const double u = st->map.sourceAtTimeline(static_cast<double>(pos));
+    const double uVideo = (st->fps > 0.0 && st->videoFps > 0.0) ? (u * (st->videoFps / st->fps)) : u;
+    int64_t rawFrame = std::max<int64_t>(0, static_cast<int64_t>(std::llround(uVideo)));
+    if (st->videoMaxFrame >= 0 && rawFrame > st->videoMaxFrame) rawFrame = st->videoMaxFrame;
+    const auto srcFrame = static_cast<mlt_position>(rawFrame);
+    const int reqW = (*width > 0) ? *width : st->width;
+    const int reqH = (*height > 0) ? *height : st->height;
+
+    std::lock_guard<std::mutex> lock(st->mu);
+    if (srcFrame != st->cachedVideoFrame || st->cachedRgba.empty() || st->cachedReqW != reqW || st->cachedReqH != reqH) {
+        mlt_producer_seek(st->videoInner, srcFrame);
+        mlt_frame innerFrame = nullptr;
+        if (mlt_service_get_frame(MLT_PRODUCER_SERVICE(st->videoInner), &innerFrame, 0) == 0 && innerFrame) {
+            mlt_image_format fmt = mlt_image_rgba;
+            int iw = reqW;
+            int ih = reqH;
+            uint8_t* idata = nullptr;
+            if (mlt_frame_get_image(innerFrame, &idata, &fmt, &iw, &ih, 0) == 0 && idata && fmt == mlt_image_rgba && iw > 0 && ih > 0) {
+                const size_t bytes = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4;
+                st->cachedRgba.assign(idata, idata + bytes);
+                st->cachedW = iw;
+                st->cachedH = ih;
+                st->cachedReqW = reqW;
+                st->cachedReqH = reqH;
+                st->cachedVideoFrame = srcFrame;
+            }
+            mlt_frame_close(innerFrame);
+        }
+    }
+    if (st->cachedRgba.empty() || st->cachedW <= 0 || st->cachedH <= 0) return 1;
+    const int bytes = static_cast<int>(st->cachedRgba.size());
+    auto* pixels = static_cast<uint8_t*>(mlt_pool_alloc(bytes));
+    if (!pixels) return 1;
+    std::memcpy(pixels, st->cachedRgba.data(), bytes);
+    *image = pixels;
+    *format = mlt_image_rgba;
+    *width = st->cachedW;
+    *height = st->cachedH;
+    mlt_frame_set_image(frame, pixels, bytes, mlt_pool_release);
+    return 0;
+}
+
+int speedWarpGetAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* rate, int* channels, int* samples) {
+    auto* st = static_cast<SpeedWarpState*>(mlt_properties_get_data(MLT_FRAME_PROPERTIES(frame), "md_warp_st", nullptr));
+    if (!st || !st->audioInner) return 1;
+    const int64_t pos = mlt_properties_get_int64(MLT_FRAME_PROPERTIES(frame), "md_warp_pos");
+    const int outRate = (*rate > 0) ? *rate : 48000;
+    const int outCh = (*channels > 0) ? *channels : 2;
+    const int outSamples = (*samples > 0) ? *samples : std::max(1, static_cast<int>(std::llround(static_cast<double>(outRate) / st->fps)));
+    const int outBytes = outSamples * outCh * static_cast<int>(sizeof(float));
+    auto* outBuf = static_cast<float*>(mlt_pool_alloc(outBytes));
+    if (!outBuf) return 1;
+    std::memset(outBuf, 0, outBytes);
+
+    if (st->hasAudio && outSamples > 0) {
+        std::lock_guard<std::mutex> lock(st->mu);
+        auto getChunk = [&](mlt_position sf) -> std::shared_ptr<SpeedWarpState::AudioChunk> {
+            for (const auto& c : st->audioCache) {
+                if (c->srcFrame == sf && c->rate == outRate) return c;
+            }
+            mlt_producer_seek(st->audioInner, sf);
+            mlt_frame innerFrame = nullptr;
+            auto chunk = std::make_shared<SpeedWarpState::AudioChunk>();
+            chunk->srcFrame = sf;
+            chunk->rate = outRate;
+            chunk->channels = outCh;
+            if (mlt_service_get_frame(MLT_PRODUCER_SERVICE(st->audioInner), &innerFrame, 0) == 0 && innerFrame) {
+                void* abuf = nullptr;
+                mlt_audio_format afmt = mlt_audio_f32le;
+                int arate = outRate;
+                int ach = outCh;
+                int asamp = std::max(1, static_cast<int>(std::llround(static_cast<double>(outRate) / st->fps)));
+                if (mlt_frame_get_audio(innerFrame, &abuf, &afmt, &arate, &ach, &asamp) == 0 && abuf && asamp > 0 && ach > 0) {
+                    chunk->rate = arate;
+                    chunk->channels = ach;
+                    chunk->samples = asamp;
+                    chunk->pcm.resize(static_cast<size_t>(asamp) * static_cast<size_t>(ach));
+                    if (afmt == mlt_audio_f32le) {
+                        std::memcpy(chunk->pcm.data(), abuf, chunk->pcm.size() * sizeof(float));
+                    } else if (afmt == mlt_audio_float) {
+                        const auto* planar = static_cast<const float*>(abuf);
+                        for (int s = 0; s < asamp; ++s)
+                            for (int c = 0; c < ach; ++c)
+                                chunk->pcm[static_cast<size_t>(s) * ach + c] = planar[c * asamp + s];
+                    } else if (afmt == mlt_audio_s16) {
+                        const auto* s16 = static_cast<const int16_t*>(abuf);
+                        for (size_t k = 0; k < chunk->pcm.size(); ++k)
+                            chunk->pcm[k] = static_cast<float>(s16[k]) / 32768.0f;
+                    }
+                }
+                mlt_frame_close(innerFrame);
+            }
+            if (st->audioCache.size() >= 16) st->audioCache.erase(st->audioCache.begin());
+            st->audioCache.push_back(chunk);
+            return chunk;
+        };
+
+        for (int i = 0; i < outSamples; ++i) {
+            const double t = static_cast<double>(pos) + static_cast<double>(i) / static_cast<double>(outSamples);
+            const double u = std::max(0.0, st->map.sourceAtTimeline(t));
+            const auto sf = static_cast<mlt_position>(std::floor(u));
+            const double frac = u - std::floor(u);
+            auto ch0 = getChunk(sf);
+            if (!ch0 || ch0->samples <= 0 || ch0->channels <= 0) continue;
+            const double posIn = frac * static_cast<double>(ch0->samples);
+            const int idx0 = std::clamp(static_cast<int>(std::floor(posIn)), 0, ch0->samples - 1);
+            const double alpha = posIn - static_cast<double>(idx0);
+            auto ch1 = ch0;
+            int idx1 = idx0 + 1;
+            if (idx1 >= ch0->samples) {
+                ch1 = getChunk(sf + 1);
+                idx1 = 0;
+            }
+            for (int c = 0; c < outCh; ++c) {
+                const int sc0 = std::min(c, ch0->channels - 1);
+                const float v0 = ch0->pcm[static_cast<size_t>(idx0) * ch0->channels + sc0];
+                float v1 = v0;
+                if (ch1 && ch1->samples > 0 && ch1->channels > 0) {
+                    const int sc1 = std::min(c, ch1->channels - 1);
+                    v1 = ch1->pcm[static_cast<size_t>(idx1) * ch1->channels + sc1];
+                }
+                outBuf[static_cast<size_t>(i) * outCh + c] = static_cast<float>(v0 + (v1 - v0) * alpha);
+            }
+        }
+    }
+
+    *buffer = outBuf;
+    *fmt = mlt_audio_f32le;
+    *rate = outRate;
+    *channels = outCh;
+    *samples = outSamples;
+    return mlt_frame_set_audio(frame, outBuf, mlt_audio_f32le, outBytes, mlt_pool_release);
+}
+
+mlt_producer speedWarpProducer(mlt_profile profile, mlt_producer videoInner, mlt_producer audioInner,
+                               mlt_profile videoProfile, double videoFps, const SpeedMap& map,
+                               int64_t duration, bool hasVideo, bool hasAudio, double fps) {
+    auto* producer = mlt_producer_new(profile);
+    if (!producer) {
+        if (videoInner && videoInner != audioInner) mlt_producer_close(videoInner);
+        if (audioInner) mlt_producer_close(audioInner);
+        if (videoProfile) mlt_profile_close(videoProfile);
+        return nullptr;
+    }
+    auto* st = new SpeedWarpState();
+    st->videoInner = videoInner;
+    st->audioInner = audioInner;
+    st->videoProfile = videoProfile;
+    st->map = map;
+    st->duration = std::max<int64_t>(1, duration);
+    st->hasVideo = hasVideo;
+    st->hasAudio = hasAudio;
+    st->fps = (fps > 0.0) ? fps : 25.0;
+    st->videoFps = (videoFps > 0.0) ? videoFps : st->fps;
+    if (videoInner) {
+        const mlt_position len = mlt_producer_get_length(videoInner);
+        if (len > 0) st->videoMaxFrame = len - 1;
+    }
+    st->width = profile->width;
+    st->height = profile->height;
+    st->sar = profile ? mlt_profile_sar(profile) : 1.0;
+    auto* props = MLT_PRODUCER_PROPERTIES(producer);
+    mlt_properties_set_data(props, "md_warp", st, 0,
+                            [](void* ptr) { delete static_cast<SpeedWarpState*>(ptr); }, nullptr);
+    mlt_properties_set_position(props, "length", static_cast<mlt_position>(st->duration));
+    mlt_producer_set_in_and_out(producer, 0, static_cast<mlt_position>(st->duration - 1));
+    producer->get_frame = [](mlt_producer self, mlt_frame_ptr out, int) -> int {
+        mlt_producer parent = mlt_producer_cut_parent(self);
+        auto* state = static_cast<SpeedWarpState*>(mlt_properties_get_data(MLT_PRODUCER_PROPERTIES(parent ? parent : self), "md_warp", nullptr));
+        auto* f = mlt_frame_init(MLT_PRODUCER_SERVICE(self));
+        if (!f || !state) return 1;
+        const mlt_position pos = mlt_producer_position(self);
+        auto* fprops = MLT_FRAME_PROPERTIES(f);
+        mlt_properties_set_data(fprops, "md_warp_st", state, 0, nullptr, nullptr);
+        mlt_properties_set_int64(fprops, "md_warp_pos", static_cast<int64_t>(pos));
+        mlt_properties_set_int(fprops, "width", state->width);
+        mlt_properties_set_int(fprops, "height", state->height);
+        mlt_properties_set_int(fprops, "progressive", 1);
+        mlt_properties_set_double(fprops, "aspect_ratio", state->sar);
+        if (state->hasVideo) {
+            mlt_frame_push_get_image(f, speedWarpGetImage);
+        } else {
+            mlt_properties_set_int(fprops, "test_image", 1);
+        }
+        if (state->hasAudio) {
+            mlt_frame_push_audio(f, reinterpret_cast<void*>(speedWarpGetAudio));
+        } else {
+            mlt_properties_set_int(fprops, "test_audio", 1);
+        }
+        mlt_frame_set_position(f, pos);
+        *out = f;
+        mlt_producer_prepare_next(self);
+        return 0;
+    };
+    if (hasVideo) {
+        auto* filter = mlt_factory_filter(profile, "imageconvert", nullptr);
+        if (filter) {
+            mlt_producer_attach(producer, filter);
+            mlt_filter_close(filter);
+        }
+    }
+    if (hasAudio) {
+        auto* afilter = mlt_factory_filter(profile, "audioconvert", nullptr);
+        if (afilter) {
+            mlt_producer_attach(producer, afilter);
+            mlt_filter_close(afilter);
+        }
+    }
+    return producer;
+}
 
 double percentile(std::vector<double> values, double p) {
     if (values.empty()) return 0;
@@ -814,6 +1072,7 @@ Engine::~Engine() {
     closeSourceProducer();
     if (tractor_) mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
     if (profile_) mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
+    mlt_service_cache_purge(nullptr);
 }
 
 bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio) {
@@ -938,7 +1197,14 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 mlt_properties_set_int(properties,"audio_index",-1);
             if (track.kind==TrackKind::Audio)
                 mlt_properties_set_int(properties,"video_index",-1);
-            const auto start = still ? 0 : ticksToProjectFrame(clip.sourceStart.pts, clip.sourceStart.timeBase, sequence.frameRate);
+            const bool hasSpeed = !still && clip.speed && !clip.speed->keys.empty();
+            const double uStart = still ? 0.0 : ticksToProjectFrameDouble(clip.sourceStart.pts, clip.sourceStart.timeBase, sequence.frameRate);
+            const double uEnd = still ? double(clip.timeline.duration()) : ticksToProjectFrameDouble(clip.sourceEnd.pts, clip.sourceEnd.timeBase, sequence.frameRate);
+            std::optional<SpeedMap> clipSpeedMap;
+            if (hasSpeed) {
+                clipSpeedMap.emplace(clip.speed, uStart, uEnd);
+            }
+            const auto start = (still || hasSpeed) ? int64_t{0} : ticksToProjectFrame(clip.sourceStart.pts, clip.sourceStart.timeBase, sequence.frameRate);
             const auto end = start + clip.timeline.duration();
             if (start < 0 || end <= start || end - 1 > std::numeric_limits<mlt_position>::max()
                 || clip.timeline.begin < position) {
@@ -946,6 +1212,55 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 log << " invalid-range:" << clip.clipId;
                 mlt_producer_close(prod);
                 continue;
+            }
+            if (hasSpeed) {
+                const bool hasAud = it->second.hasAudio && !(track.kind == TrackKind::Video && (clip.linkGroupId || clip.pictureOnly));
+                const bool hasVid = (track.kind == TrackKind::Video);
+                mlt_producer videoInner = hasVid ? prod : nullptr;
+                mlt_producer audioInner = hasAud ? prod : nullptr;
+                mlt_profile videoProfile = nullptr;
+                double videoFps = sequence.frameRate.toDouble();
+                if (hasVid) {
+                    const auto srcInfo = probeLocal(it->second.path, sequence.frameRate);
+                    if (srcInfo.video && srcInfo.fps.num > 0 && srcInfo.fps.den > 0 &&
+                        srcInfo.fps.num * int64_t(profile->frame_rate_den) != int64_t(profile->frame_rate_num) * srcInfo.fps.den) {
+                        videoProfile = mlt_profile_clone(profile);
+                        if (videoProfile) {
+                            videoProfile->frame_rate_num = static_cast<int>(srcInfo.fps.num);
+                            videoProfile->frame_rate_den = static_cast<int>(srcInfo.fps.den);
+                            mlt_producer nativeProd = mlt_factory_producer(videoProfile, "loader-nogl", resource.c_str());
+                            if (nativeProd) {
+                                if (!hwAccel_.empty()) {
+                                    mlt_properties_set(MLT_PRODUCER_PROPERTIES(nativeProd), "hwaccel", hwAccel_.c_str());
+                                }
+                                mlt_properties_set_int(MLT_PRODUCER_PROPERTIES(nativeProd), "audio_index", -1);
+                                videoInner = nativeProd;
+                                videoFps = srcInfo.fps.toDouble();
+                                if (audioInner == prod) {
+                                    mlt_properties_set_int(MLT_PRODUCER_PROPERTIES(audioInner), "video_index", -1);
+                                } else {
+                                    mlt_producer_close(prod);
+                                    prod = nullptr;
+                                }
+                            } else {
+                                mlt_profile_close(videoProfile);
+                                videoProfile = nullptr;
+                            }
+                        }
+                    }
+                }
+                if (!videoInner && !audioInner && prod) {
+                    mlt_producer_close(prod);
+                    prod = nullptr;
+                }
+                prod = speedWarpProducer(profile, videoInner, audioInner, videoProfile, videoFps,
+                                         *clipSpeedMap, clip.timeline.duration(), hasVid, hasAud, sequence.frameRate.toDouble());
+                if (!prod) {
+                    ++failed;
+                    log << " warp-fail:" << clip.clipId;
+                    continue;
+                }
+                properties = MLT_PRODUCER_PROPERTIES(prod);
             }
             if (clip.timeline.begin > position)
                 mlt_playlist_blank(list, static_cast<mlt_position>(clip.timeline.begin - position - 1));
@@ -961,7 +1276,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
 #ifdef MONTADUO_STILL_IMAGE
             if (isVideo && tr!=Transform{tr.scale,tr.rotationDeg,tr.x,tr.y}) {
                 const auto origin=ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,sequence.frameRate);
-                if (!attachVisual(prod,{tr,double(width),double(height),double(start),double(clip.timeline.duration()),double(origin)}))
+                if (!attachVisual(prod,{tr,double(width),double(height),double(start),double(clip.timeline.duration()),double(origin),clipSpeedMap}))
                     ++failed;
             } else
 #endif
@@ -997,6 +1312,8 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                     auto p = MLT_FILTER_PROPERTIES(vol);
                     if (!tr.keys.empty()) mlt_properties_set_data(p,"automation",new Transform(tr),0,
                         [](void* ptr){delete static_cast<Transform*>(ptr);},nullptr);
+                    if (clipSpeedMap) mlt_properties_set_data(p,"speedMap",new SpeedMap(*clipSpeedMap),0,
+                        [](void* ptr){delete static_cast<SpeedMap*>(ptr);},nullptr);
                     mlt_properties_set_double(p,"pan",pan);
                     mlt_properties_set_double(p, "amplitude", muted ? 0. : std::pow(10., gain / 20.));
                     mlt_properties_set_double(p, "start", double(start));
@@ -1306,7 +1623,10 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "acodec", "aac");
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer),"mlt_audio_format","f32le");
     mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer),"sample_fmt","fltp");
+    const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
+    const int renderThreads = std::clamp(hwThreads > 0 ? hwThreads / 2 : 2, 2, 4);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "real_time", 0);
+    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "threads", renderThreads);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "terminate_on_pause", 1);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "width", profile->width);
     mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "height", profile->height);
@@ -1351,12 +1671,27 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         report.notes = "cannot start encoder";
         return report;
     }
-    const auto exportDeadline = std::chrono::steady_clock::now()
-        + std::chrono::seconds(static_cast<long long>(std::max<int64_t>(60, (endFrame - beginFrame) / std::max(1, fps) + 90)));
+    const auto startClock = std::chrono::steady_clock::now();
+    const auto exportDeadline = startClock
+        + std::chrono::seconds(static_cast<long long>(std::max<int64_t>(300, (endFrame - beginFrame) * 10 / std::max(1, fps) + 180)));
+    auto lastProgressClock = startClock;
+    mlt_position lastPos = -1;
     bool timedOut = false;
+    bool stalled = false;
     while (!mlt_consumer_is_stopped(consumer)) {
-        notify(mlt_consumer_position(consumer));
-        if (std::chrono::steady_clock::now() > exportDeadline) {
+        const auto pos = mlt_consumer_position(consumer);
+        notify(pos);
+        const auto now = std::chrono::steady_clock::now();
+        if (pos != lastPos) {
+            lastPos = pos;
+            lastProgressClock = now;
+        }
+        if (now - lastProgressClock > std::chrono::seconds(120)) {
+            mlt_consumer_stop(consumer);
+            stalled = true;
+            break;
+        }
+        if (now > exportDeadline) {
             mlt_consumer_stop(consumer);
             timedOut = true;
             break;
@@ -1364,8 +1699,12 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     mlt_consumer_close(consumer);
+    if (stalled) {
+        report.notes = "export stalled with no frame progress for 120s";
+        return report;
+    }
     if (timedOut) {
-        report.notes = "export timed out; eof was set to pause";
+        report.notes = "export exceeded maximum wall-clock deadline";
         return report;
     }
     std::error_code fileError;
@@ -1438,6 +1777,33 @@ static bool readRgb(mlt_frame frame, mlt_profile profile, int& width, int& heigh
     return true;
 }
 
+static void downscaleRgbBilinear(const std::vector<uint8_t>& src, int sw, int sh,
+                                 std::vector<uint8_t>& dst, int dw, int dh) {
+    dst.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 3);
+    for (int y = 0; y < dh; ++y) {
+        const double fy = (static_cast<double>(y) + 0.5) * sh / dh - 0.5;
+        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+        const int y1 = std::min(y0 + 1, sh - 1);
+        const double wy = std::clamp(fy - y0, 0.0, 1.0);
+        for (int x = 0; x < dw; ++x) {
+            const double fx = (static_cast<double>(x) + 0.5) * sw / dw - 0.5;
+            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+            const int x1 = std::min(x0 + 1, sw - 1);
+            const double wx = std::clamp(fx - x0, 0.0, 1.0);
+            const size_t i00 = (static_cast<size_t>(y0) * sw + x0) * 3;
+            const size_t i10 = (static_cast<size_t>(y0) * sw + x1) * 3;
+            const size_t i01 = (static_cast<size_t>(y1) * sw + x0) * 3;
+            const size_t i11 = (static_cast<size_t>(y1) * sw + x1) * 3;
+            const size_t di = (static_cast<size_t>(y) * dw + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                const double top = src[i00 + c] * (1.0 - wx) + src[i10 + c] * wx;
+                const double bot = src[i01 + c] * (1.0 - wx) + src[i11 + c] * wx;
+                dst[di + c] = static_cast<uint8_t>(std::clamp(std::lround(top * (1.0 - wy) + bot * wy), 0L, 255L));
+            }
+        }
+    }
+}
+
 bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                          int maxDimension) {
     if (!tractor_) return false;
@@ -1448,20 +1814,27 @@ bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uin
     mlt_frame fr = nullptr;
     mlt_service_get_frame(MLT_PRODUCER_SERVICE(producer), &fr, 0);
     if (!fr) return false;
-    int w = profile ? profile->width : 0;
-    int h = profile ? profile->height : 0;
-    const auto longestSide = std::max(w, h);
-    if (maxDimension > 0 && longestSide > maxDimension) {
-        w = std::max(2, (w * maxDimension / longestSide) & ~1);
-        h = std::max(2, (h * maxDimension / longestSide) & ~1);
-    }
-    const bool ok = readRgb(fr, profile, w, h, rgb);
-    if (ok) {
-        width = w;
-        height = h;
-    }
+    // Always render at native profile resolution so MLT composite/affine transitions
+    // compute geometry against profile->width x profile->height without offset/cropping.
+    int pw = profile ? profile->width : 0;
+    int ph = profile ? profile->height : 0;
+    std::vector<uint8_t> fullRgb;
+    const bool ok = readRgb(fr, profile, pw, ph, fullRgb);
     mlt_frame_close(fr);
-    return ok;
+    if (!ok) return false;
+    const auto longestSide = std::max(pw, ph);
+    if (maxDimension > 0 && longestSide > maxDimension) {
+        const int tw = std::max(2, (pw * maxDimension / longestSide) & ~1);
+        const int th = std::max(2, (ph * maxDimension / longestSide) & ~1);
+        downscaleRgbBilinear(fullRgb, pw, ph, rgb, tw, th);
+        width = tw;
+        height = th;
+    } else {
+        rgb = std::move(fullRgb);
+        width = pw;
+        height = ph;
+    }
+    return true;
 }
 
 bool Engine::prepareSource(int width,int height,Rational rate) {

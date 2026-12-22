@@ -188,10 +188,12 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
         if (vc) {
             AVCodecContext* vdec = avcodec_alloc_context3(vc);
             avcodec_parameters_to_context(vdec, vst->codecpar);
+            vdec->thread_count = 0;
             if (avcodec_open2(vdec, vc, nullptr) >= 0) {
                 AVPacket* pkt = av_packet_alloc();
                 AVFrame* frame = av_frame_alloc();
                 std::vector<uint8_t> prevLuma;
+                std::vector<uint8_t> freezeAnchor;
                 int64_t frameIdx = 0;
                 int64_t blackStart = -1, freezeStart = -1;
                 int freezeRun = 0, blackRun = 0;
@@ -216,7 +218,7 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                     blackRun = 0;
                 };
                 auto flushFreeze = [&](int64_t endIdx) {
-                    if (freezeStart >= 0 && freezeRun >= 3) {
+                    if (freezeStart >= 0 && freezeRun >= 4) {
                         HalfOpenRange r{freezeStart, endIdx};
                         if (rangeOverlaps(r, opts.rangeStart, opts.rangeEnd)) {
                             QualityIssue q;
@@ -232,6 +234,7 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                     }
                     freezeStart = -1;
                     freezeRun = 0;
+                    freezeAnchor.clear();
                 };
 
                 while (av_read_frame(fmt, pkt) >= 0) {
@@ -266,8 +269,19 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                                         diffSum += std::abs(int(cur[i]) - int(prevLuma[i]));
                                     }
                                     const double meanDiff = diffSum / double(cur.size());
-                                    if (meanDiff <= opts.freezeDiffThreshold) {
-                                        if (freezeStart < 0) freezeStart = frameIdx - step;
+                                    double anchorDiff = meanDiff;
+                                    if (!freezeAnchor.empty() && freezeAnchor.size() == cur.size()) {
+                                        double aSum = 0.0;
+                                        for (size_t i = 0; i < cur.size(); ++i) {
+                                            aSum += std::abs(int(cur[i]) - int(freezeAnchor[i]));
+                                        }
+                                        anchorDiff = aSum / double(cur.size());
+                                    }
+                                    if (meanDiff <= opts.freezeDiffThreshold && anchorDiff <= opts.freezeDiffThreshold * 1.5) {
+                                        if (freezeStart < 0) {
+                                            freezeStart = frameIdx - step;
+                                            freezeAnchor = prevLuma;
+                                        }
                                         freezeRun++;
                                     } else {
                                         flushFreeze(frameIdx);

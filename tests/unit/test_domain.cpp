@@ -1,4 +1,6 @@
 #include "domain/CommandApply.h"
+#include "domain/SpeedMap.h"
+#include <cmath>
 #include "domain/PlayheadRipple.h"
 #include "project/ProjectStore.h"
 #include "project/SearchNormalize.h"
@@ -351,6 +353,284 @@ int main() {
             CHECK(redone.ok);
             CHECK(store.getAsset("av-alias")->alias == "after");
             std::filesystem::remove_all(aliasDir, ec);
+        }
+
+        
+        // K0: SpeedMap & Curve unit tests
+        {
+            // 1. Constant speed exactness (< 1e-6)
+            SpeedCurve cHalf;
+            cHalf.keys = {{0.0, 0.5, "linear", "linear"}};
+            SpeedMap mHalf(cHalf, 10.0, 110.0);
+            CHECK(!mHalf.isIdentity());
+            CHECK(std::abs(mHalf.timelineAtSource(110.0) - 200.0) < 1e-6);
+            CHECK(std::abs(mHalf.timelineAtSource(60.0) - 100.0) < 1e-6);
+            CHECK(std::abs(mHalf.sourceAtTimeline(100.0) - 60.0) < 1e-6);
+            CHECK(mHalf.roundedDuration() == 200);
+
+            // 2. Linear ramp vs exact analytical integral: int_0^100 du / (1 + u/100) = 100 * ln(2)
+            SpeedCurve cLin;
+            cLin.keys = {{0.0, 1.0, "linear", "linear"}, {100.0, 2.0, "linear", "linear"}};
+            applySegmentPreset(cLin, 0, "linear");
+            SpeedMap mLin(cLin, 0.0, 100.0);
+            const double exactLin = 100.0 * std::log(2.0);
+            CHECK(std::abs(mLin.totalTimelineFrames() - exactLin) < 0.01);
+            CHECK(std::abs(mLin.sourceAtTimeline(mLin.timelineAtSource(42.5)) - 42.5) < 1e-3);
+
+            // 3. Four easing presets + hold vs 4096-point reference integral (< 0.01)
+            for (const std::string preset : {"linear", "easeIn", "easeOut", "easeInOut", "hold"}) {
+                SpeedCurve c;
+                c.keys = {{0.0, 1.0, preset, preset}, {120.0, 0.25, "linear", "linear"}};
+                applySegmentPreset(c, 0, preset);
+                SpeedMap sm(c, 0.0, 120.0);
+                // 4096-point midpoint reference integral
+                const int N = 4096;
+                double refT = 0.0;
+                const double h = 120.0 / N;
+                for (int i = 0; i < N; ++i) {
+                    const double u = (i + 0.5) * h;
+                    refT += h / evalSpeedCurveAtSource(c, u);
+                }
+                CHECK(std::abs(sm.totalTimelineFrames() - refT) < 0.01);
+                if (preset == "hold") {
+                    CHECK(std::abs(sm.totalTimelineFrames() - 120.0) < 1e-6);
+                }
+                // Check shape semantics at midpoint u=60
+                const double vMid = evalSpeedCurveAtSource(c, 60.0);
+                if (preset == "easeIn") CHECK(vMid > 0.625);   // starts slow (stays near 1.0 longer)
+                if (preset == "easeOut") CHECK(vMid < 0.625);  // starts fast (drops toward 0.25 earlier)
+                if (preset == "easeInOut") CHECK(std::abs(vMid - 0.625) < 1e-3);
+            }
+
+            // 4. Custom handle drag + restoreSegmentPreset preserves key positions & speeds
+            SpeedCurve cRes;
+            cRes.keys = {{10.0, 1.0, "easeInOut", "easeInOut"}, {90.0, 0.25, "linear", "linear"}};
+            applySegmentPreset(cRes, 0, "easeInOut");
+            const auto origOut = cRes.keys[0].outHandle;
+            const auto origIn = cRes.keys[1].inHandle;
+            cRes.keys[0].preset = "custom";
+            cRes.keys[0].outHandle = {50.0, 0.3};
+            cRes.keys[1].inHandle = {-10.0, -0.1};
+            CHECK(restoreSegmentPreset(cRes, 0));
+            CHECK(cRes.keys[0].preset == "easeInOut");
+            CHECK(cRes.keys[0].source == 10.0 && cRes.keys[0].speed == 1.0);
+            CHECK(cRes.keys[1].source == 90.0 && cRes.keys[1].speed == 0.25);
+            CHECK(cRes.keys[0].outHandle == origOut && cRes.keys[1].inHandle == origIn);
+
+            // 5. De Casteljau split preserves curve shape identically on both halves
+            SpeedCurve cSplit;
+            cSplit.keys = {{0.0, 1.0, "easeInOut", "easeInOut"}, {100.0, 0.25, "linear", "linear"}};
+            applySegmentPreset(cSplit, 0, "easeInOut");
+            const auto [leftC, rightC] = splitSpeedCurveAtSource(cSplit, 37.0);
+            for (double u = 0.0; u <= 37.0; u += 3.7) {
+                CHECK(std::abs(evalSpeedCurveAtSource(cSplit, u) - evalSpeedCurveAtSource(leftC, u)) < 1e-4);
+            }
+            for (double u = 37.0; u <= 100.0; u += 6.3) {
+                CHECK(std::abs(evalSpeedCurveAtSource(cSplit, u) - evalSpeedCurveAtSource(rightC, u)) < 1e-4);
+            }
+
+            // 6. Keep duration mode solver & insufficient asset rejection
+            const auto uEnd = SpeedMap::solveSourceEndForDuration(cHalf, 10.0, 100.0, 200.0);
+            CHECK(uEnd.has_value() && std::abs(*uEnd - 60.0) < 1e-4);
+            const auto uFail = SpeedMap::solveSourceEndForDuration(cHalf, 10.0, 1000.0, 200.0);
+            CHECK(!uFail.has_value());
+
+            // 7. Validation: reject 0% speed, >200%, non-monotonic
+            SpeedCurve cZero;
+            cZero.keys = {{0.0, 0.0, "linear", "linear"}};
+            CHECK(!validateSpeedCurve(cZero).ok && validateSpeedCurve(cZero).code == "ZERO_SPEED_UNSUPPORTED");
+            SpeedCurve cFast;
+            cFast.keys = {{0.0, 2.5, "linear", "linear"}};
+            CHECK(!validateSpeedCurve(cFast).ok && validateSpeedCurve(cFast).code == "SPEED_OUT_OF_RANGE");
+            SpeedCurve cBadOrder;
+            cBadOrder.keys = {{50.0, 1.0, "linear", "linear"}, {50.0, 0.5, "linear", "linear"}};
+            CHECK(!validateSpeedCurve(cBadOrder).ok && validateSpeedCurve(cBadOrder).code == "NON_MONOTONIC_SPEED_KEYS");
+
+            // 8. Slow-mo templates
+            for (const std::string kind : {"middle", "start", "end"}) {
+                const auto tmpl = makeSlowMoTemplate(0.0, 200.0, 0.25, kind);
+                CHECK(validateSpeedCurve(tmpl).ok);
+                CHECK(tmpl.keys.size() >= 3);
+                SpeedMap sm(tmpl, 0.0, 200.0);
+                CHECK(sm.totalTimelineFrames() > 200.0);
+            }
+        }
+
+        
+        // K1: Model, SetSpeedCurve, Ripple/Keep, MotionKey Bezier, Persistence, Schema v4->v5 Upgrade, Framerate Copy, Split
+        {
+            // 1. MotionKey Bezier presets & legacy smooth compatibility
+            Transform tr;
+            MotionKey mk0; mk0.frame = 0; mk0.scale = 1.0; mk0.easing = "smooth";
+            MotionKey mk1; mk1.frame = 100; mk1.scale = 2.0; mk1.easing = "linear";
+            tr.keys = {mk0, mk1};
+            CHECK(std::abs(motionAt(tr, 50.0).scale - 1.5) < 1e-6); // legacy smoothstep at 0.5 is 0.5
+            CHECK(std::abs(motionAt(tr, 25.0).scale - (1.0 + 0.25 * 0.25 * (3.0 - 0.5))) < 1e-6);
+            tr.keys[0].curve = "easeIn";
+            CHECK(motionAt(tr, 50.0).scale < 1.5); // starts slow
+            tr.keys[0].curve = "easeOut";
+            CHECK(motionAt(tr, 50.0).scale > 1.5); // starts fast
+            tr.keys[0].curve = "hold";
+            CHECK(std::abs(motionAt(tr, 99.0).scale - 1.0) < 1e-6);
+
+            // 2. SetSpeedCurve ripple mode (pushes subsequent clips, linked clips, markers, captions) + shrinking leaves gap
+            Sequence spSeq = demoSequence();
+            auto c1 = insert("c1", "V1", 0, 100);
+            c1.sourceStart = {0, {1, 24}}; c1.sourceEnd = {100, {1, 24}};
+            c1.linkGroupId = "lg1";
+            auto a1 = insert("a1", "A1", 0, 100);
+            a1.sourceStart = {0, {1, 24}}; a1.sourceEnd = {100, {1, 24}};
+            a1.linkGroupId = "lg1";
+            auto c2 = insert("c2", "V1", 100, 150);
+            c2.sourceStart = {0, {1, 24}}; c2.sourceEnd = {50, {1, 24}};
+            spSeq = applyBatch(spSeq, {c1, a1, c2}).sequence;
+            spSeq.markers = {{110, "m1"}};
+            spSeq.captions = {{105, 120, "cap1"}};
+
+            SpeedCurve slowHalf;
+            slowHalf.durationMode = "ripple";
+            slowHalf.keys = {{0.0, 0.5, "linear", "linear"}};
+            auto slowed = applyCommand(spSeq, SetSpeedCurve{"c1", slowHalf, "ripple"}, 0);
+            CHECK(slowed.ok);
+            CHECK(findClip(slowed.sequence, "c1")->timeline == (HalfOpenRange{0, 200}));
+            CHECK(findClip(slowed.sequence, "a1")->timeline == (HalfOpenRange{0, 200}));
+            CHECK(findClip(slowed.sequence, "c2")->timeline == (HalfOpenRange{200, 250}));
+            CHECK(slowed.sequence.markers[0].frame == 210);
+            CHECK(slowed.sequence.captions[0].begin == 205 && slowed.sequence.captions[0].end == 220);
+
+            // Shrinking clip leaves gap open
+            SpeedCurve fast2x;
+            fast2x.durationMode = "ripple";
+            fast2x.keys = {{0.0, 2.0, "linear", "linear"}};
+            auto sped = applyCommand(slowed.sequence, SetSpeedCurve{"c1", fast2x, "ripple"}, 0);
+            CHECK(sped.ok);
+            CHECK(findClip(sped.sequence, "c1")->timeline == (HalfOpenRange{0, 50}));
+            CHECK(findClip(sped.sequence, "c2")->timeline == (HalfOpenRange{200, 250})); // gap preserved
+
+            // 3. Keep mode keeps timeline length and adjusts sourceEnd
+            auto kept = applyCommand(spSeq, SetSpeedCurve{"c1", slowHalf, "keep"}, 0);
+            CHECK(kept.ok);
+            CHECK(findClip(kept.sequence, "c1")->timeline == (HalfOpenRange{0, 100}));
+            CHECK(findClip(kept.sequence, "c1")->sourceEnd.pts == 50);
+            CHECK(findClip(kept.sequence, "c2")->timeline == (HalfOpenRange{100, 150}));
+
+            // 4. SplitClip on speed-ramped clip
+            SpeedCurve ramp;
+            ramp.durationMode = "ripple";
+            ramp.keys = {{0.0, 1.0, "easeInOut", "easeInOut"}, {100.0, 0.25, "linear", "linear"}};
+            applySegmentPreset(ramp, 0, "easeInOut");
+            auto ramped = applyCommand(spSeq, SetSpeedCurve{"c1", ramp, "ripple"}, 0);
+            CHECK(ramped.ok);
+            const int64_t midT = findClip(ramped.sequence, "c1")->timeline.duration() / 2;
+            auto splitRes = applyCommand(ramped.sequence, SplitClip{"c1", midT, "c1-r"}, 0);
+            CHECK(splitRes.ok);
+            const auto* leftC = findClip(splitRes.sequence, "c1");
+            const auto* rightC = findClip(splitRes.sequence, "c1-r");
+            CHECK(leftC && rightC && leftC->speed && rightC->speed);
+            CHECK(leftC->sourceEnd.pts == rightC->sourceStart.pts);
+
+            // 5. Persistence, Undo/Redo, Schema v4->v5 upgrade & backup, Framerate copy
+            const auto k1Dir = std::filesystem::temp_directory_path() / ("montaduo-k1-test-" + std::to_string(std::time(nullptr)));
+            std::error_code ec;
+            std::filesystem::remove_all(k1Dir, ec);
+            {
+                auto store = project::ProjectStore::create(k1Dir, "k1-proj", "K1 Test", {25, 1});
+                project::AssetVersionRecord asset;
+                asset.assetVersionId = "av-k1";
+                asset.alias = "clip.mp4";
+                asset.durationTicks = 250;
+                asset.timeBase = {1, 25};
+                asset.kind = project::MediaKind::Video;
+                asset.hasAudio = true;
+                store.upsertAsset(asset);
+                const auto seqId = store.sequenceIds().front();
+
+                EditBatch bIns;
+                bIns.projectId = "k1-proj"; bIns.sequenceId = seqId;
+                bIns.expectedRevision = store.currentRevision(); bIns.requestId = "k1-ins";
+                InsertClip ic; ic.trackId = "V1"; ic.clipId = "vc1"; ic.assetVersionId = "av-k1";
+                ic.timeline = {0, 100}; ic.sourceStart = {0, {1, 25}}; ic.sourceEnd = {100, {1, 25}};
+                bIns.operations = {ic};
+                CHECK(store.commit(bIns).ok);
+
+                // Commit speed curve + Bezier motion key
+                EditBatch bSpd;
+                bSpd.projectId = "k1-proj"; bSpd.sequenceId = seqId;
+                bSpd.expectedRevision = store.currentRevision(); bSpd.requestId = "k1-spd";
+                SpeedCurve sc = makeSlowMoTemplate(0.0, 100.0, 0.25, "middle");
+                Transform tr2;
+                MotionKey kA; kA.frame = 0; kA.scale = 1.0; kA.curve = "easeInOut"; kA.lastPreset = "easeInOut";
+                computePresetHandles(50.0, 1.0, "easeInOut", kA.outHandle, kA.inHandle);
+                MotionKey kB; kB.frame = 50; kB.scale = 1.5; kB.curve = "linear"; kB.lastPreset = "linear";
+                kB.inHandle = {-50.0 / 3.0, 0.0};
+                tr2.keys = {kA, kB};
+                bSpd.operations = {SetSpeedCurve{"vc1", sc, "ripple"}, SetTransform{"vc1", tr2}};
+                const auto cr = store.commit(bSpd);
+                CHECK(cr.ok);
+
+                // Keep mode exceeding asset duration must be rejected by validateEdits
+                EditBatch bKeepFail;
+                bKeepFail.projectId = "k1-proj"; bKeepFail.sequenceId = seqId;
+                bKeepFail.expectedRevision = store.currentRevision(); bKeepFail.requestId = "k1-keep-fail";
+                SpeedCurve fastKeep;
+                fastKeep.durationMode = "keep";
+                fastKeep.keys = {{0.0, 2.0, "linear", "linear"}};
+                bKeepFail.operations = {SetSpeedCurve{"vc1", fastKeep, "keep"}};
+                // Clip is currently >170 frames long; at 2.0x speed it needs >340 source frames > 250 asset limit!
+                CHECK(!store.commit(bKeepFail).ok);
+
+                // Framerate copy 25 -> 30 scales speed key sources & handles
+                const auto rated = store.previewRate({30, 1});
+                const auto* rc = findClip(rated, "vc1");
+                CHECK(rc && rc->speed && rc->speed->keys.size() == sc.keys.size());
+                CHECK(std::abs(rc->speed->keys[0].source - sc.keys[0].source * 1.2) < 1e-6);
+
+                // Undo & Redo
+                const auto uRes = store.undo(cr.undoToken, "k1-undo");
+                CHECK(uRes.ok);
+                CHECK(!findClip(store.loadSequence(seqId), "vc1")->speed.has_value());
+                const auto rRes = store.redo(uRes.undoToken, "k1-redo");
+                CHECK(rRes.ok);
+                CHECK(findClip(store.loadSequence(seqId), "vc1")->speed.has_value());
+            }
+            // Reopen and verify persistence
+            {
+                auto reopened = project::ProjectStore::open(k1Dir);
+                const auto seqId = reopened.sequenceIds().front();
+                const auto loaded = reopened.loadSequence(seqId);
+                const auto* lc = findClip(loaded, "vc1");
+                CHECK(lc && lc->speed && lc->speed->keys.size() == 4);
+                CHECK(lc->transform.keys.size() == 2 && lc->transform.keys[0].curve == "easeInOut");
+            }
+            // Simulate schema v4 project -> reopen upgrades to v5 and creates pre-v5 backup
+            {
+                sqlite3* raw = nullptr;
+                CHECK(sqlite3_open((k1Dir / "project.montaduo").string().c_str(), &raw) == SQLITE_OK);
+                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=4; UPDATE schema_version SET version=4; DROP TABLE clip_speed;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+
+                auto migrated = project::ProjectStore::open(k1Dir);
+                bool foundBackup = false;
+                for (const auto& entry : std::filesystem::directory_iterator(k1Dir)) {
+                    if (entry.path().filename().string().rfind("pre-v5-", 0) == 0) foundBackup = true;
+                }
+                CHECK(foundBackup);
+            }
+            // Simulate future schema v6 -> open must refuse
+            {
+                sqlite3* raw = nullptr;
+                CHECK(sqlite3_open((k1Dir / "project.montaduo").string().c_str(), &raw) == SQLITE_OK);
+                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=6; UPDATE schema_version SET version=6;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(raw);
+
+                bool refusedFuture = false;
+                try { (void)project::ProjectStore::open(k1Dir); }
+                catch (const std::exception& e) {
+                    refusedFuture = std::string(e.what()).find("unsupported schema_version") != std::string::npos;
+                }
+                CHECK(refusedFuture);
+            }
+            std::filesystem::remove_all(k1Dir, ec);
         }
 
         std::cout << "PASS: domain split fixture, collision, lock, ripple, 23.976, idempotent commit, reopen, music budget gate, add-track, unlink, alias undo\n";

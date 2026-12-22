@@ -3,7 +3,7 @@
 
 namespace montaduo::project {
 
-inline constexpr int kSchemaVersion = 4;
+inline constexpr int kSchemaVersion = 5;
 
 // Single authority for the on-disk SQLite schema. Statements are applied inside an exclusive
 // transaction by ProjectStore::openOrCreate.

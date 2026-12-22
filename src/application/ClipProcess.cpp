@@ -105,6 +105,10 @@ nlohmann::json processClipHeadless(project::ProjectStore& store, const ClipProce
     if (!clip) {
         return {{"ok", false}, {"code", "clip_not_found"}, {"message", "clip not found"}};
     }
+    if ((isSpeed || isReverse || isFreeze) && clip->speed.has_value()) {
+        return {{"ok", false}, {"code", "speed_curve_conflict"},
+                {"message", "clip has a speed ramp curve; please clear the speed curve first (请先清除坡度变速)"}};
+    }
     const auto* track = findTrack(seq, clip->trackId);
     if (!track || track->locked) {
         return {{"ok", false}, {"code", "track_locked"}, {"message", "clip track is locked"}};
@@ -439,6 +443,10 @@ nlohmann::json inspectVisualPackaging(const project::ProjectStore& store, const 
                 {"hasReframe", hasReframe},
                 {"hasColor", hasColor},
                 {"keyframeCount", static_cast<int64_t>(c.transform.keys.size())},
+                {"hasSpeedCurve", bool(c.speed && !c.speed->keys.empty())},
+                {"speedKeyframeCount", c.speed ? static_cast<int64_t>(c.speed->keys.size()) : int64_t{0}},
+                {"speedDurationMode", c.speed ? c.speed->durationMode : std::string{"ripple"}},
+                {"currentDurationFrames", c.timeline.duration()},
                 {"fadeIn", c.transform.fadeIn},
                 {"fadeOut", c.transform.fadeOut},
                 {"background", c.transform.background},

@@ -131,6 +131,7 @@ Item {
                 }
                 MdButton { text:"写入此帧";onClicked:visual.mark(false) }
                 MdButton { text:"移除此帧";onClicked:visual.mark(true) }
+                MdButton { objectName: "inspectorOpenCurveBtn"; text:"打开曲线窗口"; onClicked: backend.openCurveWindow("scale") }
             }
             RowLayout {
                 Text { Layout.fillWidth:true; elide:Text.ElideRight; text:visual.error;color:backend.displaySkin.text }

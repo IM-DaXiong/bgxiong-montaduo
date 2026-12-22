@@ -893,14 +893,15 @@ ApplicationWindow {
     }
     MdDialog {
         id: projectFormat
+        objectName: "projectFormatDialog"
         heading: "新建工程"
         width: Math.min(root.width-32,480)
         anchors.centerIn: parent
         property int format: 0
-        property int rate: 1
+        property int rate: 2
         readonly property var formats: [[1920,1080],[1080,1920],[1080,1080],[1280,720],[3840,2160]]
         readonly property var rates: [[24000,1001],[24,1],[25,1],[30000,1001],[30,1],[50,1],[60,1]]
-        onAboutToShow: { format=0; rate=1 }
+        onAboutToShow: { format=0; rate=2 }
         onOpened: createButton.forceActiveFocus()
         ColumnLayout {
             width: projectFormat.availableWidth
@@ -920,7 +921,7 @@ ApplicationWindow {
                     }
                 }
             }
-            Text { text: "帧率"; color: backend.displaySkin.text }
+            Text { text: "帧率（默认 25 fps，常用 25 / 30）"; color: backend.displaySkin.text }
             GridLayout {
                 columns: 4
                 Repeater {
@@ -1044,6 +1045,14 @@ ApplicationWindow {
         }
     }
 
+
+    MdCurveWindow {
+        id: curveWindow
+    }
+    Connections {
+        target: backend
+        function onCurveWindowRequested(tab) { curveWindow.openOnTab(tab) }
+    }
 
     // Frameless resize edges (hidden when maximized), following a custom title-bar window.
     Item {

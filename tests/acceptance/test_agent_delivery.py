@@ -166,7 +166,7 @@ def main():
 
         # Create project & import assets
         proj = out_dir / "agent_film_proj"
-        r = client.call("montaduo_create_project", {"path": str(proj), "projectId": "agent-e2e", "name": "CoffeeVlog"})
+        r = client.call("montaduo_create_project", {"path": str(proj), "projectId": "agent-e2e", "name": "CoffeeVlog", "fps": 24})
         assert r["ok"], r
 
         folder_list = client.call("montaduo_list_folder", {"folderPath": str(footage)})

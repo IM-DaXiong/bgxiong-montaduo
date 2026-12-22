@@ -354,7 +354,7 @@ def main():
         assert not v_trunc["ok"], v_trunc
         v_wrong = c.call("montaduo_verify_delivery", {"filePath": str(deliv), "expectedWidth": 1280, "expectedHeight": 720})
         assert not v_wrong["ok"], v_wrong
-        v_good = c.call("montaduo_verify_delivery", {"filePath": str(deliv), "expectedWidth": 1920, "expectedHeight": 1080, "expectedFrames": 48})
+        v_good = c.call("montaduo_verify_delivery", {"filePath": str(deliv), "expectedWidth": 640, "expectedHeight": 360, "expectedFrames": 48})
         assert v_good["ok"] and v_good["manifest"].get("hasExternalDependencies") is True, v_good
     finally:
         c.close()

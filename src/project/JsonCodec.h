@@ -18,7 +18,10 @@ inline nlohmann::json toJson(const SourceTime& t) { return {{"pts", t.pts}, {"ti
 inline SourceTime sourceTimeFromJson(const nlohmann::json& j) {
     return SourceTime{j.at("pts").get<int64_t>(), rationalFromJson(j.at("timeBase"))};
 }
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MotionKey,frame,scale,rotationDeg,x,y,opacity,gainDb,easing)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BezierHandle,du,dv)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SpeedKey,source,speed,preset,lastPreset,outHandle,inHandle)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SpeedCurve,keys,durationMode,preservePitch,fixedDuration)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MotionKey,frame,scale,rotationDeg,x,y,opacity,gainDb,easing,curve,lastPreset,outHandle,inHandle)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Transform,scale,rotationDeg,x,y,opacity,anchorX,anchorY,
     cropLeft,cropTop,cropRight,cropBottom,brightness,contrast,saturation,temperature,mirror,flip,fill,
     fadeIn,fadeOut,background,keys)
@@ -39,6 +42,7 @@ inline nlohmann::json toJson(const Clip& c) {
     if (c.groupId) j["groupId"]=*c.groupId;
     if (c.pictureOnly) j["pictureOnly"] = true;
     if (c.linkGroupId) j["linkGroupId"] = *c.linkGroupId;
+    if (c.speed) j["speed"] = nlohmann::json(*c.speed);
     return j;
 }
 inline nlohmann::json toJson(const Track& t) {

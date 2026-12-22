@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
         if (cmd == "create") {
             require(4, "create <dir> <projectId> [name] [rateNum] [rateDen] [width height]");
             const auto name = argc > 4 ? argv[4] : "Untitled";
-            montaduo::Rational rate{24, 1};
+            montaduo::Rational rate{25, 1};
             if (argc > 6) rate = montaduo::Rational::reduced(std::stoll(argv[5]), std::stoll(argv[6]));
             if (argc==8) return fail("invalid_size","Provide width and height together");
             const int w=argc>8?std::stoi(argv[7]):1920,h=argc>8?std::stoi(argv[8]):1080;

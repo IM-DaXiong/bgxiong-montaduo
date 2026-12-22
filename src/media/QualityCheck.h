@@ -26,7 +26,7 @@ struct QualityCheckOptions {
     int64_t rangeEnd{0}; // 0 => full sequence
     int sampleStepFrames{4};
     double blackLumaThreshold{16.0};
-    double freezeDiffThreshold{1.2};
+    double freezeDiffThreshold{0.5};
     double silenceRmsThreshold{0.002};
     double channelBiasDbThreshold{9.0};
     std::unordered_set<std::string> intentionalIds;

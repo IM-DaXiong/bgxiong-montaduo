@@ -5,6 +5,7 @@
 #include "guide.h"
 #include "contracts.h"
 #include "project/JsonCodec.h"
+#include "domain/SpeedMap.h"
 #include "project/Sha256.h"
 #ifdef MONTADUO_HAS_MEDIA
 #include "media/CutWriteback.h"
@@ -96,6 +97,8 @@ Json withNext(Json error) {
             error["nextAction"] = "Commit through the bound runId, or stop the run before an unbound write.";
         else if (code == "partial_snapshot_cannot_refresh")
             error["nextAction"] = "Import the partial page with refreshCurrent false. Refresh only a complete snapshot.";
+        else if (code == "occupied_gap")
+            error["nextAction"] = "An audio or other track (such as BGM) occupies this gap range. Pass explicit tracks (e.g. [\"V1\"]) in closeGap to close the gap only on specific tracks.";
     }
     return error;
 }
@@ -289,7 +292,15 @@ Json handle(const Json& request, ServerState& state) {
         add(statusTool, "Read the bgxiong-montaduo service identity and available connection scope.", emptyObjectSchema(), true);
         add("montaduo_create_project", "Create a project and attach this MCP session to it.",
             {{"type", "object"},
-             {"properties", {{"path", {{"type", "string"}}}, {"projectId", {{"type", "string"}}}, {"name", {{"type", "string"}}}}},
+             {"properties", {{"path", {{"type", "string"}}},
+                             {"projectId", {{"type", "string"}}},
+                             {"name", {{"type", "string"}}},
+                             {"fps", {{"type", "number"}}},
+                             {"fpsNum", {{"type", "integer"}}},
+                             {"fpsDen", {{"type", "integer"}}},
+                             {"frameRate", {{"type", "object"}, {"properties", {{"num", {{"type", "integer"}}}, {"den", {{"type", "integer"}}}}}}},
+                             {"width", {{"type", "integer"}}},
+                             {"height", {{"type", "integer"}}}}},
              {"required", Json::array({"path", "projectId"})},
              {"additionalProperties", false}},
             false);
@@ -695,6 +706,19 @@ Json handle(const Json& request, ServerState& state) {
                {"languageFilter", {{"type", "string"}}}}},
              {"required", Json::array({"format", "outputPath"})}},
             false);
+        add("montaduo_set_speed_curve", "Set or clear a non-destructive speed-ramp curve on a clip (keyframes or slow-motion template middle/start/end).",
+            {{"type", "object"},
+             {"properties",
+              {{"clipId", {{"type", "string"}}},
+               {"sequenceId", {{"type", "string"}}},
+               {"requestId", {{"type", "string"}}},
+               {"durationMode", {{"type", "string"}, {"enum", Json::array({"ripple", "keep"})}}},
+               {"template", {{"type", "string"}, {"enum", Json::array({"middle", "start", "end"})}}},
+               {"slowSpeed", {{"type", "number"}}},
+               {"clear", {{"type", "boolean"}}},
+               {"keys", {{"type", "array"}}}}},
+             {"required", Json::array({"clipId"})}},
+            false);
         add("montaduo_inspect_visual", "T18: Inspect per-clip visual transforms/color/keyframes and explicitly report missing font or media dependencies.",
             {{"type", "object"},
              {"properties", {{"sequenceId", {{"type", "string"}}}}}},
@@ -729,14 +753,36 @@ Json handle(const Json& request, ServerState& state) {
                 }
                 result = okCall(status);
             } else if (name == "montaduo_create_project") {
+                montaduo::Rational rate{25, 1};
+                if (arguments.contains("frameRate") && arguments["frameRate"].is_object()) {
+                    const auto& fr = arguments["frameRate"];
+                    const int64_t n = fr.value("num", int64_t{25});
+                    const int64_t d = fr.value("den", int64_t{1});
+                    if (n > 0 && d > 0) rate = {n, d};
+                } else if (arguments.contains("fpsNum") && arguments["fpsNum"].is_number_integer()) {
+                    const int64_t n = arguments["fpsNum"].get<int64_t>();
+                    const int64_t d = arguments.value("fpsDen", int64_t{1});
+                    if (n > 0 && d > 0) rate = {n, d};
+                } else if (arguments.contains("fps") && arguments["fps"].is_number()) {
+                    const double f = arguments["fps"].get<double>();
+                    if (std::abs(f - 23.976) < 0.01) rate = {24000, 1001};
+                    else if (std::abs(f - 29.97) < 0.01) rate = {30000, 1001};
+                    else if (std::abs(f - 59.94) < 0.01) rate = {60000, 1001};
+                    else if (f > 0.0) rate = {std::max<int64_t>(1, static_cast<int64_t>(std::llround(f))), 1};
+                }
+                const int width = arguments.value("width", 1920);
+                const int height = arguments.value("height", 1080);
                 state.session = SessionRegistry::instance().create(
                     arguments.at("path").get<std::string>(), arguments.at("projectId").get<std::string>(),
-                    arguments.value("name", "Untitled"), montaduo::Rational{24, 1});
+                    arguments.value("name", "Untitled"), rate, width, height);
                 state.session->clearRunBinding();
                 result = okCall({{"ok", true},
                                  {"projectId", state.session->projectId()},
                                  {"path", state.session->root().string()},
                                  {"revision", state.session->store().currentRevision()},
+                                 {"frameRate", {{"num", rate.num}, {"den", rate.den}}},
+                                 {"width", width},
+                                 {"height", height},
                                  {"sequences", state.session->store().sequenceIds()}});
             } else if (name == "montaduo_open_project") {
                 state.session = SessionRegistry::instance().openExisting(arguments.at("path").get<std::string>());
@@ -756,8 +802,27 @@ Json handle(const Json& request, ServerState& state) {
                                  {"sequences", session->store().sequenceIds()},
                                  {"runId", session->boundRunId() ? Json(*session->boundRunId()) : Json(nullptr)}});
             } else if (name == "montaduo_preview_edit") {
-                auto& store = requireSession(state)->store();
-                const auto preview = store.preview(montaduo::batchFromJson(arguments.at("batch")));
+                auto& session = requireSession(state);
+                auto& store = session->store();
+                if (!arguments.contains("batch") || !arguments["batch"].is_object()) {
+                    result = okCall({{"ok", false}, {"code", "invalid_arguments"},
+                                     {"message", "batch object is required"},
+                                     {"nextAction", "Pass a batch object with projectId, sequenceId, requestId, expectedRevision and operations."}});
+                } else {
+                    const auto& b = arguments["batch"];
+                    std::string missing;
+                    if (!b.contains("projectId") || !b["projectId"].is_string() || b["projectId"].get<std::string>().empty()) missing = "batch.projectId";
+                    else if (!b.contains("sequenceId") || !b["sequenceId"].is_string()) missing = "batch.sequenceId";
+                    else if (!b.contains("requestId") || !b["requestId"].is_string()) missing = "batch.requestId";
+                    else if (!b.contains("expectedRevision") || !b["expectedRevision"].is_number_integer()) missing = "batch.expectedRevision";
+                    else if (!b.contains("operations") || !b["operations"].is_array()) missing = "batch.operations";
+                    if (!missing.empty()) {
+                        result = okCall({{"ok", false}, {"code", "invalid_arguments"},
+                                         {"message", "missing or invalid required field: " + missing},
+                                         {"activeProjectId", session->projectId()},
+                                         {"nextAction", "Include " + missing + " in batch (active projectId is '" + session->projectId() + "')."}});
+                    } else {
+                const auto preview = store.preview(montaduo::batchFromJson(b));
                 Json changes = Json::array();
                 for (const auto& ch : preview.changes) changes.push_back(montaduo::changeToJson(ch));
                 Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", changes}};
@@ -768,6 +833,8 @@ Json handle(const Json& request, ServerState& state) {
                     out["error"] = withNext(std::move(error));
                 }
                 result = okCall(out);
+                    }
+                }
             } else if (name == "montaduo_commit_edit") {
                 auto& session = requireSession(state);
                 auto batchJson = arguments.at("batch");
@@ -810,14 +877,26 @@ Json handle(const Json& request, ServerState& state) {
                 observed["revisionUnchanged"] = store.currentRevision() == before;
                 result = okCall(observed);
             } else if (name == "montaduo_run_stop") {
-                auto& store = requireSession(state)->store();
+                auto& session = requireSession(state);
+                auto& store = session->store();
+                const auto runId = arguments.at("runId").get<std::string>();
                 montaduo::application::RoughCutRun run(store);
-                result = okCall(run.stop(arguments.at("runId").get<std::string>()));
+                auto res = run.stop(runId);
+                if (res.value("ok", false) && session->boundRunId() && *session->boundRunId() == runId) {
+                    session->clearRunBinding();
+                }
+                result = okCall(res);
             } else if (name == "montaduo_run_finish") {
-                auto& store = requireSession(state)->store();
+                auto& session = requireSession(state);
+                auto& store = session->store();
+                const auto runId = arguments.at("runId").get<std::string>();
                 montaduo::application::RoughCutRun run(store);
-                result = okCall(run.finish(arguments.at("runId").get<std::string>(), arguments.value("failed", false),
-                                           arguments.value("error", "")));
+                auto res = run.finish(runId, arguments.value("failed", false),
+                                      arguments.value("error", ""));
+                if (res.value("ok", false) && session->boundRunId() && *session->boundRunId() == runId) {
+                    session->clearRunBinding();
+                }
+                result = okCall(res);
             } else if (name == "montaduo_undo" || name == "montaduo_redo") {
                 auto& session = requireSession(state);
                 if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {
@@ -936,7 +1015,7 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall({{"ok", true},
                                  {"serverId", serverId},
                                  {"sameStoreAsCli", true},
-                                 {"compile", {{"media", compiledMedia}}},
+                                 {"compile", {{"media", compiledMedia}, {"speedRamp", true}}},
                                  {"runtime", runtimeObj},
                                  {"mediaEngine", compiledMedia ? "mlt-ffmpeg" : "absent"},
                                  {"editCommands", Json::array({"split", "ripple_delete", "overwrite", "insert", "move", "trim", "slip", "slide", "disable", "lock_track"})},
@@ -1002,7 +1081,34 @@ Json handle(const Json& request, ServerState& state) {
                                               {"code", "managed_write_refused"},
                                               {"message", "music attach does not match the bound run"}}));
                 } else {
-                    auto attached = montaduo::application::attachMusic(session->store(), arguments);
+                    auto enriched = arguments;
+#ifdef MONTADUO_HAS_MEDIA
+                    const auto mpath = arguments.value("mediaPath", "");
+                    if (!mpath.empty()) {
+                        const auto p = montaduo::pathFromUtf8(mpath);
+                        std::error_code ec;
+                        if (std::filesystem::is_regular_file(p, ec) && !ec) {
+                            const auto info = montaduo::media::probeLocal(
+                                p, {session->store().frameRateNum(), session->store().frameRateDen()});
+                            if (info.audio) {
+                                if (info.sampleRate > 0) enriched["_probedSampleRate"] = info.sampleRate;
+                                if (info.channels > 0) enriched["_probedChannels"] = info.channels;
+                                const int64_t ticks = info.duration > 0 ? info.duration : info.frames;
+                                if (ticks > 0 && info.timeBase.num > 0 && info.timeBase.den > 0) {
+                                    enriched["_probedDurationTicks"] = ticks;
+                                    enriched["_probedTimeBaseNum"] = info.timeBase.num;
+                                    enriched["_probedTimeBaseDen"] = info.timeBase.den;
+                                    if (!enriched.contains("durationSec") && !enriched.contains("durationFrames")) {
+                                        const double durSec = static_cast<double>(ticks) * static_cast<double>(info.timeBase.num) /
+                                                              static_cast<double>(info.timeBase.den);
+                                        if (durSec > 0.0) enriched["durationSec"] = durSec;
+                                    }
+                                }
+                            }
+                        }
+                    }
+#endif
+                    auto attached = montaduo::application::attachMusic(session->store(), enriched);
                     if (arguments.contains("hostTaskId") && arguments["hostTaskId"].is_string()) {
                         montaduo::application::RoughCutRun runs(session->store());
                         runs.rememberMusicIntent(runId, arguments.value("requestId", ""), arguments["hostTaskId"].get<std::string>());
@@ -1462,9 +1568,10 @@ Json handle(const Json& request, ServerState& state) {
                 exp.expectAudio = arguments.value("expectAudio", true);
                 exp.expectedSampleRate = arguments.value("expectedSampleRate", 48000);
                 const auto fpath = montaduo::pathFromUtf8(arguments.at("filePath").get<std::string>());
-                auto check = montaduo::application::verifyDeliveredFile(fpath, exp);
                 const auto seqId = arguments.value("sequenceId", "seq-1");
                 auto seq = store.loadSequence(seqId);
+                exp.expectedFps = seq.frameRate;
+                auto check = montaduo::application::verifyDeliveredFile(fpath, exp);
                 montaduo::project::SearchQuery aq; aq.limit = 100000;
                 std::vector<montaduo::project::AssetVersionRecord> assets;
                 for (const auto& item : store.binPage(aq, Json::object())) assets.push_back(item.asset);
@@ -1710,6 +1817,66 @@ Json handle(const Json& request, ServerState& state) {
                 req.rangeEndFrame = arguments.value("rangeEndFrame", int64_t{0});
                 req.languageFilter = arguments.value("languageFilter", "");
                 result = okCall(montaduo::application::exportCaptionsSidecar(store, req));
+            } else if (name == "montaduo_set_speed_curve") {
+                auto& store = requireSession(state)->store();
+                const std::string seqId = arguments.value("sequenceId", store.sequenceIds().front());
+                const auto seq = store.loadSequence(seqId);
+                const std::string clipId = arguments.at("clipId").get<std::string>();
+                const auto* clip = montaduo::findClip(seq, clipId);
+                if (!clip) {
+                    result = okCall({{"ok", false}, {"code", "clip_not_found"}, {"message", "clip not found: " + clipId}});
+                } else {
+                    const int64_t beforeDur = clip->timeline.duration();
+                    const std::string mode = arguments.value("durationMode", clip->speed ? clip->speed->durationMode : std::string{"ripple"});
+                    std::optional<montaduo::SpeedCurve> curve;
+                    if (!arguments.value("clear", false)) {
+                        if (arguments.contains("template") && arguments["template"].is_string()) {
+                            const double u0 = montaduo::ticksToProjectFrameDouble(clip->sourceStart.pts, clip->sourceStart.timeBase, seq.frameRate);
+                            const double u1 = montaduo::ticksToProjectFrameDouble(clip->sourceEnd.pts, clip->sourceEnd.timeBase, seq.frameRate);
+                            const double slowSpd = arguments.value("slowSpeed", 0.25);
+                            curve = montaduo::makeSlowMoTemplate(u0, u1, slowSpd, arguments["template"].get<std::string>(), mode);
+                        } else if (arguments.contains("keys") && arguments["keys"].is_array()) {
+                            montaduo::SpeedCurve sc;
+                            sc.durationMode = mode;
+                            sc.preservePitch = false;
+                            sc.keys = arguments["keys"].get<std::vector<montaduo::SpeedKey>>();
+                            for (size_t i = 0; i + 1 < sc.keys.size(); ++i) {
+                                if (sc.keys[i].preset != "custom") {
+                                    montaduo::applySegmentPreset(sc, i, sc.keys[i].preset);
+                                }
+                            }
+                            curve = std::move(sc);
+                        } else if (clip->speed) {
+                            montaduo::SpeedCurve sc = *clip->speed;
+                            sc.durationMode = mode;
+                            curve = std::move(sc);
+                        }
+                    }
+                    montaduo::EditBatch batch;
+                    batch.projectId = store.projectId();
+                    batch.sequenceId = seqId;
+                    batch.expectedRevision = seq.revision;
+                    batch.requestId = arguments.value("requestId", "mcp-speed-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+                    batch.operations.emplace_back(montaduo::SetSpeedCurve{clipId, curve, mode});
+                    const auto committed = store.commit(batch);
+                    if (!committed.ok) {
+                        result = okCall({{"ok", false},
+                                         {"code", committed.error ? committed.error->code : "commit_failed"},
+                                         {"message", committed.error ? committed.error->message : "failed to set speed curve"}});
+                    } else {
+                        const auto afterSeq = store.loadSequence(seqId);
+                        const auto* afterClip = montaduo::findClip(afterSeq, clipId);
+                        Json changesJson = Json::array();
+                        for (const auto& ch : committed.changes) changesJson.push_back(montaduo::changeToJson(ch));
+                        result = okCall({{"ok", true},
+                                         {"clipId", clipId},
+                                         {"revision", committed.newRevision},
+                                         {"beforeDurationFrames", beforeDur},
+                                         {"afterDurationFrames", afterClip ? afterClip->timeline.duration() : int64_t{0}},
+                                         {"durationMode", mode},
+                                         {"changes", changesJson}});
+                    }
+                }
             } else if (name == "montaduo_inspect_visual") {
                 auto& store = requireSession(state)->store();
                 result = okCall(montaduo::application::inspectVisualPackaging(

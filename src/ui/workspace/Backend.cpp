@@ -1,4 +1,5 @@
 #include "Backend.h"
+#include "domain/SpeedMap.h"
 #include "media/AudioEnvelope.h"
 #include <QThreadPool>
 #include "domain/PlayheadRipple.h"
@@ -1634,17 +1635,32 @@ bool Backend::trimSelected(int newBegin, int newEnd) {
     }
     const auto deltaIn = next.begin - target->timeline.begin;
     const auto newDur = next.duration();
-    const auto srcStart = sourceAtFrame(target->sourceStart, deltaIn, seq.frameRate);
-    const auto srcEnd = sourceAtFrame(srcStart, newDur, seq.frameRate);
+    auto mappedTrimSource = [&](const montaduo::Clip& c, int64_t dIn, int64_t dur) -> std::pair<montaduo::SourceTime, montaduo::SourceTime> {
+        if (c.speed && !c.speed->keys.empty()) {
+            const double u0 = montaduo::ticksToProjectFrameDouble(c.sourceStart.pts, c.sourceStart.timeBase, seq.frameRate);
+            const double u1 = montaduo::ticksToProjectFrameDouble(c.sourceEnd.pts, c.sourceEnd.timeBase, seq.frameRate);
+            montaduo::SpeedMap sm(c.speed, u0, u1);
+            const double newU0 = std::max(0.0, sm.sourceAtTimeline(double(dIn)));
+            const double newU1 = std::max(newU0 + 0.01, sm.sourceAtTimeline(double(dIn + dur)));
+            montaduo::SourceTime s0 = c.sourceStart;
+            montaduo::SourceTime s1 = c.sourceEnd;
+            s0.pts = montaduo::projectFrameDoubleToTicks(newU0, s0.timeBase, seq.frameRate);
+            s1.pts = std::max(s0.pts + 1, montaduo::projectFrameDoubleToTicks(newU1, s1.timeBase, seq.frameRate));
+            return {s0, s1};
+        }
+        const auto s0 = sourceAtFrame(c.sourceStart, dIn, seq.frameRate);
+        const auto s1 = sourceAtFrame(s0, dur, seq.frameRate);
+        return {s0, s1};
+    };
     std::vector<montaduo::Command> ops;
     for (const auto& c : linkGroupCopies(seq, *target)) {
         if (c.clipId == target->clipId) {
+            const auto [srcStart, srcEnd] = mappedTrimSource(c, deltaIn, newDur);
             ops.emplace_back(montaduo::TrimClip{c.clipId, next, srcStart, srcEnd});
         } else {
             montaduo::HalfOpenRange rng{c.timeline.begin + deltaIn, c.timeline.begin + deltaIn + newDur};
             if (!rng.valid() || rng.empty() || rng.begin < 0) { refresh("关联片段超出边界"); return false; }
-            const auto s0 = sourceAtFrame(c.sourceStart, deltaIn, seq.frameRate);
-            const auto s1 = sourceAtFrame(s0, newDur, seq.frameRate);
+            const auto [s0, s1] = mappedTrimSource(c, deltaIn, newDur);
             ops.emplace_back(montaduo::TrimClip{c.clipId, rng, s0, s1});
         }
     }
@@ -1695,9 +1711,15 @@ int Backend::transitionFrames(int duration) {
         if (!asset) return 0;
         const bool still=asset->kind==montaduo::project::MediaKind::Image;
         if (!still) {
-            const auto source=montaduo::ticksToProjectFrame(next->sourceStart.pts,next->sourceStart.timeBase,seq.frameRate);
-            available=std::min(available,source);
-            while (available>0 && sourceAtFrame(next->sourceStart,-available,seq.frameRate).pts<0) --available;
+            if (next->speed && !next->speed->keys.empty()) {
+                const double uStart = montaduo::ticksToProjectFrameDouble(next->sourceStart.pts, next->sourceStart.timeBase, seq.frameRate);
+                const int64_t headAvail = uStart > 0.0 ? montaduo::SpeedMap(next->speed, 0.0, uStart).roundedDuration() : 0;
+                available = std::min(available, headAvail);
+            } else {
+                const auto source=montaduo::ticksToProjectFrame(next->sourceStart.pts,next->sourceStart.timeBase,seq.frameRate);
+                available=std::min(available,source);
+                while (available>0 && sourceAtFrame(next->sourceStart,-available,seq.frameRate).pts<0) --available;
+            }
         }
         if (duration<=0) continue;
         if (duration>available) return 0;
@@ -2176,8 +2198,14 @@ int Backend::visualFrame() const {
     auto seq=store.loadSequence(store.sequenceIds().front());
     auto* c=resolveTargetClip(seq);
     if (!c) return 0;
-    return int(montaduo::ticksToProjectFrame(c->sourceStart.pts,c->sourceStart.timeBase,seq.frameRate)
-        +std::clamp<int64_t>(playhead_-c->timeline.begin,0,c->timeline.duration()-1));
+    const int64_t rel = std::clamp<int64_t>(playhead_ - c->timeline.begin, 0, std::max<int64_t>(0, c->timeline.duration() - 1));
+    if (c->speed && !c->speed->keys.empty()) {
+        const double u0 = montaduo::ticksToProjectFrameDouble(c->sourceStart.pts, c->sourceStart.timeBase, seq.frameRate);
+        const double u1 = montaduo::ticksToProjectFrameDouble(c->sourceEnd.pts, c->sourceEnd.timeBase, seq.frameRate);
+        montaduo::SpeedMap sm(c->speed, u0, u1);
+        return int(std::llround(sm.sourceAtTimeline(double(rel))));
+    }
+    return int(montaduo::ticksToProjectFrame(c->sourceStart.pts, c->sourceStart.timeBase, seq.frameRate) + rel);
 }
 
 QString Backend::visualDraft() const {
@@ -2223,6 +2251,238 @@ bool Backend::setVisual(const QString& json,bool preview) {
         }
         return commitOps({montaduo::SetTransform{c->clipId,t}},"Visual");
     } catch (...) {refresh("请检查画面参数");return false;}
+}
+
+
+static nlohmann::json buildSpeedDraftJson(const montaduo::Clip& clip, const montaduo::Sequence& seq,
+                                          const QString& clipName, double sourceFps,
+                                          const std::optional<montaduo::SpeedCurve>& overrideCurve = std::nullopt) {
+    const double u0 = montaduo::ticksToProjectFrameDouble(clip.sourceStart.pts, clip.sourceStart.timeBase, seq.frameRate);
+    const double u1 = montaduo::ticksToProjectFrameDouble(clip.sourceEnd.pts, clip.sourceEnd.timeBase, seq.frameRate);
+    const auto& activeCurve = overrideCurve.has_value() ? overrideCurve : clip.speed;
+    montaduo::SpeedMap sm(activeCurve, u0, u1);
+    const double origDur = std::max(1.0, u1 - u0);
+    const double curDur = (activeCurve && !activeCurve->keys.empty()) ? sm.totalTimelineFrames() : double(clip.timeline.duration());
+
+    nlohmann::json keysArr = nlohmann::json::array();
+    if (activeCurve) {
+        for (const auto& k : activeCurve->keys) {
+            keysArr.push_back({
+                {"source", k.source},
+                {"timeline", sm.timelineAtSource(k.source)},
+                {"speed", k.speed},
+                {"preset", k.preset},
+                {"lastPreset", k.lastPreset.empty() ? "linear" : k.lastPreset},
+                {"outHandle", {{"du", k.outHandle.du}, {"dv", k.outHandle.dv}}},
+                {"inHandle", {{"du", k.inHandle.du}, {"dv", k.inHandle.dv}}}
+            });
+        }
+    }
+
+    nlohmann::json samplesArr = nlohmann::json::array();
+    const int nSamples = 96;
+    const double spanT = std::max(1.0, curDur);
+    for (int i = 0; i <= nSamples; ++i) {
+        const double t = spanT * double(i) / double(nSamples);
+        const double u = sm.sourceAtTimeline(t);
+        const double v = sm.speedAtSource(u);
+        samplesArr.push_back({{"t", t}, {"u", u}, {"v", v}});
+    }
+
+    return {
+        {"clipId", clip.clipId},
+        {"clipName", clipName.toStdString()},
+        {"trackId", clip.trackId},
+        {"sourceStartFrame", u0},
+        {"sourceEndFrame", u1},
+        {"timelineBegin", clip.timeline.begin},
+        {"timelineEnd", clip.timeline.end},
+        {"originalDurationFrames", origDur},
+        {"currentDurationFrames", curDur},
+        {"projectFps", seq.frameRate.toDouble()},
+        {"sourceFps", sourceFps},
+        {"durationMode", activeCurve ? activeCurve->durationMode : std::string{"ripple"}},
+        {"preservePitch", activeCurve ? activeCurve->preservePitch : false},
+        {"hasSpeed", bool(activeCurve && !activeCurve->keys.empty())},
+        {"keys", keysArr},
+        {"samples", samplesArr}
+    };
+}
+
+double Backend::sourceFpsForClip(const QString& clipId) const {
+    if (!session_) return 0.0;
+    const auto& seq = viewSequence();
+    const montaduo::Clip* c = clipId.isEmpty() ? resolveTargetClip(const_cast<montaduo::Sequence&>(seq))
+                                               : montaduo::findClip(seq, clipId.toStdString());
+    if (!c) return 0.0;
+    auto it = sourceFpsCache_.find(c->assetVersionId);
+    if (it != sourceFpsCache_.end()) return it->second;
+    double fps = 0.0;
+    if (const auto rec = session_->store().getAsset(c->assetVersionId)) {
+        if (rec->originalPath && !rec->originalPath->empty()) {
+            try {
+                const auto info = montaduo::media::probeLocal(std::filesystem::path(QString::fromStdString(*rec->originalPath).toStdWString()));
+                if (info.fps.num > 0 && info.fps.den > 0) fps = info.fps.toDouble();
+            } catch (...) {}
+        }
+    }
+    sourceFpsCache_[c->assetVersionId] = fps;
+    return fps;
+}
+
+QString Backend::speedCurveDraft(const QString& clipId) const {
+    if (!session_) return "{}";
+    auto& store = session_->store();
+    auto seq = store.loadSequence(store.sequenceIds().front());
+    const montaduo::Clip* c = clipId.isEmpty() ? resolveTargetClip(seq) : montaduo::findClip(seq, clipId.toStdString());
+    if (!c) return "{}";
+    const QString name = assetDisplayName(QString::fromStdString(c->assetVersionId));
+    const double sfps = sourceFpsForClip(QString::fromStdString(c->clipId));
+    return QString::fromStdString(buildSpeedDraftJson(*c, seq, name, sfps).dump());
+}
+
+double Backend::speedTimelineToSource(const QString& clipId, double relTimelineFrame) const {
+    if (!session_) return 0.0;
+    auto& store = session_->store();
+    auto seq = store.loadSequence(store.sequenceIds().front());
+    const montaduo::Clip* c = clipId.isEmpty() ? resolveTargetClip(seq) : montaduo::findClip(seq, clipId.toStdString());
+    if (!c) return 0.0;
+    const double u0 = montaduo::ticksToProjectFrameDouble(c->sourceStart.pts, c->sourceStart.timeBase, seq.frameRate);
+    const double u1 = montaduo::ticksToProjectFrameDouble(c->sourceEnd.pts, c->sourceEnd.timeBase, seq.frameRate);
+    montaduo::SpeedMap sm(c->speed, u0, u1);
+    return sm.sourceAtTimeline(relTimelineFrame);
+}
+
+bool Backend::setSpeedCurve(const QString& clipId, const QString& curveJson, bool preview) {
+    if (!session_) return false;
+    try {
+        auto& store = session_->store();
+        auto seq = store.loadSequence(store.sequenceIds().front());
+        const montaduo::Clip* c = clipId.isEmpty() ? resolveTargetClip(seq) : montaduo::findClip(seq, clipId.toStdString());
+        if (!c) return false;
+        const std::string cid = c->clipId;
+
+        std::optional<montaduo::SpeedCurve> curve;
+        std::string mode = "ripple";
+        const auto trimmed = curveJson.trimmed();
+        if (!trimmed.isEmpty() && trimmed != "null" && trimmed != "{}") {
+            const auto j = nlohmann::json::parse(trimmed.toStdString());
+            if (j.is_object() && j.contains("keys") && j["keys"].is_array() && !j["keys"].empty()) {
+                curve = j.get<montaduo::SpeedCurve>();
+                mode = curve->durationMode;
+            } else if (j.is_object() && j.contains("durationMode")) {
+                mode = j.value("durationMode", std::string{"ripple"});
+            }
+        }
+
+        montaduo::SetSpeedCurve cmd{cid, curve, mode};
+        if (preview) {
+            auto applied = montaduo::applyCommand(seq, cmd, 0);
+            if (!applied.ok) {
+                if (!applied.error.message.empty()) refresh(QString::fromStdString(applied.error.message));
+                return false;
+            }
+            const auto* updatedClip = montaduo::findClip(applied.sequence, cid);
+            if (updatedClip) {
+                const QString name = assetDisplayName(QString::fromStdString(updatedClip->assetVersionId));
+                const double sfps = sourceFpsForClip(QString::fromStdString(cid));
+                emit speedDraftChanged(QString::fromStdString(cid),
+                                       QString::fromStdString(buildSpeedDraftJson(*updatedClip, applied.sequence, name, sfps).dump()));
+            }
+#ifdef MONTADUO_HAS_MEDIA
+            if (media_) {
+                if (playing_) pause();
+                ensureProgramGraph();
+                if (media_->buildGraph(applied.sequence)) pullFrames();
+            }
+#endif
+            return true;
+        }
+
+        const bool ok = commitOps({cmd}, "SpeedCurve");
+        if (ok) {
+            emit speedDraftChanged(QString::fromStdString(cid), speedCurveDraft(QString::fromStdString(cid)));
+        }
+        return ok;
+    } catch (const std::exception& ex) {
+        refresh(QString::fromUtf8(ex.what()));
+        return false;
+    } catch (...) {
+        refresh("请检查速度曲线参数");
+        return false;
+    }
+}
+
+bool Backend::applySlowMoTemplate(const QString& clipId, const QString& templateKind, const QString& durationMode) {
+    if (!session_) return false;
+    auto& store = session_->store();
+    auto seq = store.loadSequence(store.sequenceIds().front());
+    const montaduo::Clip* c = clipId.isEmpty() ? resolveTargetClip(seq) : montaduo::findClip(seq, clipId.toStdString());
+    if (!c) return false;
+    const double u0 = montaduo::ticksToProjectFrameDouble(c->sourceStart.pts, c->sourceStart.timeBase, seq.frameRate);
+    const double u1 = montaduo::ticksToProjectFrameDouble(c->sourceEnd.pts, c->sourceEnd.timeBase, seq.frameRate);
+    const double pfps = seq.frameRate.toDouble();
+    const double sfps = sourceFpsForClip(QString::fromStdString(c->clipId));
+    const double slowSpeed = (sfps > pfps + 0.5) ? std::clamp(pfps / sfps, 0.05, 1.0) : 0.5;
+    const std::string mode = !durationMode.isEmpty()
+                                 ? durationMode.toStdString()
+                                 : (c->speed ? c->speed->durationMode : std::string{"ripple"});
+    const auto curve = montaduo::makeSlowMoTemplate(u0, u1, slowSpeed, templateKind.toStdString(), mode);
+    return setSpeedCurve(QString::fromStdString(c->clipId), QString::fromStdString(nlohmann::json(curve).dump()), false);
+}
+
+bool Backend::restoreSpeedPreset(const QString& clipId, int segmentIndex) {
+    if (!session_ || segmentIndex < 0) return false;
+    auto& store = session_->store();
+    auto seq = store.loadSequence(store.sequenceIds().front());
+    const montaduo::Clip* c = clipId.isEmpty() ? resolveTargetClip(seq) : montaduo::findClip(seq, clipId.toStdString());
+    if (!c || !c->speed) return false;
+    auto curve = *c->speed;
+    if (!montaduo::restoreSegmentPreset(curve, static_cast<size_t>(segmentIndex))) return false;
+    return setSpeedCurve(QString::fromStdString(c->clipId), QString::fromStdString(nlohmann::json(curve).dump()), false);
+}
+
+bool Backend::addSpeedKeyAtPlayhead(const QString& clipId) {
+    if (!session_) return false;
+    auto& store = session_->store();
+    auto seq = store.loadSequence(store.sequenceIds().front());
+    const montaduo::Clip* c = clipId.isEmpty() ? resolveTargetClip(seq) : montaduo::findClip(seq, clipId.toStdString());
+    if (!c) return false;
+    const int64_t rel = playhead_ - c->timeline.begin;
+    if (rel < 0 || rel >= c->timeline.duration()) {
+        refresh("请将播放头移至所选片段内再添加速度关键帧");
+        return false;
+    }
+    const double u0 = montaduo::ticksToProjectFrameDouble(c->sourceStart.pts, c->sourceStart.timeBase, seq.frameRate);
+    const double u1 = montaduo::ticksToProjectFrameDouble(c->sourceEnd.pts, c->sourceEnd.timeBase, seq.frameRate);
+    montaduo::SpeedMap sm(c->speed, u0, u1);
+    const double uAt = sm.sourceAtTimeline(double(rel));
+    const double vAt = sm.speedAtSource(uAt);
+
+    montaduo::SpeedCurve curve = c->speed ? *c->speed : montaduo::SpeedCurve{};
+    for (const auto& existing : curve.keys) {
+        if (std::abs(existing.source - uAt) < 0.25) return true; // already have a key here
+    }
+    montaduo::SpeedKey nk;
+    nk.source = uAt;
+    nk.speed = std::clamp(vAt, montaduo::kMinAllowedSpeed, montaduo::kMaxAllowedSpeed);
+    nk.preset = "easeInOut";
+    nk.lastPreset = "easeInOut";
+    auto pos = std::lower_bound(curve.keys.begin(), curve.keys.end(), uAt,
+                                [](const montaduo::SpeedKey& k, double val) { return k.source < val; });
+    const size_t insertedIdx = static_cast<size_t>(std::distance(curve.keys.begin(), pos));
+    curve.keys.insert(pos, nk);
+    if (insertedIdx > 0 && curve.keys[insertedIdx - 1].preset != "custom") {
+        montaduo::applySegmentPreset(curve, insertedIdx - 1, curve.keys[insertedIdx - 1].preset);
+    }
+    if (insertedIdx + 1 < curve.keys.size() && curve.keys[insertedIdx].preset != "custom") {
+        montaduo::applySegmentPreset(curve, insertedIdx, curve.keys[insertedIdx].preset);
+    }
+    return setSpeedCurve(QString::fromStdString(c->clipId), QString::fromStdString(nlohmann::json(curve).dump()), false);
+}
+
+void Backend::openCurveWindow(const QString& tab) {
+    emit curveWindowRequested(tab.isEmpty() ? QStringLiteral("speed") : tab);
 }
 
 bool Backend::setClipTransform(double scale, double rotationDeg, double x, double y) {
@@ -3811,6 +4071,7 @@ bool Backend::processClip(const QString& action,double parameter,bool pitch) {
     auto seq=store.loadSequence(store.sequenceIds().front());
     auto* clip=resolveTargetClip(seq);
     if (!clip) {refresh("请先选择片段");return false;}
+    if ((speed || reverse || freeze) && clip->speed && !clip->speed->keys.empty()) {refresh("请先清除坡度变速后再使用旧版变速/倒放/定格");return false;}
     const auto asset=store.getAsset(clip->assetVersionId);
     if (!asset || !asset->originalPath || !asset->kind || asset->kind==montaduo::project::MediaKind::Image) {
         refresh("请选择已连接的视频或声音");return false;
@@ -4750,7 +5011,7 @@ bool Backend::openCanvasFile(const QString& path)
         auto& registry = montaduo::application::SessionRegistry::instance();
         auto next = QFileInfo::exists(QDir(directory).filePath("project.montaduo"))
             ? registry.openExisting(root)
-            : registry.create(root, id.toStdString(), name.toStdString(), montaduo::Rational{24, 1});
+            : registry.create(root, id.toStdString(), name.toStdString(), montaduo::Rational{25, 1});
         if (next->store().importCanvas(nlohmann::json::parse(bytes.constBegin(), bytes.constEnd())) == 0) return false;
         if (session_ == next) {
             rebuildEngine();
@@ -5289,7 +5550,7 @@ void Backend::switchToPendingCanvas() {
                     saved->store().saveAs(working);
                     next = registry.openExisting(working);
                 } else {
-                    next = registry.create(working, id.toStdString(), name.toStdString(), {24, 1});
+                    next = registry.create(working, id.toStdString(), name.toStdString(), {25, 1});
                 }
                 result.activatedNew = true;
             }
@@ -6368,6 +6629,7 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
     const auto keySrc = "strip3|"+accent+"|"+QString::number(QFileInfo(mediaPath).lastModified().toMSecsSinceEpoch())+"|"
         + QString::fromStdString(clip->sourceStart.timeBase.toString())+"|"+QString::fromStdString(seq.frameRate.toString())+"|"+QString::fromStdString(rec?rec->sha256.value_or(""):"")+"|"+clipId + "|" + QString::fromStdString(clip->assetVersionId) + "|"
         + QString::number(clip->sourceStart.pts) + "|" + QString::number(clip->sourceEnd.pts) + "|"
+        + (clip->speed ? QString::fromStdString(nlohmann::json(*clip->speed).dump()) : QString{}) + "|"
         + QString::number(width) + "x" + QString::number(height) + "|" + mediaPath;
     const auto digest = QCryptographicHash::hash(keySrc.toUtf8(), QCryptographicHash::Sha1).toHex();
     const auto dir = QDir(thumbCacheDir()).filePath("strips");
@@ -6410,8 +6672,16 @@ QString Backend::clipPreviewUrl(const QString& clipId, int width, int height, bo
             const int tileW = std::max(16, height * 16 / 9);
             const int tiles = std::max(1, (width + tileW - 1) / tileW);
             QPainter p(&img);
+            std::optional<montaduo::SpeedMap> sm;
+            if (clip->speed && !clip->speed->keys.empty()) {
+                const double u0 = montaduo::ticksToProjectFrameDouble(clip->sourceStart.pts, clip->sourceStart.timeBase, seq.frameRate);
+                const double u1 = montaduo::ticksToProjectFrameDouble(clip->sourceEnd.pts, clip->sourceEnd.timeBase, seq.frameRate);
+                sm.emplace(clip->speed, u0, u1);
+            }
             for (int i = 0; i < tiles; ++i) {
-                const int64_t fr = src0 + ((src1 - src0 - 1) * i) / std::max(1, tiles);
+                const int64_t fr = sm
+                    ? static_cast<int64_t>(std::llround(sm->sourceAtTimeline(double(clip->timeline.duration()) * i / std::max(1, tiles))))
+                    : (src0 + ((src1 - src0 - 1) * i) / std::max(1, tiles));
                 int w = 0, h = 0;
                 std::vector<uint8_t> rgb;
                 if (!media_->getMediaFrameRgb(fsPath, fr, w, h, rgb, tileW, height,seq.frameRate)) continue;

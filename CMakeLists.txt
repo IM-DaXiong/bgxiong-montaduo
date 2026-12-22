@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.24)
 project(MontaDuo VERSION 0.1.1 LANGUAGES C CXX)
 
 include(FetchContent)
@@ -33,7 +33,7 @@ if(MSVC)
   target_compile_options(montaduo_sqlite PRIVATE /W3)
 endif()
 
-add_library(montaduo_domain STATIC src/domain/CommandApply.cpp)
+add_library(montaduo_domain STATIC src/domain/CommandApply.cpp src/domain/SpeedMap.cpp)
 target_include_directories(montaduo_domain PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(montaduo_domain PUBLIC cxx_std_20)
 if(MSVC)
@@ -200,6 +200,8 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
       src/ui/shared/qml/MdSplit.qml
       src/ui/shared/qml/MdMonitor.qml
       src/ui/shared/qml/MdTimeline.qml
+      src/ui/shared/qml/MdSpeedLane.qml
+      src/ui/shared/qml/MdCurveWindow.qml
       src/ui/shared/qml/MdDragGhost.qml
       src/ui/shared/qml/MdBin.qml
       src/ui/shared/qml/MdInspector.qml

@@ -1,6 +1,7 @@
 #include "MusicAttach.h"
 #include "MusicBudget.h"
 #include "RoughCutRun.h"
+#include "common/PathUtf8.h"
 #include "project/JsonCodec.h"
 #include <algorithm>
 #include <cmath>
@@ -105,7 +106,9 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
         return {{"ok", false}, {"attached", false}, {"error", {{"code", decision.code}, {"message", decision.message}}}};
     }
     const auto mediaPath = args.value("mediaPath", "");
-    if (mediaPath.empty() || !std::filesystem::is_regular_file(std::filesystem::path(mediaPath))) {
+    const auto mediaFsPath = pathFromUtf8(mediaPath);
+    std::error_code fsEc;
+    if (mediaPath.empty() || !std::filesystem::is_regular_file(mediaFsPath, fsEc) || fsEc) {
         return {{"ok", false}, {"attached", false}, {"error", {{"code", "music_missing_file"}, {"message", "audio file is not readable"}}}};
     }
     if (!args.contains("durationSec") && !args.contains("durationFrames")) {
@@ -142,12 +145,26 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
     }
     const int64_t covered = timelineEnd > 0 ? std::min(frames, timelineEnd) : frames;
     const auto assetId = args.value("assetVersionId", "music-" + requestId);
-    if (!store.getAsset(assetId)) {
-        project::AssetVersionRecord rec;
+    const auto existingAsset = store.getAsset(assetId);
+    if (!existingAsset || !existingAsset->hasAudio || !existingAsset->kind || existingAsset->durationTicks < frames) {
+        project::AssetVersionRecord rec = existingAsset ? *existingAsset : project::AssetVersionRecord{};
         rec.assetVersionId = assetId;
-        rec.alias = args.value("alias", assetId);
-        rec.originalPath = std::filesystem::absolute(mediaPath).string();
-        rec.mediaObjectId = "media-" + assetId;
+        if (rec.alias.empty()) rec.alias = args.value("alias", assetId);
+        rec.originalPath = pathToUtf8(std::filesystem::absolute(mediaFsPath));
+        if (!rec.mediaObjectId || rec.mediaObjectId->empty()) rec.mediaObjectId = "media-" + assetId;
+        rec.kind = project::MediaKind::Audio;
+        rec.hasAudio = true;
+        if (args.value("_probedSampleRate", 0) > 0) rec.sampleRate = args.value("_probedSampleRate", 0);
+        if (args.value("_probedChannels", 0) > 0) rec.channels = args.value("_probedChannels", 0);
+        if (args.value("_probedDurationTicks", int64_t{0}) > 0) {
+            rec.durationTicks = args.value("_probedDurationTicks", int64_t{0});
+            const int64_t tbNum = args.value("_probedTimeBaseNum", int64_t{0});
+            const int64_t tbDen = args.value("_probedTimeBaseDen", int64_t{0});
+            if (tbNum > 0 && tbDen > 0) rec.timeBase = Rational{tbNum, tbDen};
+        } else if (rec.durationTicks < frames) {
+            rec.timeBase = Rational{seq.frameRate.den, seq.frameRate.num};
+            rec.durationTicks = frames;
+        }
         store.upsertAsset(rec);
     }
     const auto clipId = clipIdFor(requestId);

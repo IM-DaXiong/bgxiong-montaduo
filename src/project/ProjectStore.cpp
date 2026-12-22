@@ -17,6 +17,7 @@
 #endif
 
 #include "ProjectStore.h"
+#include "domain/SpeedMap.h"
 #include "application/RoughCutRun.h"
 #include "Schema.h"
 #include "SearchNormalize.h"
@@ -96,6 +97,8 @@ static void ensureBin(sqlite3* db) {
         CREATE TABLE IF NOT EXISTS sequence_captions (
             sequence_id TEXT PRIMARY KEY REFERENCES sequence(sequence_id) ON DELETE CASCADE, cues TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS clip_visual (
+            clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, params TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS clip_speed (
             clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE, params TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS clip_balance (
            clip_id TEXT PRIMARY KEY REFERENCES clip(clip_id) ON DELETE CASCADE,pan REAL NOT NULL
@@ -296,7 +299,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         // SQLite produces a consistent standalone copy, including committed WAL data.
         auto backup = prepare(store.db_.get(), "VACUUM INTO ?");
         const auto suffix = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-        const auto safePath=pathToUtf8(directory / ("pre-v4-" + suffix + ".montaduo"));
+        const auto safePath=pathToUtf8(directory / ("pre-v" + std::to_string(kSchemaVersion) + "-" + suffix + ".montaduo"));
         bindText(backup.get(),1,safePath);
         check(sqlite3_step(backup.get()), store.db_.get(), "backup before schema migration");
         backup.reset();
@@ -421,7 +424,7 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
         auto clips = prepare(db,
                              "SELECT clip_id,asset_version_id,timeline_begin,timeline_end,source_start_pts,source_end_pts,"
                              "source_time_base_num,source_time_base_den,scale,rotation_deg,pos_x,pos_y,gain_db,fade_in,fade_out,"
-                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
+                             "clip_muted,link_group_id,enabled,picture_only,(SELECT group_id FROM clip_group g WHERE g.clip_id=clip.clip_id),(SELECT pan FROM clip_balance b WHERE b.clip_id=clip.clip_id),(SELECT params FROM clip_visual v WHERE v.clip_id=clip.clip_id),(SELECT params FROM clip_speed s WHERE s.clip_id=clip.clip_id) FROM clip WHERE track_id=? ORDER BY timeline_begin");
         bindText(clips.get(), 1, t.trackId);
         while (sqlite3_step(clips.get()) == SQLITE_ROW) {
             Clip c;
@@ -439,6 +442,8 @@ Sequence ProjectStore::readSequence(sqlite3* db, const Id& sequenceId) const {
             c.transform.y = sqlite3_column_double(clips.get(), 11);
             if (sqlite3_column_type(clips.get(),21)!=SQLITE_NULL)
                 c.transform=nlohmann::json::parse(columnText(clips.get(),21)).get<Transform>();
+            if (sqlite3_column_type(clips.get(),22)!=SQLITE_NULL)
+                c.speed=nlohmann::json::parse(columnText(clips.get(),22)).get<SpeedCurve>();
             c.audio.gainDb = sqlite3_column_double(clips.get(), 12);
             c.audio.fadeInFrames = sqlite3_column_int64(clips.get(), 13);
             c.audio.fadeOutFrames = sqlite3_column_int64(clips.get(), 14);
@@ -537,6 +542,12 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
                 bindText(fx.get(),2,toJson(c.transform).dump());
                 check(sqlite3_step(fx.get()),db,"save visual settings");
             }
+            if (c.speed && !c.speed->keys.empty()) {
+                auto sp=prepare(db,"INSERT INTO clip_speed VALUES(?,?)");
+                bindText(sp.get(),1,c.clipId);
+                bindText(sp.get(),2,nlohmann::json(*c.speed).dump());
+                check(sqlite3_step(sp.get()),db,"save speed curve");
+            }
             if (c.groupId) {
                 sqlite3_reset(group.get());
                 bindText(group.get(),1,c.clipId);
@@ -593,10 +604,24 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
                 const auto& first = clip.sourceStart;
                 const auto& last = clip.sourceEnd;
                 if (first.timeBase == last.timeBase && first.pts >= 0 && last.pts > first.pts) {
-                    const auto duration = ticksToProjectFrame(last.pts-first.pts, first.timeBase, after.frameRate);
                     const auto span = clip.timeline.duration();
-                    if (start>=0 && end<=limit && span<=limit-start && span>=duration && span-duration<=1)
-                        continue;
+                    if (clip.speed && !clip.speed->keys.empty()) {
+                        const auto val = validateSpeedCurve(*clip.speed);
+                        if (!val.ok) return OperationError{-1, val.code, val.message};
+                        if (start < 0 || end > limit) {
+                            if (clip.speed->durationMode == "keep")
+                                return OperationError{-1, "source_range", "保持片段长度时素材不够，请改用推动后续片段或减小慢放范围"};
+                            return OperationError{-1, "source_range", "素材时长不足，请缩短片段"};
+                        }
+                        const double uStart = ticksToProjectFrameDouble(first.pts, first.timeBase, after.frameRate);
+                        const double uEnd = ticksToProjectFrameDouble(last.pts, last.timeBase, after.frameRate);
+                        const auto expected = SpeedMap(clip.speed, uStart, uEnd).roundedDuration();
+                        if (std::abs(span - expected) <= 1) continue;
+                    } else {
+                        const auto duration = ticksToProjectFrame(last.pts-first.pts, first.timeBase, after.frameRate);
+                        if (start>=0 && end<=limit && span<=limit-start && span>=duration && span-duration<=1)
+                            continue;
+                    }
                 }
             } catch (const std::exception&) {}
             return OperationError{-1,"source_range","素材时长不足，请缩短片段"};
@@ -636,6 +661,18 @@ Sequence ProjectStore::previewRate(Rational rate) const {
             key.frame=convert(key.frame);
             if (key.frame<=prior) throw std::runtime_error("有关键帧会重合，请先调整间隔");
             prior=key.frame;
+        }
+        if (c.speed && !c.speed->keys.empty()) {
+            const double ratio = double(num) / double(den);
+            double prevSrc = -1e18;
+            for (auto& sk : c.speed->keys) {
+                sk.source *= ratio;
+                sk.outHandle.du *= ratio;
+                sk.inHandle.du *= ratio;
+                if (sk.source <= prevSrc + 1e-6) throw std::runtime_error("有速度关键帧会重合，请先调整间隔");
+                prevSrc = sk.source;
+            }
+            if (c.speed->fixedDuration > 0) c.speed->fixedDuration = convert(c.speed->fixedDuration);
         }
     }
     for (auto& cue:seq.captions) {

@@ -1,4 +1,6 @@
 #include "CommandApply.h"
+#include "SpeedMap.h"
+#include <unordered_set>
 #include <sstream>
 #include <cmath>
 #include <charconv>
@@ -322,9 +324,27 @@ ApplyOutcome applySplit(Sequence seq, const SplitClip& cmd, int index) {
     if (right.linkGroupId)
         right.linkGroupId=*right.linkGroupId+"-split-"+std::to_string(o.sequence.revision)+"-"+std::to_string(cmd.atTimelineFrame);
     right.timeline = {cmd.atTimelineFrame, clip->timeline.end};
-    right.sourceStart = advanceSource(clip->sourceStart, offset, o.sequence.frameRate);
+    if (clip->speed && !clip->speed->keys.empty()) {
+        const double uStart = ticksToProjectFrameDouble(clip->sourceStart.pts, clip->sourceStart.timeBase, o.sequence.frameRate);
+        const double uEnd = ticksToProjectFrameDouble(clip->sourceEnd.pts, clip->sourceEnd.timeBase, o.sequence.frameRate);
+        SpeedMap sm(clip->speed, uStart, uEnd);
+        const double uSplit = sm.sourceAtTimeline(double(offset));
+        SourceTime splitPt = clip->sourceStart;
+        splitPt.pts = projectFrameDoubleToTicks(uSplit, clip->sourceStart.timeBase, o.sequence.frameRate);
+        if (splitPt.pts <= clip->sourceStart.pts) splitPt.pts = clip->sourceStart.pts + 1;
+        if (splitPt.pts >= clip->sourceEnd.pts) splitPt.pts = clip->sourceEnd.pts - 1;
+        right.sourceStart = splitPt;
+        clip->sourceEnd = splitPt;
+        auto [leftCurve, rightCurve] = splitSpeedCurveAtSource(*clip->speed, uSplit);
+        if (leftCurve.durationMode == "keep") leftCurve.fixedDuration = cmd.atTimelineFrame - clip->timeline.begin;
+        if (rightCurve.durationMode == "keep") rightCurve.fixedDuration = right.timeline.duration();
+        clip->speed = std::move(leftCurve);
+        right.speed = std::move(rightCurve);
+    } else {
+        right.sourceStart = advanceSource(clip->sourceStart, offset, o.sequence.frameRate);
+        clip->sourceEnd = right.sourceStart;
+    }
     clip->timeline.end = cmd.atTimelineFrame;
-    clip->sourceEnd = right.sourceStart;
     const auto leftRange=clip->timeline;
     track->clips.push_back(right);
     sortClips(*track);
@@ -409,7 +429,11 @@ ApplyOutcome applySetTransform(Sequence seq, const SetTransform& cmd, int index)
     int64_t last=-1;
     for (const auto& k:t.keys) {
         if (!valid(k) || !good(k.gainDb,-96,24) || k.frame<=last ||
-            (k.easing!="hold" && k.easing!="linear" && k.easing!="smooth"))
+            (k.easing!="hold" && k.easing!="linear" && k.easing!="smooth") ||
+            (!k.curve.empty() && !isValidCurvePreset(k.curve)) ||
+            (!k.lastPreset.empty() && !isValidCurvePreset(k.lastPreset)) ||
+            !std::isfinite(k.outHandle.du) || !std::isfinite(k.outHandle.dv) ||
+            !std::isfinite(k.inHandle.du) || !std::isfinite(k.inHandle.dv))
             return fail(std::move(o.sequence),{index,"invalid_keyframe","请检查关键帧时间、插值和参数"});
         last=k.frame;
     }
@@ -433,6 +457,178 @@ ApplyOutcome applySetAudio(Sequence seq, const SetAudioParams& cmd, int index) {
         return fail(std::move(o.sequence),{index,"invalid_envelope","请检查声像和淡入淡出帧数"});
     clip->audio = cmd.audio;
     pushChange(o, "setAudioParams", cmd.clipId, clip->timeline, clip->timeline, track->trackId);
+    o.ok = true;
+    return o;
+}
+
+
+ApplyOutcome applySetSpeedCurve(Sequence seq, const SetSpeedCurve& cmd, int index) {
+    ApplyOutcome o;
+    o.sequence = std::move(seq);
+    Track* primaryTrack = nullptr;
+    auto* primaryClip = requireClip(o.sequence, cmd.clipId, o.error, index, &primaryTrack);
+    if (!primaryClip) return fail(std::move(o.sequence), o.error);
+    if (!ensureUnlocked(*primaryTrack, o.error, index)) return fail(std::move(o.sequence), o.error);
+
+    std::optional<SpeedCurve> normalizedCurve = cmd.speed;
+    if (normalizedCurve && normalizedCurve->keys.empty()) {
+        normalizedCurve.reset();
+    }
+    if (normalizedCurve) {
+        const auto val = validateSpeedCurve(*normalizedCurve);
+        if (!val.ok) {
+            return fail(std::move(o.sequence), {index, val.code, val.message});
+        }
+    }
+
+    const std::string mode = !cmd.durationMode.empty()
+                                 ? cmd.durationMode
+                                 : (normalizedCurve ? normalizedCurve->durationMode : std::string{"ripple"});
+    if (mode != "ripple" && mode != "keep") {
+        return fail(std::move(o.sequence), {index, "invalid_duration_mode", "durationMode must be 'ripple' or 'keep'"});
+    }
+
+    std::vector<Id> targetClipIds = {primaryClip->clipId};
+    if (primaryClip->linkGroupId && !primaryClip->linkGroupId->empty()) {
+        const Id lg = *primaryClip->linkGroupId;
+        for (auto* tracks : {&o.sequence.videoTracks, &o.sequence.audioTracks}) {
+            for (auto& t : *tracks) {
+                for (auto& c : t.clips) {
+                    if (c.clipId != primaryClip->clipId && c.linkGroupId && *c.linkGroupId == lg) {
+                        if (!ensureUnlocked(t, o.error, index)) return fail(std::move(o.sequence), o.error);
+                        targetClipIds.push_back(c.clipId);
+                    }
+                }
+            }
+        }
+    }
+
+    const int64_t primaryOldEnd = primaryClip->timeline.end;
+    const double pStart = ticksToProjectFrameDouble(primaryClip->sourceStart.pts, primaryClip->sourceStart.timeBase, o.sequence.frameRate);
+    const double pEnd = ticksToProjectFrameDouble(primaryClip->sourceEnd.pts, primaryClip->sourceEnd.timeBase, o.sequence.frameRate);
+    int64_t delta = 0;
+
+    if (mode == "ripple") {
+        const int64_t newDur = SpeedMap(normalizedCurve, pStart, pEnd).roundedDuration();
+        delta = newDur - primaryClip->timeline.duration();
+    }
+
+    if (mode == "ripple" && delta > 0) {
+        std::unordered_set<Id> affectedTrackIds;
+        std::unordered_set<Id> targetSet(targetClipIds.begin(), targetClipIds.end());
+        for (const auto& cid : targetClipIds) {
+            if (auto* c = findClip(o.sequence, cid)) affectedTrackIds.insert(c->trackId);
+        }
+
+        std::unordered_set<Id> shiftClipIds;
+        std::unordered_set<Id> shiftLinkGroups;
+        for (auto* tracks : {&o.sequence.videoTracks, &o.sequence.audioTracks}) {
+            for (auto& t : *tracks) {
+                if (!affectedTrackIds.count(t.trackId)) continue;
+                for (auto& c : t.clips) {
+                    if (!targetSet.count(c.clipId) && c.timeline.begin >= primaryOldEnd) {
+                        shiftClipIds.insert(c.clipId);
+                        if (c.linkGroupId && !c.linkGroupId->empty()) shiftLinkGroups.insert(*c.linkGroupId);
+                    }
+                }
+            }
+        }
+        for (auto* tracks : {&o.sequence.videoTracks, &o.sequence.audioTracks}) {
+            for (auto& t : *tracks) {
+                for (auto& c : t.clips) {
+                    if (!targetSet.count(c.clipId) && c.linkGroupId && shiftLinkGroups.count(*c.linkGroupId)) {
+                        if (!ensureUnlocked(t, o.error, index)) return fail(std::move(o.sequence), o.error);
+                        shiftClipIds.insert(c.clipId);
+                    }
+                }
+            }
+        }
+        for (auto* tracks : {&o.sequence.videoTracks, &o.sequence.audioTracks}) {
+            for (auto& t : *tracks) {
+                bool touched = false;
+                for (auto& c : t.clips) {
+                    if (shiftClipIds.count(c.clipId)) {
+                        const auto before = c.timeline;
+                        c.timeline.begin += delta;
+                        c.timeline.end += delta;
+                        pushChange(o, "rippleShift", c.clipId, before, c.timeline, t.trackId);
+                        touched = true;
+                    }
+                }
+                if (touched) {
+                    sortClips(t);
+                    for (size_t i = 1; i < t.clips.size(); ++i) {
+                        if (t.clips[i - 1].timeline.end > t.clips[i].timeline.begin) {
+                            return fail(std::move(o.sequence), {index, "collision", "推动后续片段时与轨道 " + t.trackId + " 上的其他片段冲突"});
+                        }
+                    }
+                }
+            }
+        }
+        for (auto& m : o.sequence.markers) {
+            if (m.frame >= primaryOldEnd) m.frame += delta;
+        }
+        for (auto& cue : o.sequence.captions) {
+            if (cue.begin >= primaryOldEnd) {
+                cue.begin += delta;
+                cue.end += delta;
+            }
+        }
+    }
+
+    for (const auto& cid : targetClipIds) {
+        Track* t = nullptr;
+        auto* c = requireClip(o.sequence, cid, o.error, index, &t);
+        if (!c || !t) continue;
+        const auto before = c->timeline;
+        const double cStart = ticksToProjectFrameDouble(c->sourceStart.pts, c->sourceStart.timeBase, o.sequence.frameRate);
+        const double cEnd = ticksToProjectFrameDouble(c->sourceEnd.pts, c->sourceEnd.timeBase, o.sequence.frameRate);
+
+        if (mode == "keep") {
+            const int64_t fixedDur = c->timeline.duration();
+            if (cmd.newSourceEnd && cid == cmd.clipId) {
+                c->sourceEnd = *cmd.newSourceEnd;
+            } else {
+                const double maxSearch = cStart + std::max(1.0, double(fixedDur)) * kMaxAllowedSpeed + 10.0;
+                const auto solvedU = SpeedMap::solveSourceEndForDuration(normalizedCurve, cStart, double(fixedDur), maxSearch);
+                if (!solvedU) {
+                    return fail(std::move(o.sequence), {index, "source_range", "保持片段长度时无法计算对应源出点"});
+                }
+                c->sourceEnd.pts = std::max(c->sourceStart.pts + 1,
+                                            projectFrameDoubleToTicks(*solvedU, c->sourceEnd.timeBase, o.sequence.frameRate));
+            }
+            if (normalizedCurve) {
+                SpeedCurve copy = *normalizedCurve;
+                copy.durationMode = "keep";
+                copy.fixedDuration = fixedDur;
+                c->speed = std::move(copy);
+            } else {
+                c->speed.reset();
+            }
+        } else {
+            const int64_t newDur = SpeedMap(normalizedCurve, cStart, cEnd).roundedDuration();
+            HalfOpenRange newRange{c->timeline.begin, c->timeline.begin + newDur};
+            if (hasCollision(*t, newRange, c->clipId)) {
+                return fail(std::move(o.sequence), {index, "collision", "变速后片段与轨道 " + t->trackId + " 上的后续片段重叠"});
+            }
+            c->timeline = newRange;
+            if (normalizedCurve) {
+                SpeedCurve copy = *normalizedCurve;
+                copy.durationMode = "ripple";
+                copy.fixedDuration = 0;
+                c->speed = std::move(copy);
+            } else {
+                c->speed.reset();
+            }
+            c->audio.fadeInFrames = std::min(c->audio.fadeInFrames, newDur);
+            c->audio.fadeOutFrames = std::min(c->audio.fadeOutFrames, newDur);
+            c->transform.fadeIn = std::min(c->transform.fadeIn, int(newDur));
+            c->transform.fadeOut = std::min(c->transform.fadeOut, int(newDur));
+        }
+        sortClips(*t);
+        pushChange(o, "setSpeedCurve", c->clipId, before, c->timeline, t->trackId);
+    }
+
     o.ok = true;
     return o;
 }
@@ -640,6 +836,7 @@ ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index) 
                 return applyDelete(std::move(sequence), DeleteClip{cmd.clipId}, index, true);
             else if constexpr (std::is_same_v<T, SetTransform>) return applySetTransform(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetAudioParams>) return applySetAudio(std::move(sequence), cmd, index);
+            else if constexpr (std::is_same_v<T, SetSpeedCurve>) return applySetSpeedCurve(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetTrackLock>) return applyLock(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetTrackMute>) return applyMute(std::move(sequence), cmd, index);
             else if constexpr (std::is_same_v<T, SetTrackGain>) return applyGain(std::move(sequence), cmd, index);

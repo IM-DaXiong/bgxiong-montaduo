@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace montaduo::application {
 namespace {
@@ -53,13 +54,26 @@ FrozenExportSnapshot freezeExportSnapshot(project::ProjectStore& store,
     for (const auto& item : store.binPage(q, nlohmann::json::object())) {
         snap.assets.push_back(item.asset);
     }
+    std::unordered_set<Id> usedAssets;
+    for (const auto* tracks : {&snap.sequence.videoTracks, &snap.sequence.audioTracks}) {
+        for (const auto& t : *tracks) {
+            for (const auto& c : t.clips) {
+                if (c.enabled && !c.assetVersionId.empty()) usedAssets.insert(c.assetVersionId);
+            }
+        }
+    }
     for (const auto& a : snap.assets) {
         std::filesystem::path p;
         if (a.relativePath && !a.relativePath->empty()) p = store.root() / pathFromUtf8(*a.relativePath);
         else if (a.originalPath && !a.originalPath->empty()) p = pathFromUtf8(*a.originalPath);
+        if (!p.empty()) snap.allBinPaths.push_back(p);
+        if (!usedAssets.count(a.assetVersionId)) continue;
         snap.mediaInputs[a.assetVersionId] = media::MediaInput{p, a.kindName(), a.hasAudio};
         std::error_code ec;
         if (!p.empty() && std::filesystem::exists(p, ec)) {
+            const auto sz = std::filesystem::file_size(p, ec);
+            const auto mt = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+            snap.frozenFileStats[a.assetVersionId] = {sz, static_cast<int64_t>(mt)};
             snap.frozenHashes[a.assetVersionId] = project::sha256File(p);
         }
     }
@@ -100,11 +114,16 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         return fail("empty_range", "sequence or requested export range has zero frames");
     }
 
-    // Target protection: never overwrite a source media file.
+    // Target protection: never overwrite any source media file in the project bin.
     const auto targetNorm = normPath(snap.finalPath);
     for (const auto& [id, inp] : snap.mediaInputs) {
         if (normPath(inp.path) == targetNorm) {
             return fail("target_is_source", "output path points to a source media asset: " + id);
+        }
+    }
+    for (const auto& bp : snap.allBinPaths) {
+        if (normPath(bp) == targetNorm) {
+            return fail("target_is_source", "output path points to a source media asset: " + pathToUtf8(bp));
         }
     }
 
@@ -118,15 +137,29 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         return fail("cancelled", "export cancelled before render", "cancelled");
     }
 
-    // Verify source hashes match what was frozen at enqueue time (detect same-path source swap).
+    // Verify source files match what was frozen at enqueue time (detect same-path source swap).
+    // When no beforeRenderHook ran (synchronous same-thread execution), skip redundant full SHA-256
+    // if file size and mtime are unchanged; always verify full SHA-256 if stats changed or a hook ran.
     for (const auto& [id, expectedHash] : snap.frozenHashes) {
         auto it = snap.mediaInputs.find(id);
         if (it == snap.mediaInputs.end() || !std::filesystem::exists(it->second.path, ec)) {
             return fail("media_offline", "source media missing before render: " + id);
         }
-        const auto liveHash = project::sha256File(it->second.path);
-        if (liveHash != expectedHash) {
-            return fail("media_changed", "source media changed after export was queued: " + id);
+        bool needHash = static_cast<bool>(req.beforeRenderHook);
+        if (!needHash) {
+            std::error_code stEc;
+            const auto sz = std::filesystem::file_size(it->second.path, stEc);
+            const auto mt = std::filesystem::last_write_time(it->second.path, stEc).time_since_epoch().count();
+            auto sit = snap.frozenFileStats.find(id);
+            if (stEc || sit == snap.frozenFileStats.end() || sit->second.first != sz || sit->second.second != static_cast<int64_t>(mt)) {
+                needHash = true;
+            }
+        }
+        if (needHash) {
+            const auto liveHash = project::sha256File(it->second.path);
+            if (liveHash != expectedHash) {
+                return fail("media_changed", "source media changed after export was queued: " + id);
+            }
         }
     }
 
@@ -150,7 +183,10 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
             double(snap.sequence.frameRate.num) / std::max<int64_t>(1, snap.sequence.frameRate.den))));
         engine.setMediaInputs(snap.mediaInputs);
         if (!engine.buildGraph(snap.sequence)) return fail("graph_failed", engine.error());
-        engine.exportRange(snap.tempPath, snap.startFrame, snap.endFrame, fpsInt, enc);
+        const auto rep = engine.exportRange(snap.tempPath, snap.startFrame, snap.endFrame, fpsInt, enc);
+        if (rep.frameCount <= 0 || !std::filesystem::exists(snap.tempPath, ec)) {
+            return fail("render_failed", rep.notes.empty() ? "export produced no output file" : rep.notes);
+        }
     } catch (const std::exception& e) {
         if (std::string(e.what()) == "__export_cancelled__") {
             return fail("cancelled", "export cancelled during render", "cancelled");

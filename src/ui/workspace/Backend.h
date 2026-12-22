@@ -146,7 +146,7 @@ public:
     QString sourceFrameUrl() const { return sourceUrl_; }
 
     Q_INVOKABLE bool createProject(const QString& path, const QString& id, const QString& name,
-                                   int width=1920,int height=1080,int num=24,int den=1);
+                                   int width=1920,int height=1080,int num=25,int den=1);
     Q_INVOKABLE bool createWithFormat(int width,int height,int num,int den);
     Q_INVOKABLE void createFromVideo();
     Q_INVOKABLE bool openProject(const QString& path);
@@ -298,6 +298,14 @@ public:
     Q_INVOKABLE QString visualDraft() const;
     Q_INVOKABLE void discardVisualPreview() { rebuildEngine(); }
     Q_INVOKABLE int visualFrame() const;
+    Q_INVOKABLE QString speedCurveDraft(const QString& clipId = {}) const;
+    Q_INVOKABLE bool setSpeedCurve(const QString& clipId, const QString& curveJson, bool preview = false);
+    Q_INVOKABLE bool applySlowMoTemplate(const QString& clipId, const QString& templateKind, const QString& durationMode = {});
+    Q_INVOKABLE bool restoreSpeedPreset(const QString& clipId, int segmentIndex);
+    Q_INVOKABLE bool addSpeedKeyAtPlayhead(const QString& clipId = {});
+    Q_INVOKABLE double sourceFpsForClip(const QString& clipId) const;
+    Q_INVOKABLE double speedTimelineToSource(const QString& clipId, double relTimelineFrame) const;
+    Q_INVOKABLE void openCurveWindow(const QString& tab = QStringLiteral("speed"));
     Q_INVOKABLE bool setClipTransform(double scale, double rotationDeg, double x, double y);
     Q_INVOKABLE bool setClipGain(double gainDb);
     Q_INVOKABLE QVariantList duckMusic(const QString& clip,const QString& speech,int reduction,int ramp,int revision,bool apply);
@@ -371,6 +379,8 @@ signals:
     void recentProjectsChanged();
     void agentRunChanged();
     void agentFollowLiveChanged();
+    void speedDraftChanged(const QString& clipId, const QString& draftJson);
+    void curveWindowRequested(const QString& tab);
 
 private:
     std::shared_ptr<std::atomic_bool> importCancel_;
@@ -426,7 +436,7 @@ private:
         int width=1920,height=1080,num=24,den=1;
         QStringList media;
     };
-    bool beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker, int width=1920,int height=1080,int num=24,int den=1,QStringList media={});
+    bool beginUserDirectoryAction(SwitchPurpose purpose, const QString& directPath, bool allowPicker, int width=1920,int height=1080,int num=25,int den=1,QStringList media={});
     bool preflightDirectory(SwitchPurpose purpose, const QString& path, QString* error) const;
     bool switchBlockedByBusy(QString* reason) const;
     void askLeaveCanvasOrContinue();
@@ -614,5 +624,6 @@ private:
     QString bundledSkinPath() const;
     QString skinCachePath() const;
     void refreshHostSkin(const QString& path);
+    mutable std::unordered_map<std::string, double> sourceFpsCache_;
 };
 

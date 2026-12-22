@@ -180,7 +180,7 @@ static int runEditSelfTest(Backend& backend) {
     }
     const auto after = clipRanges(backend.sequenceJson());
     if (std::none_of(after.begin(),after.end(),[](const auto& entry) {
-            return entry.second==std::make_pair(40,53);
+            return entry.second==std::make_pair(40,54);
         })) return 12;
     std::cout << "MontaDuo edit self-test: ripple, undo, delete, trim, insert passed\n";
     QDir(dir).removeRecursively();
@@ -3023,6 +3023,142 @@ int main(int argc, char* argv[]) {
                 !backend.syncProgress().isEmpty()) return 369;
         }
         std::cout << "sync dialog PASS " << backend.syncDiagJson().toStdString() << std::endl;
+        return 0;
+    }
+    if (arguments.contains("--self-test-project-fps")) {
+        const int idx = arguments.indexOf("--self-test-project-fps");
+        const QString outPng = (idx + 1 < arguments.size()) ? arguments.at(idx + 1) : QString();
+        QTemporaryDir tmp;
+        if (!tmp.isValid() || engine.rootObjects().isEmpty() || outPng.isEmpty()) return 340;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        // 1. Default GUI createProject must be 25 fps
+        if (!backend.createProject(tmp.filePath("def25"), "def25", "Default25")) return 341;
+        if (montaduo::project::ProjectStore::open(tmp.filePath("def25").toStdString()).frameRateNum() != 25) return 342;
+        // 2. Explicit 30 fps createProject must be 30 fps
+        if (!backend.createProject(tmp.filePath("fps30"), "fps30", "Fps30", 1920, 1080, 30, 1)) return 343;
+        if (montaduo::project::ProjectStore::open(tmp.filePath("fps30").toStdString()).frameRateNum() != 30) return 344;
+        // 3. Open projectFormatDialog, verify default rate index == 2 (25 fps), and capture screenshot
+        auto* win = qobject_cast<QQuickWindow*>(engine.rootObjects().front());
+        if (!win) return 345;
+        win->resize(1280, 760);
+        win->show();
+        for (int i = 0; i < 20; ++i) { app.processEvents(); QThread::msleep(10); }
+        auto* dlg = win->findChild<QObject*>("projectFormatDialog");
+        if (!dlg) return 346;
+        QMetaObject::invokeMethod(dlg, "open");
+        for (int i = 0; i < 25; ++i) { app.processEvents(); QThread::msleep(10); }
+        if (dlg->property("rate").toInt() != 2) return 347;
+        QDir().mkpath(QFileInfo(outPng).absolutePath());
+        if (!win->grabWindow().save(outPng)) return 348;
+        std::cout << "{\"ok\":true,\"defaultFps\":25,\"explicitFps\":30,\"dialogDefaultRateIndex\":2,\"screenshot\":\""
+                  << outPng.toStdString() << "\"}\n";
+        return 0;
+    }
+    if (arguments.contains("--self-test-speed-ui")) {
+        const int idx = arguments.indexOf("--self-test-speed-ui");
+        const QString outDir = (idx + 1 < arguments.size()) ? arguments.at(idx + 1) : QString();
+        QTemporaryDir tmp;
+        if (!tmp.isValid() || engine.rootObjects().isEmpty() || outDir.isEmpty()) return 360;
+        backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
+        if (!backend.createProject(tmp.filePath("speedui"), "speedui", "SpeedUI", 1920, 1080, 25, 1)) return 361;
+        if (!backend.seedTestTimeline()) return 362;
+        const auto seqDoc = QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object();
+        const auto vTracks = seqDoc["videoTracks"].toArray();
+        if (vTracks.isEmpty() || vTracks.first().toObject()["clips"].toArray().isEmpty()) return 363;
+        const QString cid = vTracks.first().toObject()["clips"].toArray().first().toObject()["clipId"].toString();
+        backend.selectClip(cid);
+
+        // 1. Apply middle slow-mo template (4 keyframes)
+        if (!backend.applySlowMoTemplate(cid, "middle", "ripple")) return 364;
+        auto draftObj = QJsonDocument::fromJson(backend.speedCurveDraft(cid).toUtf8()).object();
+        if (draftObj["keys"].toArray().size() != 4) return 365;
+        const double origSrc0 = draftObj["keys"].toArray()[0].toObject()["source"].toDouble();
+        const double origSpd0 = draftObj["keys"].toArray()[0].toObject()["speed"].toDouble();
+
+        // 2. Modify segment 0 to custom handles, then restoreSpeedPreset -> shape restored, key pos & speed unchanged
+        auto customKeys = draftObj["keys"].toArray();
+        auto k0 = customKeys[0].toObject();
+        k0["preset"] = "custom";
+        k0["outHandle"] = QJsonObject{{"du", 5.0}, {"dv", 0.25}};
+        customKeys[0] = k0;
+        const QJsonObject customCurve{{"keys", customKeys}, {"durationMode", "ripple"}, {"preservePitch", false}};
+        if (!backend.setSpeedCurve(cid, QString::fromUtf8(QJsonDocument(customCurve).toJson(QJsonDocument::Compact)), false)) return 366;
+        if (!backend.restoreSpeedPreset(cid, 0)) return 367;
+        draftObj = QJsonDocument::fromJson(backend.speedCurveDraft(cid).toUtf8()).object();
+        const auto restoredK0 = draftObj["keys"].toArray()[0].toObject();
+        if (restoredK0["preset"].toString() != "easeInOut" ||
+            std::abs(restoredK0["source"].toDouble() - origSrc0) > 1e-6 ||
+            std::abs(restoredK0["speed"].toDouble() - origSpd0) > 1e-6) return 368;
+
+        // 3. Persist speedLaneHeight & open speed lane on timeline
+        backend.setLayoutValue("speedLaneHeight", 128);
+        backend.setLayoutValue("speedLaneOpen", true);
+        backend.setLayoutValue("timelineTrackSplit", 0.74);
+        backend.setLayoutValue("previewTimelineRatio", 0.50);
+        if (backend.layoutValue("speedLaneHeight", 96).toInt() != 128) return 369;
+
+        auto* win = qobject_cast<QQuickWindow*>(engine.rootObjects().front());
+        if (!win) return 370;
+        win->resize(1440, 920);
+        win->show();
+        for (int i = 0; i < 30; ++i) { app.processEvents(); QThread::msleep(15); }
+        // Click timelineSpeedCurveBtn if lane not yet open
+        if (auto* btn = win->findChild<QObject*>("timelineSpeedCurveBtn")) {
+            QMetaObject::invokeMethod(btn, "clicked");
+            for (int i = 0; i < 20; ++i) { app.processEvents(); QThread::msleep(15); }
+        }
+        QQuickItem* visibleLane = nullptr;
+        const auto lanes = win->findChildren<QQuickItem*>("timelineSpeedLane");
+        for (auto* l : lanes) {
+            if (l->isVisible()) visibleLane = l;
+        }
+        if (lanes.isEmpty()) return 372;
+        if (!visibleLane || std::abs(visibleLane->height() - 128.0) > 2.0) { std::cerr << "laneH=" << (visibleLane ? visibleLane->height() : -1.0) << "\n"; return 371; }
+        QDir().mkpath(outDir);
+        const QString lanePng = QDir(outDir).filePath("k3_speed_lane_timeline.png");
+        if (!win->grabWindow().save(lanePng)) return 373;
+
+        // 4. Open independent popup curve window (no preview/OK/Cancel buttons!)
+        backend.openCurveWindow("speed");
+        for (int i = 0; i < 30; ++i) { app.processEvents(); QThread::msleep(15); }
+        auto* popup = win->findChild<QQuickWindow*>("curvePopupWindow");
+        if (!popup || !popup->isVisible()) return 374;
+        // Verify NO 确定 / 取消 / 预览 buttons inside popup
+        for (auto* obj : popup->findChildren<QObject*>()) {
+            const auto t = obj->property("text").toString();
+            if (t == "确定" || t == "取消" || t == "预览") return 375;
+        }
+        // Verify frameless window (no Windows system title bar / white system border)
+        if (!popup->flags().testFlag(Qt::FramelessWindowHint)) return 378;
+        if (popup->flags().testFlag(Qt::WindowTitleHint)) return 379;
+        auto* titleBar = popup->findChild<QQuickItem*>("curveWindowTitleBar");
+        auto* closeBtn = popup->findChild<QQuickItem*>("curveWindowCloseBtn");
+        if (!titleBar || !titleBar->isVisible() || !closeBtn || !closeBtn->isVisible()) return 380;
+        const QImage popupImg = popup->grabWindow();
+        if (popupImg.isNull()) return 376;
+        // Verify top edge has no white system border (sample across top 3 rows)
+        int brightTopPixels = 0;
+        for (int y = 0; y < std::min(3, popupImg.height()); ++y) {
+            for (int x = 10; x < popupImg.width() - 10; x += 8) {
+                const QColor c = popupImg.pixelColor(x, y);
+                if (c.red() > 200 && c.green() > 200 && c.blue() > 200) ++brightTopPixels;
+            }
+        }
+        if (brightTopPixels > 0) return 381;
+        const QString popupPng = QDir(outDir).filePath("k4_curve_popup_window.png");
+        if (!popupImg.save(popupPng)) return 376;
+        // Closing popup preserves edits
+        popup->setVisible(false);
+        for (int i = 0; i < 10; ++i) { app.processEvents(); QThread::msleep(10); }
+        if (QJsonDocument::fromJson(backend.speedCurveDraft(cid).toUtf8()).object()["keys"].toArray().size() != 4) return 382;
+
+        // 5. Undo & redo shared with timeline
+        if (!backend.undo() || !backend.redo()) return 377;
+
+        std::cout << "{\"ok\":true,\"clipId\":\"" << cid.toStdString()
+                  << "\",\"keys\":4,\"laneHeight\":128,\"restorePresetOk\":true,\"popupNoOkCancel\":true"
+                  << ",\"lanePng\":\"" << lanePng.toStdString()
+                  << "\",\"popupPng\":\"" << popupPng.toStdString() << "\"}\n";
         return 0;
     }
     if (arguments.contains("--self-test-library")) {

@@ -72,6 +72,13 @@ struct SetAudioParams {
     AudioParams audio;
 };
 
+struct SetSpeedCurve {
+    Id clipId;
+    std::optional<SpeedCurve> speed;
+    std::string durationMode{"ripple"};
+    std::optional<SourceTime> newSourceEnd;
+};
+
 struct SetTrackLock {
     Id trackId;
     bool locked;
@@ -124,7 +131,7 @@ struct EditTrack {
 };
 
 using Command = std::variant<EditTrack,SetCaptions,SetMarker,SetClipMembership, SpliceRange, InsertClip, OverwriteClip, ReplaceClip, MoveClip, SplitClip, TrimClip, DeleteClip,
-                             RippleDeleteClip, SetTransform, SetAudioParams, SetTrackLock, SetTrackMute, SetTrackGain,
+                             RippleDeleteClip, SetTransform, SetAudioParams, SetSpeedCurve, SetTrackLock, SetTrackMute, SetTrackGain,
                              AddTrack, UnlinkClip>;
 
 struct EditBatch {

@@ -34,7 +34,9 @@ struct FrozenExportSnapshot {
     Sequence sequence;
     std::vector<project::AssetVersionRecord> assets;
     media::MediaInputs mediaInputs;
+    std::vector<std::filesystem::path> allBinPaths;
     std::unordered_map<std::string, std::string> frozenHashes;
+    std::unordered_map<std::string, std::pair<uintmax_t, int64_t>> frozenFileStats;
     int64_t startFrame{0};
     int64_t endFrame{0};
     std::filesystem::path tempPath;

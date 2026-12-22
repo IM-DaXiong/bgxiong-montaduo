@@ -14,6 +14,13 @@ Rectangle {
     property var seq: ({})
     property string sequenceText
     property real pixelsPerFrame: Number(backend.layoutValue("timelineScale", 0.8))
+    property bool speedLaneOpen: Boolean(backend.layoutValue("speedLaneOpen", false))
+    readonly property bool selectedClipOnVideo: {
+        const cid = backend.selectedClipId
+        if (!cid) return true
+        for (const t of root.videoTracks) for (const c of (t.clips || [])) if (c.clipId === cid) return true
+        return false
+    }
     property int nameWidth: Number(backend.layoutValue("trackNameWidth", 132))
     property real scrollX: 0
     property bool snapEnabled: Boolean(backend.layoutValue("timelineSnap", true))
@@ -1091,7 +1098,13 @@ Rectangle {
                                             horizontalAlignment: Text.AlignHCenter
                                             text: {
                                                 void backend.labelRevision
-                                                return backend.assetDisplayName(clipRect.clipData.assetVersionId || "") || clipRect.clipData.clipId || ""
+                                                const base = backend.assetDisplayName(clipRect.clipData.assetVersionId || "") || clipRect.clipData.clipId || ""
+                                                const hasSpd = Boolean(clipRect.clipData.speed && clipRect.clipData.speed.keys && clipRect.clipData.speed.keys.length > 0)
+                                                if (!clipRect.audioClip && clipRect.width >= 150) {
+                                                    const sfps = backend.sourceFpsForClip(clipRect.clipData.clipId || "")
+                                                    if (sfps > 0.5) return (hasSpd ? "◆ " : "") + base + "  源 " + Math.round(sfps) + " fps → 工程 " + Math.round(root.frameRate) + " fps"
+                                                }
+                                                return (hasSpd ? "◆ " : "") + base
                                             }
                                             color: clipRect.selected ? backend.displaySkin.clipSelectedText
                                                                        : (clipRect.audioClip ? backend.displaySkin.clipAudioText : backend.displaySkin.clipVideoText)
@@ -1337,6 +1350,8 @@ Rectangle {
                         MdButton { objectName: "mdButton"; actionId: "edit.split"; flat: true; text: "分割"; pixelSize: 12; tooltipText: "在播放头分割 Ctrl+B"; onClicked: backend.invokeAction("edit.split") }
                         MdButton { objectName: "mdButton"; actionId: "edit.rippleDelete"; flat: true; text: "波纹删除"; pixelSize: 12; tooltipText: "波纹删除 Shift+Backspace"; onClicked: backend.invokeAction("edit.rippleDelete") }
                         MdButton { objectName: "mdButton"; actionId: "edit.unlink"; flat: true; text: "解绑"; pixelSize: 12; tooltipText: "解除音画关联 Ctrl+U"; onClicked: backend.invokeAction("edit.unlink") }
+                        MdButton { objectName: "timelineAddKeyframeBtn"; flat: true; text: "关键帧 ◆"; pixelSize: 12; tooltipText: "在播放头处添加速度关键帧"; onClicked: { if (!root.speedLaneOpen) { root.speedLaneOpen = true; backend.setLayoutValue("speedLaneOpen", true) } backend.addSpeedKeyAtPlayhead(backend.selectedClipId) } }
+                        MdButton { objectName: "timelineSpeedCurveBtn"; flat: !root.speedLaneOpen; primary: root.speedLaneOpen; text: "速度曲线"; pixelSize: 12; tooltipText: "展开/收起时间线下方速度轨道"; onClicked: { root.speedLaneOpen = !root.speedLaneOpen; backend.setLayoutValue("speedLaneOpen", root.speedLaneOpen) } }
                     }
 
                     Row {
@@ -1417,14 +1432,38 @@ Rectangle {
                 anchors.fill: parent
                 anchors.topMargin: ruler.height
                 vertical: true
-                minFirst: 18
+                minFirst: timelineSpeedLaneItem.visible ? Math.min(Math.max(48, height - 28), 52 + timelineSpeedLaneItem.laneHeight) : 18
                 minSecond: 18
                 ratio: Number(backend.layoutValue("timelineTrackSplit", defaultRatio))
                 defaultRatio: 0.52
                 handleColor: backend.displaySkin.border
                 emphasized: true
                 onResizeFinished: backend.setLayoutValue("timelineTrackSplit", ratio)
-                topItem: TrackPane { id: videoPane; tracks: root.videoTracks; video: true }
+                topItem: Item {
+                    anchors.fill: parent
+                    TrackPane {
+                        id: videoPane
+                        anchors.fill: undefined
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.bottom: timelineSpeedLaneItem.visible ? timelineSpeedLaneItem.top : parent.bottom
+                        tracks: root.videoTracks
+                        video: true
+                    }
+                    MdSpeedLane {
+                        id: timelineSpeedLaneItem
+                        visible: root.speedLaneOpen && Boolean(backend.selectedClipId)
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: Math.min(laneHeight, Math.max(48, parent.height - 48))
+                        nameWidth: root.nameWidth
+                        pixelsPerFrame: root.pixelsPerFrame
+                        scrollX: root.scrollX
+                        clipId: backend.selectedClipId
+                    }
+                }
                 bottomItem: TrackPane { id: audioPane; tracks: root.audioTracks; video: false }
             }
 
