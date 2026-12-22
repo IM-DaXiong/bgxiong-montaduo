@@ -2,9 +2,12 @@
 # Default prefix lives outside the repo so Git does not track binaries.
 
 if(NOT MONTADUO_THIRD_PARTY)
-  set(MONTADUO_THIRD_PARTY "${CMAKE_SOURCE_DIR}/../montaduo-third-party")
   if(DEFINED ENV{MONTADUO_THIRD_PARTY})
     set(MONTADUO_THIRD_PARTY "$ENV{MONTADUO_THIRD_PARTY}")
+  elseif(EXISTS "${CMAKE_SOURCE_DIR}/third-party")
+    set(MONTADUO_THIRD_PARTY "${CMAKE_SOURCE_DIR}/third-party")
+  else()
+    set(MONTADUO_THIRD_PARTY "${CMAKE_SOURCE_DIR}/../montaduo-third-party")
   endif()
 endif()
 file(TO_CMAKE_PATH "${MONTADUO_THIRD_PARTY}" MONTADUO_THIRD_PARTY)

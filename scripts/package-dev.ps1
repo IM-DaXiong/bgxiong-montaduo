@@ -18,7 +18,12 @@ if (-not $Dest) {
 $Build = [IO.Path]::GetFullPath($Build)
 $thirdParty = $env:MONTADUO_THIRD_PARTY
 if (-not $thirdParty) {
-  $thirdParty = Join-Path $developmentRoot "montaduo-third-party"
+  $inRepo = Join-Path $Repo "third-party"
+  if (Test-Path -LiteralPath $inRepo) {
+    $thirdParty = $inRepo
+  } else {
+    $thirdParty = Join-Path $developmentRoot "montaduo-third-party"
+  }
 }
 
 $LauncherName = "bgxiong-montaduo-启动.cmd"

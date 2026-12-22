@@ -119,4 +119,35 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
     } else out.duration=0;
     return out;
 }
+
+std::vector<AudioStreamInfo> probeAudioStreams(const std::filesystem::path& file) {
+    std::vector<AudioStreamInfo> out;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) return out;
+    AVFormatContext* raw = nullptr;
+    AVDictionary* options = nullptr;
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+    const int rc = avformat_open_input(&raw, pathToUtf8(file).c_str(), nullptr, &options);
+    av_dict_free(&options);
+    if (rc < 0) return out;
+    auto close = [](AVFormatContext* ctx) { avformat_close_input(&ctx); };
+    std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
+    if (avformat_find_stream_info(raw, nullptr) < 0) return out;
+    int ord = 0;
+    for (unsigned i = 0; i < raw->nb_streams; ++i) {
+        const auto* st = raw->streams[i];
+        if (!st || !st->codecpar || st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+        AudioStreamInfo info;
+        info.ordinal = ord++;
+        info.streamIndex = static_cast<int>(i);
+        info.sampleRate = st->codecpar->sample_rate;
+        info.channels = st->codecpar->ch_layout.nb_channels;
+        if (const auto* desc = avcodec_descriptor_get(st->codecpar->codec_id); desc && desc->name)
+            info.codec = desc->name;
+        if (const auto* lang = av_dict_get(st->metadata, "language", nullptr, 0); lang && lang->value)
+            info.language = lang->value;
+        out.push_back(std::move(info));
+    }
+    return out;
+}
 }

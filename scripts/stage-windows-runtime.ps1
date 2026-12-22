@@ -41,7 +41,11 @@ foreach ($dll in (Get-ChildItem -LiteralPath $dependencyBin -File -Filter '*.dll
 }
 
 & (Join-Path $PSScriptRoot 'package-dev.ps1') -Repo $repo -Build $Build -Dest $payload -QtRoot $qtRoot -LaunchTestOnly
-foreach ($required in @('montaduo-app.exe', 'montaduo-mcp.exe', 'montaduo-cli.exe', 'platforms/qwindows.dll')) {
+$qoffscreen = Join-Path $qtRoot 'plugins/platforms/qoffscreen.dll'
+if (Test-Path -LiteralPath $qoffscreen -PathType Leaf) {
+    Copy-Item -LiteralPath $qoffscreen -Destination (Join-Path $payload 'platforms/qoffscreen.dll') -Force
+}
+foreach ($required in @('montaduo-app.exe', 'montaduo-mcp.exe', 'montaduo-cli.exe', 'platforms/qwindows.dll', 'platforms/qoffscreen.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $payload $required) -PathType Leaf)) {
         throw "The Windows runtime is missing $required"
     }

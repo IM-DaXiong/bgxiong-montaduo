@@ -786,6 +786,48 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
     if ((result.error=validateEdits(before,applied.sequence))) return result;
     waitRoughCutBarrier("MONTADUO_ROUGHCUT_COMMIT_BARRIER");
     Transaction tx(db_.get());
+    {
+        auto existing = prepare(db_.get(), "SELECT status, receipt, payload FROM edit_batch WHERE request_id=?");
+        bindText(existing.get(), 1, batch.requestId);
+        if (sqlite3_step(existing.get()) == SQLITE_ROW) {
+            const auto status = columnText(existing.get(), 0);
+            const auto receipt = columnText(existing.get(), 1);
+            const auto payload = columnText(existing.get(), 2);
+            nlohmann::json ops = nlohmann::json::array();
+            for (const auto& op : batch.operations) ops.push_back(commandToJson(op));
+            nlohmann::json incoming = {{"projectId", batch.projectId},
+                                       {"sequenceId", batch.sequenceId},
+                                       {"expectedRevision", batch.expectedRevision},
+                                       {"operations", ops}};
+            if (batch.runId) incoming["runId"] = *batch.runId;
+            if (payload != incoming.dump()) {
+                result.conflictCode = "request_payload_conflict";
+                result.error = OperationError{-1, "request_payload_conflict",
+                                              "same requestId was used with a different payload"};
+                return result;
+            }
+            if (status == "committed" && !receipt.empty()) {
+                auto body = nlohmann::json::parse(receipt);
+                result.ok = true;
+                result.newRevision = body.value("revision", 0);
+                result.receiptId = body.value("receiptId", std::string{});
+                result.undoToken = body.value("undoToken", std::string{});
+                result.newClipIds = body.value("newClipIds", std::vector<Id>{});
+                return result;
+            }
+        }
+        auto revCheck = prepare(db_.get(), "SELECT COALESCE(MAX(revision), 0) FROM revision");
+        check(sqlite3_step(revCheck.get()), db_.get(), "recheck revision");
+        const auto liveRev = sqlite3_column_int64(revCheck.get(), 0);
+        if (liveRev != batch.expectedRevision) {
+            result.conflictCode = "revision_conflict";
+            result.error = OperationError{-1, "revision_conflict", "expected " + std::to_string(batch.expectedRevision) +
+                                                                   " actual " + std::to_string(liveRev)};
+            result.error->expected = batch.expectedRevision;
+            result.error->actual = liveRev;
+            return result;
+        }
+    }
     if (batch.runId) {
         auto runStmt = prepare(db_.get(), "SELECT status FROM roughcut_run WHERE run_id=?");
         bindText(runStmt.get(), 1, *batch.runId);
@@ -977,6 +1019,9 @@ static nlohmann::json currentAliasExtras(sqlite3* db, const nlohmann::json& snap
 
 CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     std::lock_guard lock(*mutex_);
+    undo_.clear();
+    redo_.clear();
+    loadHistory(db_.get(), undo_, redo_);
     CommitResult result;
     if (undo_.empty()) {
         result.error = OperationError{-1, "nothing_to_undo", "undo stack is empty"};
@@ -1027,18 +1072,50 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     return result;
 }
 
-CommitResult ProjectStore::redo(const Id& /*undoToken*/, const Id& requestId) {
+CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     std::lock_guard lock(*mutex_);
+    undo_.clear();
+    redo_.clear();
+    loadHistory(db_.get(), undo_, redo_);
     CommitResult result;
     if (redo_.empty()) {
         result.error = OperationError{-1, "nothing_to_redo", "redo stack is empty"};
         return result;
     }
-    const auto snap = nlohmann::json::parse(redo_.back()->snapshotJson);
+    const auto& top = *redo_.back();
+    const auto snap = nlohmann::json::parse(top.snapshotJson);
     auto restored = sequenceFromJson(snap);
     auto cur = prepare(db_.get(), "SELECT MAX(revision) FROM revision");
     check(sqlite3_step(cur.get()), db_.get(), "max");
     const auto current = sqlite3_column_int64(cur.get(), 0);
+    {
+        auto sup = prepare(db_.get(), "SELECT COUNT(*) FROM revision WHERE revision > ? AND summary NOT IN ('undo','redo')");
+        bindInt64(sup.get(), 1, top.revision);
+        check(sqlite3_step(sup.get()), db_.get(), "check superseded");
+        if (sqlite3_column_int64(sup.get(), 0) > 0) {
+            result.conflictCode = "redo_conflict";
+            result.error = OperationError{-1, "redo_conflict", "redo target was superseded by a later edit"};
+            result.error->expected = top.revision + 1;
+            result.error->actual = current;
+            return result;
+        }
+    }
+    if (!undoToken.empty()) {
+        bool validToken = (undoToken == "redo-" + std::to_string(current) ||
+                           undoToken == "undo-" + std::to_string(top.revision) ||
+                           undoToken == "undo-" + std::to_string(restored.revision));
+        if (!validToken && undoToken.rfind("undo-", 0) == 0) {
+            try {
+                const auto tokRev = std::stoll(undoToken.substr(5));
+                if (tokRev > 0 && tokRev <= top.revision) validToken = true;
+            } catch (...) {}
+        }
+        if (!validToken) {
+            result.conflictCode = "redo_conflict";
+            result.error = OperationError{-1, "redo_conflict", "redo token does not match current history revision"};
+            return result;
+        }
+    }
     const auto live = readSequence(db_.get(), restored.sequenceId);
     restored.revision = current + 1;
     Transaction tx(db_.get());
@@ -1064,6 +1141,7 @@ CommitResult ProjectStore::redo(const Id& /*undoToken*/, const Id& requestId) {
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
+    result.undoToken = "undo-" + std::to_string(restored.revision);
     result.error = std::nullopt;
     return result;
 }

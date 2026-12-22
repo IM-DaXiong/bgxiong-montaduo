@@ -1,6 +1,8 @@
 #pragma once
 #include "domain/Model.h"
 #include <filesystem>
+#include <string>
+#include <vector>
 
 namespace montaduo::media {
 struct SourceInfo {
@@ -10,5 +12,14 @@ struct SourceInfo {
     bool video{}, audio{}, still{}, variable{};
 };
 std::vector<int64_t> presentationTimes(const std::filesystem::path&, const SourceInfo&);
+struct AudioStreamInfo {
+    int ordinal{};
+    int streamIndex{};
+    int sampleRate{};
+    int channels{};
+    std::string codec;
+    std::string language;
+};
+std::vector<AudioStreamInfo> probeAudioStreams(const std::filesystem::path& file);
 SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate={24,1});
 }

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "montaduo://contracts/roughcut/v1/media-read.schema.json",
+  "title": "MediaRead",
+  "type": "object",
+  "required": [
+    "ok",
+    "kind"
+  ],
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "kind": {
+      "enum": [
+        "source_frames",
+        "source_audio",
+        "source_audio_analysis",
+        "program_frames",
+        "program_range"
+      ]
+    },
+    "assetVersionId": {
+      "type": "string"
+    },
+    "sequenceId": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "integer"
+    },
+    "cacheKey": {
+      "type": "string"
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "mimeType"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "frame": {
+            "type": "integer"
+          },
+          "rawPts": {
+            "type": "integer"
+          },
+          "streamStart": {
+            "type": "integer"
+          },
+          "offsetPts": {
+            "type": "integer"
+          },
+          "timeBase": {
+            "type": "object",
+            "required": [
+              "num",
+              "den"
+            ]
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
