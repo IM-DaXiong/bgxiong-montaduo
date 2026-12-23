@@ -123,6 +123,8 @@ double linearToDb(double v) {
     return 20.0 * std::log10(v);
 }
 
+}  // namespace
+
 std::string mediaInputsDigest(const MediaInputs& inputs) {
     std::vector<std::string> keys;
     keys.reserve(inputs.size());
@@ -136,14 +138,13 @@ std::string mediaInputsDigest(const MediaInputs& inputs) {
     return project::sha256Bytes(oss.str()).substr(0, 16);
 }
 
-}  // namespace
-
 nlohmann::json readSourceFrames(const std::filesystem::path& file,
                                 const std::filesystem::path& cacheDir,
                                 const std::string& assetVersionId,
                                 const std::vector<int64_t>& frames,
                                 int maxDimension,
-                                bool makeContactSheet) {
+                                bool makeContactSheet,
+                                Engine* sharedEngine) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) {
         return {{"ok", false}, {"code", "media_missing"}, {"message", "source media file not found"},
@@ -155,7 +156,13 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
                 {"assetVersionId", assetVersionId}};
     }
     const auto vfrPts = info.variable ? presentationTimes(file, info) : std::vector<int64_t>{};
-    Engine engine;
+    std::unique_ptr<Engine> localEngine;
+    Engine* engPtr = sharedEngine;
+    if (!engPtr) {
+        localEngine = std::make_unique<Engine>();
+        engPtr = localEngine.get();
+    }
+    Engine& engine = *engPtr;
     if (!engine.ok()) {
         return {{"ok", false}, {"code", "media_engine_unavailable"}, {"message", engine.error()}};
     }
@@ -463,14 +470,24 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
                                    const std::filesystem::path& cacheDir,
                                    const std::vector<int64_t>& frames,
                                    int maxDimension,
-                                   bool makeContactSheet) {
-    Engine engine;
+                                   bool makeContactSheet,
+                                   Engine* cachedEngine) {
+    std::unique_ptr<Engine> localEngine;
+    const bool cacheHit = (cachedEngine != nullptr && cachedEngine->ok());
+    Engine* engPtr = cachedEngine;
+    if (!cacheHit) {
+        localEngine = std::make_unique<Engine>();
+        engPtr = localEngine.get();
+    }
+    Engine& engine = *engPtr;
     if (!engine.ok()) {
         return {{"ok", false}, {"code", "media_engine_unavailable"}, {"message", engine.error()}};
     }
-    engine.setMediaInputs(mediaInputs);
-    if (!engine.buildGraph(sequence)) {
-        return {{"ok", false}, {"code", "graph_build_failed"}, {"message", engine.error()}, {"graphLog", engine.graphLog()}};
+    if (!cacheHit) {
+        engine.setMediaInputs(mediaInputs);
+        if (!engine.buildGraph(sequence)) {
+            return {{"ok", false}, {"code", "graph_build_failed"}, {"message", engine.error()}, {"graphLog", engine.graphLog()}};
+        }
     }
     const int maxD = std::clamp(maxDimension > 0 ? maxDimension : 640, 64, 3840);
     const std::string keyInput = sequence.sequenceId + "|rev" + std::to_string(sequence.revision) + "|" +
@@ -510,6 +527,7 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
         {"sequenceId", sequence.sequenceId},
         {"revision", sequence.revision},
         {"cacheKey", cacheKey},
+        {"engineCacheHit", cacheHit},
         {"graphLog", engine.graphLog()},
         {"artifacts", artifacts}
     };
@@ -530,17 +548,27 @@ nlohmann::json reviewProgramRange(const Sequence& sequence,
                                   const MediaInputs& mediaInputs,
                                   const std::filesystem::path& outputMp4,
                                   int64_t beginFrame,
-                                  int64_t endFrame) {
+                                  int64_t endFrame,
+                                  Engine* cachedEngine) {
     if (endFrame <= beginFrame || beginFrame < 0) {
         return {{"ok", false}, {"code", "invalid_range"}, {"message", "endFrame must be > beginFrame >= 0"}};
     }
-    Engine engine;
+    std::unique_ptr<Engine> localEngine;
+    const bool cacheHit = (cachedEngine != nullptr && cachedEngine->ok());
+    Engine* engPtr = cachedEngine;
+    if (!cacheHit) {
+        localEngine = std::make_unique<Engine>();
+        engPtr = localEngine.get();
+    }
+    Engine& engine = *engPtr;
     if (!engine.ok()) {
         return {{"ok", false}, {"code", "media_engine_unavailable"}, {"message", engine.error()}};
     }
-    engine.setMediaInputs(mediaInputs);
-    if (!engine.buildGraph(sequence)) {
-        return {{"ok", false}, {"code", "graph_build_failed"}, {"message", engine.error()}, {"graphLog", engine.graphLog()}};
+    if (!cacheHit) {
+        engine.setMediaInputs(mediaInputs);
+        if (!engine.buildGraph(sequence)) {
+            return {{"ok", false}, {"code", "graph_build_failed"}, {"message", engine.error()}, {"graphLog", engine.graphLog()}};
+        }
     }
     const int fps = std::max(1, static_cast<int>(std::llround(sequence.frameRate.toDouble())));
     std::error_code ec;
@@ -552,6 +580,7 @@ nlohmann::json reviewProgramRange(const Sequence& sequence,
     return {
         {"ok", true},
         {"kind", "program_range"},
+        {"engineCacheHit", cacheHit},
         {"sequenceId", sequence.sequenceId},
         {"revision", sequence.revision},
         {"beginFrame", beginFrame},

@@ -1274,6 +1274,16 @@ void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
     tx.commit();
 }
 
+void ProjectStore::upsertAssets(const std::vector<AssetVersionRecord>& records) {
+    if (records.empty()) return;
+    std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
+    for (const auto& record : records) {
+        upsertAssetUnlocked(db_.get(), record);
+    }
+    tx.commit();
+}
+
 void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& record) {
     auto existing=prepare(db,"SELECT 1 FROM asset_version WHERE asset_version_id=?");
     bindText(existing.get(),1,record.assetVersionId);

@@ -19,9 +19,10 @@ inline SourceTime sourceTimeFromJson(const nlohmann::json& j) {
     return SourceTime{j.at("pts").get<int64_t>(), rationalFromJson(j.at("timeBase"))};
 }
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BezierHandle,du,dv)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SpeedKey,source,speed,preset,lastPreset,outHandle,inHandle)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SpeedKey,source,speed,preset,lastPreset,outHandle,inHandle,holdFrames)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SpeedCurve,keys,durationMode,preservePitch,fixedDuration)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MotionKey,frame,scale,rotationDeg,x,y,opacity,gainDb,easing,curve,lastPreset,outHandle,inHandle)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(PropertyCurve,curve,lastPreset,outHandle,inHandle)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MotionKey,frame,scale,rotationDeg,x,y,opacity,gainDb,easing,curve,lastPreset,outHandle,inHandle,propCurves)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Transform,scale,rotationDeg,x,y,opacity,anchorX,anchorY,
     cropLeft,cropTop,cropRight,cropBottom,brightness,contrast,saturation,temperature,mirror,flip,fill,
     fadeIn,fadeOut,background,keys)

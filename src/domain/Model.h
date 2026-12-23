@@ -5,11 +5,20 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace montaduo {
 
 enum class TrackKind { Video, Audio };
+
+struct PropertyCurve {
+    std::string curve{};
+    std::string lastPreset{};
+    BezierHandle outHandle{};
+    BezierHandle inHandle{};
+    friend bool operator==(const PropertyCurve&, const PropertyCurve&) = default;
+};
 
 struct MotionKey {
     int64_t frame{};
@@ -19,6 +28,7 @@ struct MotionKey {
     std::string lastPreset{};
     BezierHandle outHandle{};
     BezierHandle inHandle{};
+    std::unordered_map<std::string, PropertyCurve> propCurves{};
     friend bool operator==(const MotionKey&,const MotionKey&)=default;
 };
 
@@ -45,32 +55,50 @@ inline MotionKey motionAt(const Transform& t,double frame) {
     if (b==t.keys.begin()) return *b;
     const auto& a=*std::prev(b);
     if (b==t.keys.end()) return a;
-    double u = 0.0;
-    if (a.curve.empty()) {
-        if (a.easing=="hold") return a;
-        u=(frame-a.frame)/double(b->frame-a.frame);
-        if (a.easing=="smooth") u=u*u*(3-2*u);
-    } else {
-        if (a.curve=="hold") return a;
-        const double du = double(b->frame - a.frame);
-        if (a.curve=="linear" || du <= 1e-12) {
-            u = (du <= 1e-12) ? 0.0 : (frame - a.frame) / du;
-        } else {
-            BezierHandle outH = a.outHandle;
-            BezierHandle inH = b->inHandle;
-            if (a.curve != "custom") {
-                computePresetHandles(du, 1.0, a.curve, outH, inH);
+    auto evalFactor = [&](const std::string& prop) -> double {
+        std::string segCurve = a.curve;
+        BezierHandle outH = a.outHandle;
+        BezierHandle inH = b->inHandle;
+        if (auto itA = a.propCurves.find(prop); itA != a.propCurves.end() && !itA->second.curve.empty()) {
+            segCurve = itA->second.curve;
+            outH = itA->second.outHandle;
+            if (auto itB = b->propCurves.find(prop); itB != b->propCurves.end()) {
+                inH = itB->second.inHandle;
             }
-            const double x1 = a.frame + std::clamp(outH.du, 0.0, du);
-            const double y1 = outH.dv;
-            const double x2 = b->frame + std::clamp(inH.du, -du, 0.0);
-            const double y2 = 1.0 + inH.dv;
-            u = evalCubicBezierAtX(double(a.frame), 0.0, x1, y1, x2, y2, double(b->frame), 1.0, frame).y;
         }
-    }
-    auto lerp=[u](double x,double y){return x+(y-x)*u;};
-    return {a.frame,lerp(a.scale,b->scale),lerp(a.rotationDeg,b->rotationDeg),lerp(a.x,b->x),
-        lerp(a.y,b->y),lerp(a.opacity,b->opacity),lerp(a.gainDb,b->gainDb)};
+        if (segCurve.empty()) {
+            if (a.easing == "hold") return 0.0;
+            double u = (frame - a.frame) / double(b->frame - a.frame);
+            if (a.easing == "smooth") u = u * u * (3 - 2 * u);
+            return u;
+        }
+        if (segCurve == "hold") return 0.0;
+        const double du = double(b->frame - a.frame);
+        if (segCurve == "linear" || du <= 1e-12) {
+            return (du <= 1e-12) ? 0.0 : (frame - a.frame) / du;
+        }
+        if (segCurve != "custom") {
+            computePresetHandles(du, 1.0, segCurve, outH, inH);
+        }
+        const double x1 = a.frame + std::clamp(outH.du, 0.0, du);
+        const double y1 = outH.dv;
+        const double x2 = b->frame + std::clamp(inH.du, -du, 0.0);
+        const double y2 = 1.0 + inH.dv;
+        return evalCubicBezierAtX(double(a.frame), 0.0, x1, y1, x2, y2, double(b->frame), 1.0, frame).y;
+    };
+    auto lerpF = [](double x, double y, double f) { return x + (y - x) * f; };
+    const double uScale = evalFactor("scale");
+    const double uPos   = evalFactor("position");
+    const double uRot   = evalFactor("rotation");
+    const double uOp    = evalFactor("opacity");
+    const double uVol   = evalFactor("volume");
+    return {a.frame,
+            lerpF(a.scale, b->scale, uScale),
+            lerpF(a.rotationDeg, b->rotationDeg, uRot),
+            lerpF(a.x, b->x, uPos),
+            lerpF(a.y, b->y, uPos),
+            lerpF(a.opacity, b->opacity, uOp),
+            lerpF(a.gainDb, b->gainDb, uVol)};
 }
 
 struct AudioParams {

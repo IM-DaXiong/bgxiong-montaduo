@@ -145,6 +145,7 @@ public:
     CommitResult commitAlias(const Id& assetVersionId, const std::string& alias, const Id& requestId);
 
     void upsertAsset(const AssetVersionRecord& record);
+    void upsertAssets(const std::vector<AssetVersionRecord>& records);
     std::vector<std::string> mediaPaths() const;
     std::optional<AssetVersionRecord> getAsset(const Id& assetVersionId) const;
     std::vector<SearchHit> search(const SearchQuery& query) const;

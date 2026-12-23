@@ -121,18 +121,19 @@ inline CubicEvalResult evalCubicBezierAtX(double x0, double y0,
 
 struct SpeedKey {
     double source{0.0};               // Source position on project frame grid
-    double speed{1.0};                // Multiplier, 1.0 = 100%
+    double speed{1.0};                // Multiplier, 1.0 = 100%; 0.0 = freeze/hold when holdFrames > 0
     std::string preset{"linear"};     // Segment preset (this key -> next key)
     std::string lastPreset{"linear"}; // Last selected non-custom preset for "restore preset"
     BezierHandle outHandle{};         // Outgoing handle of this key
     BezierHandle inHandle{};          // Incoming handle of this key (from previous segment)
+    double holdFrames{0.0};           // Explicit freeze duration in project frames when speed == 0
     friend bool operator==(const SpeedKey&, const SpeedKey&) = default;
 };
 
 struct SpeedCurve {
     std::vector<SpeedKey> keys;           // Strictly increasing in source
     std::string durationMode{"ripple"};   // "ripple" | "keep"
-    bool preservePitch{false};            // Phase 1 provisional: false (pitch changes with speed)
+    bool preservePitch{true};             // User-selectable pitch preservation (default true)
     int64_t fixedDuration{0};             // Used when durationMode == "keep"
     friend bool operator==(const SpeedCurve&, const SpeedCurve&) = default;
 };
@@ -169,10 +170,11 @@ inline bool restoreSegmentPreset(SpeedCurve& curve, size_t segIndex) {
 // Build slow-motion template curves ("middle", "start", "end") over [sourceStart, sourceEnd].
 inline SpeedCurve makeSlowMoTemplate(double sourceStart, double sourceEnd,
                                      double slowSpeed, const std::string& kind,
-                                     const std::string& durationMode = "ripple") {
+                                     const std::string& durationMode = "ripple",
+                                     bool preservePitch = true) {
     SpeedCurve curve;
     curve.durationMode = (durationMode == "keep") ? "keep" : "ripple";
-    curve.preservePitch = false;
+    curve.preservePitch = preservePitch;
     const double span = std::max(1.0, sourceEnd - sourceStart);
     const double vSlow = std::clamp(slowSpeed, 0.05, 1.0);
 

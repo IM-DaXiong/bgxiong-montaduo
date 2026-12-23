@@ -168,15 +168,28 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         if (ec) return fail("io_error", "cannot create output directory: " + ec.message());
     }
 
+    out.hwAccelRequested = req.hwAccel.empty() ? "off" : req.hwAccel;
     try {
         media::Engine engine;
+        if (out.hwAccelRequested == "auto" || out.hwAccelRequested == "nvenc" || out.hwAccelRequested == "qsv") {
+            engine.setHwAccel("d3d11va");
+        } else {
+            engine.setHwAccel("");
+        }
         media::EncodeSettings enc;
         enc.rate = req.sampleRate > 0 ? req.sampleRate : 48000;
         enc.channels = req.channels > 0 ? req.channels : 2;
         enc.kbps = req.kbps;
-        if (cancelFlag) {
-            enc.progress = [cancelFlag](int) {
-                if (cancelFlag->load()) throw std::runtime_error("__export_cancelled__");
+        enc.hwAccel = out.hwAccelRequested;
+        const int64_t totalFrames = std::max<int64_t>(1, snap.endFrame - snap.startFrame);
+        if (cancelFlag || req.progressCallback) {
+            enc.progress = [cancelFlag, &req, totalFrames](int pos) {
+                if (cancelFlag && cancelFlag->load()) throw std::runtime_error("__export_cancelled__");
+                if (req.progressCallback) {
+                    const int64_t clamped = std::clamp<int64_t>(pos, 0, totalFrames);
+                    const double pct = std::min(100.0, 100.0 * static_cast<double>(clamped) / static_cast<double>(totalFrames));
+                    req.progressCallback(clamped, totalFrames, pct);
+                }
             };
         }
         const int fpsInt = std::max(1, static_cast<int>(std::llround(
@@ -184,6 +197,9 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         engine.setMediaInputs(snap.mediaInputs);
         if (!engine.buildGraph(snap.sequence)) return fail("graph_failed", engine.error());
         const auto rep = engine.exportRange(snap.tempPath, snap.startFrame, snap.endFrame, fpsInt, enc);
+        out.videoCodecUsed = rep.videoCodecUsed;
+        out.usedHardwareEncode = rep.usedHardwareEncode;
+        out.usedHardwareDecode = rep.usedHardwareDecode;
         if (rep.frameCount <= 0 || !std::filesystem::exists(snap.tempPath, ec)) {
             return fail("render_failed", rep.notes.empty() ? "export produced no output file" : rep.notes);
         }
@@ -243,15 +259,23 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         if (ec) return fail("promote_failed", "cannot promote temp file: " + ec.message());
     }
 
-    // Re-open and verify at final delivery path, confirming digest matches temp verification.
-    out.finalCheck = verifyDeliveredFile(snap.finalPath, expect);
-    if (!out.finalCheck.ok || out.finalCheck.sha256 != out.tempCheck.sha256) {
+    // P2-4: Reuse tempCheck decoded verification after atomic promotion; verify file existence, size and SHA-256.
+    std::error_code finalEc;
+    const bool finalExists = std::filesystem::is_regular_file(snap.finalPath, finalEc);
+    const int64_t finalBytes = finalExists ? static_cast<int64_t>(std::filesystem::file_size(snap.finalPath, finalEc)) : 0;
+    const std::string finalHash = (finalExists && !finalEc && finalBytes == out.tempCheck.fileSize)
+        ? project::sha256File(snap.finalPath)
+        : std::string{};
+    if (!finalExists || finalEc || finalBytes != out.tempCheck.fileSize || finalHash != out.tempCheck.sha256) {
         out.ok = false;
         out.state = "failed";
         out.errorCode = "post_promote_verification_failed";
         out.errorMessage = "final delivered file failed verification or digest mismatch";
         return out;
     }
+    out.finalCheck = out.tempCheck;
+    out.finalCheck.path = pathToUtf8(snap.finalPath);
+    out.reusedTempVerification = true;
 
     out.manifest = buildDeliveryManifest(req.projectDir, snap.sequence, snap.assets, out.finalCheck);
     out.ok = true;
@@ -271,6 +295,11 @@ nlohmann::json toJson(const ExportJobOutcome& o) {
         {"endFrame", o.endFrame},
         {"outputPath", o.outputPath},
         {"tempPath", o.tempPath},
+        {"hwAccelRequested", o.hwAccelRequested},
+        {"usedHardwareDecode", o.usedHardwareDecode},
+        {"usedHardwareEncode", o.usedHardwareEncode},
+        {"videoCodecUsed", o.videoCodecUsed},
+        {"reusedTempVerification", o.reusedTempVerification},
         {"tempCheck", toJson(o.tempCheck)},
         {"finalCheck", toJson(o.finalCheck)},
         {"manifest", o.manifest}

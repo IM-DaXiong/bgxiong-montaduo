@@ -633,6 +633,133 @@ int main() {
             std::filesystem::remove_all(k1Dir, ec);
         }
 
+        // D2 + D4 #3 + D4 #4 unit tests
+        {
+            // D2: 0% hold segment validation & SpeedMap mapping
+            SpeedCurve badNeg;
+            badNeg.keys = {{0.0, -0.5, "linear", "linear", {}, {}, 0.0}};
+            CHECK(!validateSpeedCurve(badNeg).ok);
+
+            SpeedCurve badZeroNoDur;
+            badZeroNoDur.keys = {{0.0, 1.0, "linear", "linear", {}, {}, 0.0},
+                                 {50.0, 0.0, "linear", "linear", {}, {}, 0.0}};
+            CHECK(!validateSpeedCurve(badZeroNoDur).ok && validateSpeedCurve(badZeroNoDur).code == "ZERO_SPEED_UNSUPPORTED");
+
+            SpeedCurve validHold;
+            validHold.preservePitch = true;
+            validHold.keys = {{0.0, 1.0, "linear", "linear", {}, {}, 0.0},
+                              {50.0, 0.0, "linear", "linear", {}, {}, 25.0},
+                              {100.0, 1.0, "linear", "linear", {}, {}, 0.0}};
+            CHECK(validateSpeedCurve(validHold).ok);
+
+            SpeedMap holdMap(validHold, 0.0, 100.0);
+            CHECK(std::abs(holdMap.totalTimelineFrames() - 125.0) < 1e-6);
+            CHECK(holdMap.roundedDuration() == 125);
+            CHECK(!holdMap.isHoldAtTimeline(25.0));
+            CHECK(holdMap.isHoldAtTimeline(50.5));
+            CHECK(holdMap.isHoldAtTimeline(62.0));
+            CHECK(holdMap.isHoldAtTimeline(74.5));
+            CHECK(!holdMap.isHoldAtTimeline(75.5));
+            CHECK(std::abs(holdMap.speedAtTimeline(62.0) - 0.0) < 1e-9);
+            CHECK(std::abs(holdMap.sourceAtTimeline(50.0) - 50.0) < 1e-6);
+            CHECK(std::abs(holdMap.sourceAtTimeline(62.5) - 50.0) < 1e-6);
+            CHECK(std::abs(holdMap.sourceAtTimeline(75.0) - 50.0) < 1e-6);
+            CHECK(std::abs(holdMap.sourceAtTimeline(100.0) - 75.0) < 1e-6);
+            CHECK(std::abs(holdMap.sourceAtTimeline(125.0) - 100.0) < 1e-6);
+
+            // D4 #3: Independent per-property MotionKey curves + legacy fallback
+            Transform trIndep;
+            MotionKey mk0;
+            mk0.frame = 0; mk0.scale = 1.0; mk0.x = 0.0; mk0.opacity = 0.0;
+            mk0.curve = "linear"; // legacy fallback
+            mk0.propCurves["scale"] = {"hold", "hold", {}, {}};
+            mk0.propCurves["opacity"] = {"easeIn", "easeIn", {}, {}};
+            MotionKey mk1;
+            mk1.frame = 100; mk1.scale = 2.0; mk1.x = 100.0; mk1.opacity = 1.0;
+            trIndep.keys = {mk0, mk1};
+            const auto midIndep = motionAt(trIndep, 50.0);
+            CHECK(std::abs(midIndep.scale - 1.0) < 1e-6);        // scale uses hold -> stays 1.0
+            CHECK(std::abs(midIndep.x - 50.0) < 1e-6);           // position falls back to linear -> 50.0
+            CHECK(midIndep.opacity > 0.05 && midIndep.opacity < 0.45); // opacity uses easeIn -> < 0.5 at mid
+
+            // Legacy MotionKey without propCurves still evaluates identically
+            Transform trLegacy;
+            MotionKey lk0; lk0.frame = 0; lk0.scale = 1.0; lk0.x = 0.0; lk0.easing = "smooth";
+            MotionKey lk1; lk1.frame = 100; lk1.scale = 2.0; lk1.x = 100.0;
+            trLegacy.keys = {lk0, lk1};
+            const auto midLegacy = motionAt(trLegacy, 50.0);
+            CHECK(std::abs(midLegacy.scale - 1.5) < 1e-6 && std::abs(midLegacy.x - 50.0) < 1e-6);
+
+            // D4 #4: Ripple markers & captions follow + undo/redo + locked track protection
+            const auto d4Dir = std::filesystem::temp_directory_path() / "montaduo_d4_test";
+            std::error_code d4Ec;
+            std::filesystem::remove_all(d4Dir, d4Ec);
+            {
+                auto st = project::ProjectStore::create(d4Dir, "d4-proj", "D4 Test", Rational{25, 1});
+                project::AssetVersionRecord asset;
+                asset.assetVersionId = "av1";
+                asset.alias = "av1.mp4";
+                asset.durationTicks = 250;
+                asset.timeBase = {1, 25};
+                asset.kind = project::MediaKind::Video;
+                asset.hasAudio = true;
+                st.upsertAsset(asset);
+                const auto seqId = st.sequenceIds().front();
+                EditBatch bInit{"d4-proj", seqId, st.currentRevision(), "d4-init", std::nullopt, {
+                    InsertClip{"V1", "c1", "av1", {0, 100}, {0, {1, 25}}, {100, {1, 25}}},
+                    InsertClip{"V1", "c2", "av1", {100, 200}, {0, {1, 25}}, {100, {1, 25}}},
+                    SetCaptions{{{10, 40, "early"}, {110, 150, "late"}}},
+                    SetMarker{120, "m-late"}
+                }};
+                auto rInit = st.commit(bInit);
+                CHECK(rInit.ok);
+
+                // Speed ramp ripple pushes c2, late caption, late marker by +25 (via 0% hold segment!)
+                EditBatch bHold{"d4-proj", seqId, rInit.newRevision, "d4-hold", std::nullopt, {
+                    SetSpeedCurve{"c1", validHold, "ripple"},
+                    SetTransform{"c1", trIndep}
+                }};
+                auto rHold = st.commit(bHold);
+                CHECK(rHold.ok);
+                auto sAfterHold = st.loadSequence(seqId);
+                CHECK(sAfterHold.markers.size() == 1 && sAfterHold.markers[0].frame == 145);
+                CHECK(sAfterHold.captions.size() == 2 && sAfterHold.captions[0].begin == 10 && sAfterHold.captions[1].begin == 135 && sAfterHold.captions[1].end == 175);
+                // Verify propCurves survived SQLite persistence
+                const auto* vc1 = findClip(sAfterHold, "c1");
+                CHECK(vc1 && vc1->transform.keys.size() == 2 && vc1->transform.keys[0].propCurves.count("scale") == 1);
+
+                // Undo must restore markers, captions, and clips identically
+                auto rUndo = st.undo(rHold.undoToken, "d4-undo");
+                CHECK(rUndo.ok);
+                auto sUndone = st.loadSequence(seqId);
+                CHECK(sUndone.markers.size() == 1 && sUndone.markers[0].frame == 120);
+                CHECK(sUndone.captions[1].begin == 110 && sUndone.captions[1].end == 150);
+
+                // Redo must re-apply identically
+                auto rRedo = st.redo(rHold.undoToken, "d4-redo");
+                CHECK(rRedo.ok);
+                auto sRedone = st.loadSequence(seqId);
+                CHECK(sRedone.markers[0].frame == 145 && sRedone.captions[1].begin == 135);
+
+                // RippleDeleteClip on c1 (duration 125) pulls late marker & caption left by -125
+                EditBatch bRipDel{"d4-proj", seqId, rRedo.newRevision, "d4-ripdel", std::nullopt, {
+                    RippleDeleteClip{"c1"}
+                }};
+                auto rRipDel = st.commit(bRipDel);
+                CHECK(rRipDel.ok);
+                auto sAfterDel = st.loadSequence(seqId);
+                CHECK(sAfterDel.markers[0].frame == 20);
+                CHECK(sAfterDel.captions[1].begin == 10 && sAfterDel.captions[1].end == 50);
+
+                // Undo RippleDeleteClip restores markers & captions
+                auto rUndoDel = st.undo(rRipDel.undoToken, "d4-undo-del");
+                CHECK(rUndoDel.ok);
+                auto sRestored = st.loadSequence(seqId);
+                CHECK(sRestored.markers[0].frame == 145 && sRestored.captions[1].begin == 135);
+            }
+            std::filesystem::remove_all(d4Dir, d4Ec);
+        }
+
         std::cout << "PASS: domain split fixture, collision, lock, ripple, 23.976, idempotent commit, reopen, music budget gate, add-track, unlink, alias undo\n";
         return 0;
     } catch (const std::exception& ex) {

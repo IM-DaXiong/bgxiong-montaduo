@@ -2274,7 +2274,8 @@ static nlohmann::json buildSpeedDraftJson(const montaduo::Clip& clip, const mont
                 {"preset", k.preset},
                 {"lastPreset", k.lastPreset.empty() ? "linear" : k.lastPreset},
                 {"outHandle", {{"du", k.outHandle.du}, {"dv", k.outHandle.dv}}},
-                {"inHandle", {{"du", k.inHandle.du}, {"dv", k.inHandle.dv}}}
+                {"inHandle", {{"du", k.inHandle.du}, {"dv", k.inHandle.dv}}},
+                {"holdFrames", k.holdFrames}
             });
         }
     }
@@ -2285,7 +2286,7 @@ static nlohmann::json buildSpeedDraftJson(const montaduo::Clip& clip, const mont
     for (int i = 0; i <= nSamples; ++i) {
         const double t = spanT * double(i) / double(nSamples);
         const double u = sm.sourceAtTimeline(t);
-        const double v = sm.speedAtSource(u);
+        const double v = sm.speedAtTimeline(t);
         samplesArr.push_back({{"t", t}, {"u", u}, {"v", v}});
     }
 
@@ -2302,7 +2303,7 @@ static nlohmann::json buildSpeedDraftJson(const montaduo::Clip& clip, const mont
         {"projectFps", seq.frameRate.toDouble()},
         {"sourceFps", sourceFps},
         {"durationMode", activeCurve ? activeCurve->durationMode : std::string{"ripple"}},
-        {"preservePitch", activeCurve ? activeCurve->preservePitch : false},
+        {"preservePitch", activeCurve ? activeCurve->preservePitch : true},
         {"hasSpeed", bool(activeCurve && !activeCurve->keys.empty())},
         {"keys", keysArr},
         {"samples", samplesArr}

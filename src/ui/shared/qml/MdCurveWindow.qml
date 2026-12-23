@@ -82,7 +82,10 @@ Window {
     }
 
     function setKeyPropValue(k, val) {
-        if (activeTab === "speed") k.speed = Math.max(0.01, Math.min(2.0, val))
+        if (activeTab === "speed") {
+            if (val <= 0.005 && Number(k.holdFrames || 0) > 0) k.speed = 0.0
+            else k.speed = Math.max(0.01, Math.min(2.0, val))
+        }
         else if (activeTab === "scale") k.scale = Math.max(0.01, Math.min(10.0, val))
         else if (activeTab === "position") k.x = val
         else if (activeTab === "rotation") k.rotationDeg = val
@@ -120,10 +123,11 @@ Window {
                 preset: k.preset || "linear",
                 lastPreset: k.lastPreset || "linear",
                 outHandle: { du: Number((k.outHandle && k.outHandle.du) || 0), dv: Number((k.outHandle && k.outHandle.dv) || 0) },
-                inHandle: { du: Number((k.inHandle && k.inHandle.du) || 0), dv: Number((k.inHandle && k.inHandle.dv) || 0) }
+                inHandle: { du: Number((k.inHandle && k.inHandle.du) || 0), dv: Number((k.inHandle && k.inHandle.dv) || 0) },
+                holdFrames: Number(k.holdFrames || 0)
             })),
             durationMode: draft.durationMode || "ripple",
-            preservePitch: false,
+            preservePitch: draft.preservePitch !== undefined ? Boolean(draft.preservePitch) : true,
             fixedDuration: Number(draft.currentDurationFrames || 0)
         }
     }
@@ -161,15 +165,20 @@ Window {
             const idx = Math.max(0, Math.min(keys.length - 2, selectedSegIdx))
             const a = keys[idx], b = keys[idx + 1]
             const du = Math.max(1, b.frame - a.frame)
-            a.curve = presetName
+            if (!a.propCurves) a.propCurves = ({})
+            if (!b.propCurves) b.propCurves = ({})
+            if (!a.propCurves[activeTab]) a.propCurves[activeTab] = ({ curve: "", lastPreset: "linear", outHandle: {du:0,dv:0}, inHandle: {du:0,dv:0} })
+            if (!b.propCurves[activeTab]) b.propCurves[activeTab] = ({ curve: "", lastPreset: "linear", outHandle: {du:0,dv:0}, inHandle: {du:0,dv:0} })
+            const pa = a.propCurves[activeTab], pb = b.propCurves[activeTab]
+            pa.curve = presetName
             if (presetName !== "custom") {
-                a.lastPreset = presetName
+                pa.lastPreset = presetName
                 const third = du / 3.0
-                if (presetName === "easeIn") { a.outHandle = {du: third, dv: 0}; b.inHandle = {du: 0, dv: 0} }
-                else if (presetName === "easeOut") { a.outHandle = {du: 0, dv: 0}; b.inHandle = {du: -third, dv: 0} }
-                else if (presetName === "easeInOut") { a.outHandle = {du: third, dv: 0}; b.inHandle = {du: -third, dv: 0} }
-                else if (presetName === "hold") { a.outHandle = {du: 0, dv: 0}; b.inHandle = {du: 0, dv: 0} }
-                else { a.outHandle = {du: third, dv: 1/3}; b.inHandle = {du: -third, dv: -1/3} }
+                if (presetName === "easeIn") { pa.outHandle = {du: third, dv: 0}; pb.inHandle = {du: 0, dv: 0} }
+                else if (presetName === "easeOut") { pa.outHandle = {du: 0, dv: 0}; pb.inHandle = {du: -third, dv: 0} }
+                else if (presetName === "easeInOut") { pa.outHandle = {du: third, dv: 0}; pb.inHandle = {du: -third, dv: 0} }
+                else if (presetName === "hold") { pa.outHandle = {du: 0, dv: 0}; pb.inHandle = {du: 0, dv: 0} }
+                else { pa.outHandle = {du: third, dv: 1/3}; pb.inHandle = {du: -third, dv: -1/3} }
             }
             commitVisual(obj, false)
         }
@@ -182,7 +191,8 @@ Window {
             const obj = JSON.parse(JSON.stringify(visualDraftObj))
             const keys = obj.keys || []
             if (selectedSegIdx < 0 || selectedSegIdx + 1 >= keys.length) return
-            const target = keys[selectedSegIdx].lastPreset || "linear"
+            const pc = keys[selectedSegIdx].propCurves && keys[selectedSegIdx].propCurves[activeTab]
+            const target = (pc && pc.lastPreset) || keys[selectedSegIdx].lastPreset || "linear"
             applyPreset(target)
         }
     }
@@ -191,7 +201,36 @@ Window {
         const curve = cloneSpeedCurve()
         curve.durationMode = mode
         if (curve.keys.length === 0) {
-            curve.keys.push({ source: draft.sourceStartFrame || 0, speed: 1.0, preset: "linear", lastPreset: "linear", outHandle: {du:0,dv:0}, inHandle: {du:0,dv:0} })
+            curve.keys.push({ source: draft.sourceStartFrame || 0, speed: 1.0, preset: "linear", lastPreset: "linear", outHandle: {du:0,dv:0}, inHandle: {du:0,dv:0}, holdFrames: 0 })
+        }
+        commitSpeed(curve, false)
+    }
+
+    function togglePreservePitch() {
+        const curve = cloneSpeedCurve()
+        curve.preservePitch = !curve.preservePitch
+        if (curve.keys.length === 0) {
+            curve.keys.push({ source: draft.sourceStartFrame || 0, speed: 1.0, preset: "linear", lastPreset: "linear", outHandle: {du:0,dv:0}, inHandle: {du:0,dv:0}, holdFrames: 0 })
+        }
+        commitSpeed(curve, false)
+    }
+
+    function insertHoldSegment(holdSec) {
+        const curve = cloneSpeedCurve()
+        const fps = Math.max(1, Math.round(draft.projectFps || 25))
+        const holdFrames = Math.max(1, Math.round((holdSec || 1.0) * fps))
+        const u0 = Number(draft.sourceStartFrame || 0)
+        const u1 = Number(draft.sourceEndFrame || (u0 + fps))
+        const relT = Math.max(0, Math.min(draft.currentDurationFrames || fps, backend.playhead - (draft.timelineBegin || 0)))
+        let uAt = backend.speedTimelineToSource(draft.clipId, relT)
+        if (uAt < u0 || uAt > u1) uAt = 0.5 * (u0 + u1)
+        const existing = curve.keys.find(k => Math.abs(k.source - uAt) < 0.5)
+        if (existing) {
+            existing.speed = 0.0
+            existing.holdFrames = holdFrames
+        } else {
+            curve.keys.push({ source: uAt, speed: 0.0, preset: "linear", lastPreset: "linear", outHandle: {du:0,dv:0}, inHandle: {du:0,dv:0}, holdFrames: holdFrames })
+            curve.keys.sort((a, b) => a.source - b.source)
         }
         commitSpeed(curve, false)
     }
@@ -215,6 +254,8 @@ Window {
         if (selectedSegIdx < 0 || selectedSegIdx >= keys.length) return "linear"
         if (activeTab === "speed") return keys[selectedSegIdx].preset || "linear"
         const k = keys[selectedSegIdx]
+        const pc = k.propCurves && k.propCurves[activeTab]
+        if (pc && pc.curve && pc.curve.length > 0) return pc.curve
         if (k.curve && k.curve.length > 0) return k.curve
         return k.easing === "smooth" ? "easeInOut" : (k.easing || "linear")
     }
@@ -799,9 +840,24 @@ Window {
                 implicitHeight: 26
                 onClicked: win.setDurationMode("keep")
             }
+            MdButton {
+                objectName: "preservePitchBtn"
+                text: (draft.preservePitch !== false ? "✓ 保持音调" : "保持音调（关）")
+                primary: draft.preservePitch !== false
+                pixelSize: 11
+                implicitHeight: 26
+                onClicked: win.togglePreservePitch()
+            }
+            MdButton {
+                objectName: "insertHoldBtn"
+                text: "插入定格(1秒)"
+                pixelSize: 11
+                implicitHeight: 26
+                onClicked: win.insertHoldSegment(1.0)
+            }
             Item { Layout.fillWidth: true }
             Text {
-                text: "修改立即生效 · 无确定按钮 · 音频暂不保持音调"
+                text: "修改立即生效 · 无确定按钮 · " + (draft.preservePitch !== false ? "音频保持音调" : "音频随速变调")
                 color: "#4ade80"
                 font.pixelSize: 11
             }

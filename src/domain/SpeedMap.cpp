@@ -14,29 +14,50 @@ bool isSegmentConstant(const SpeedCurve& curve, size_t i) {
     return false;
 }
 
-double evalSegmentSpeed(const SpeedKey& a, const SpeedKey& b, double u) {
-    if (u <= a.source) return std::clamp(a.speed, kMinAllowedSpeed, kMaxAllowedSpeed);
-    if (u >= b.source) return std::clamp(b.speed, kMinAllowedSpeed, kMaxAllowedSpeed);
-    if (a.preset == "hold") return std::clamp(a.speed, kMinAllowedSpeed, kMaxAllowedSpeed);
+double effectivePositiveSpeed(const SpeedCurve& curve, size_t idx) {
+    if (curve.keys[idx].speed >= kMinAllowedSpeed) {
+        return std::clamp(curve.keys[idx].speed, kMinAllowedSpeed, kMaxAllowedSpeed);
+    }
+    for (size_t i = idx; i > 0; --i) {
+        if (curve.keys[i - 1].speed >= kMinAllowedSpeed) {
+            return std::clamp(curve.keys[i - 1].speed, kMinAllowedSpeed, kMaxAllowedSpeed);
+        }
+    }
+    for (size_t i = idx + 1; i < curve.keys.size(); ++i) {
+        if (curve.keys[i].speed >= kMinAllowedSpeed) {
+            return std::clamp(curve.keys[i].speed, kMinAllowedSpeed, kMaxAllowedSpeed);
+        }
+    }
+    return 1.0;
+}
+
+double evalSegmentSpeed(const SpeedCurve& curve, size_t idx, double u) {
+    const auto& a = curve.keys[idx];
+    const auto& b = curve.keys[idx + 1];
+    const double va = effectivePositiveSpeed(curve, idx);
+    const double vb = effectivePositiveSpeed(curve, idx + 1);
+    if (u <= a.source) return va;
+    if (u >= b.source) return vb;
+    if (a.preset == "hold") return va;
 
     const double du = b.source - a.source;
-    const double dv = b.speed - a.speed;
-    if (a.preset == "linear") {
+    const double dv = vb - va;
+    if (a.preset == "linear" || std::abs(dv) < 1e-12) {
         const double frac = (u - a.source) / du;
-        return std::clamp(a.speed + dv * frac, kMinAllowedSpeed, kMaxAllowedSpeed);
+        return std::clamp(va + dv * frac, kMinAllowedSpeed, kMaxAllowedSpeed);
     }
 
     BezierHandle outH = a.outHandle;
     BezierHandle inH = b.inHandle;
-    if (a.preset != "custom") {
-        computePresetHandles(du, dv, a.preset, outH, inH);
+    if (a.preset != "custom" || a.speed < kMinAllowedSpeed || b.speed < kMinAllowedSpeed) {
+        computePresetHandles(du, dv, a.preset == "custom" ? "linear" : a.preset, outH, inH);
     }
     const double x1 = a.source + std::clamp(outH.du, 0.0, du);
-    const double y1 = a.speed + outH.dv;
+    const double y1 = va + outH.dv;
     const double x2 = b.source + std::clamp(inH.du, -du, 0.0);
-    const double y2 = b.speed + inH.dv;
+    const double y2 = vb + inH.dv;
 
-    const auto res = evalCubicBezierAtX(a.source, a.speed, x1, y1, x2, y2, b.source, b.speed, u);
+    const auto res = evalCubicBezierAtX(a.source, va, x1, y1, x2, y2, b.source, vb, u);
     return std::clamp(res.y, kMinAllowedSpeed, kMaxAllowedSpeed);
 }
 
@@ -51,16 +72,23 @@ SpeedValidation validateSpeedCurve(const SpeedCurve& curve) {
     }
     for (size_t i = 0; i < curve.keys.size(); ++i) {
         const auto& k = curve.keys[i];
-        if (!std::isfinite(k.source) || !std::isfinite(k.speed)) {
-            return {false, "INVALID_SPEED_KEY", "Speed key source and speed must be finite numbers"};
+        if (!std::isfinite(k.source) || !std::isfinite(k.speed) || !std::isfinite(k.holdFrames)) {
+            return {false, "INVALID_SPEED_KEY", "Speed key source, speed, and holdFrames must be finite numbers"};
         }
-        if (k.speed <= 0.0) {
-            return {false, "ZERO_SPEED_UNSUPPORTED",
-                    "当前阶段暂不支持 0% 定格速度，请将速度保持在 1% 至 200% 之间"};
+        if (k.holdFrames < 0.0 || k.holdFrames > 36000.0) {
+            return {false, "INVALID_HOLD_DURATION", "定格时长 holdFrames 必须在 0 至 36000 帧之间"};
         }
-        if (k.speed < kMinAllowedSpeed || k.speed > kMaxAllowedSpeed) {
+        if (k.speed < 0.0) {
+            return {false, "SPEED_OUT_OF_RANGE", "不支持负速度，请使用 0%（需指定定格时长）或 1% 至 200%"};
+        }
+        if (k.speed == 0.0) {
+            if (k.holdFrames <= 0.0) {
+                return {false, "ZERO_SPEED_UNSUPPORTED",
+                        "0% 定格段必须指定大于 0 的定格时长（holdFrames）"};
+            }
+        } else if (k.speed < kMinAllowedSpeed || k.speed > kMaxAllowedSpeed) {
             return {false, "SPEED_OUT_OF_RANGE",
-                    "速度必须在 1% 至 200%（0.01 至 2.0）之间"};
+                    "速度必须在 1% 至 200%（0.01 至 2.0）之间，或 0% 配合 holdFrames > 0"};
         }
         if (!isValidCurvePreset(k.preset)) {
             return {false, "INVALID_CURVE_PRESET", "Unknown curve preset: " + k.preset};
@@ -82,15 +110,15 @@ SpeedValidation validateSpeedCurve(const SpeedCurve& curve) {
 double evalSpeedCurveAtSource(const SpeedCurve& curve, double u) {
     if (curve.keys.empty()) return 1.0;
     if (u <= curve.keys.front().source) {
-        return std::clamp(curve.keys.front().speed, kMinAllowedSpeed, kMaxAllowedSpeed);
+        return effectivePositiveSpeed(curve, 0);
     }
     if (u >= curve.keys.back().source) {
-        return std::clamp(curve.keys.back().speed, kMinAllowedSpeed, kMaxAllowedSpeed);
+        return effectivePositiveSpeed(curve, curve.keys.size() - 1);
     }
     auto it = std::upper_bound(curve.keys.begin(), curve.keys.end(), u,
                                [](double val, const SpeedKey& k) { return val < k.source; });
     const size_t idx = static_cast<size_t>(std::distance(curve.keys.begin(), it)) - 1;
-    return evalSegmentSpeed(curve.keys[idx], curve.keys[idx + 1], u);
+    return evalSegmentSpeed(curve, idx, u);
 }
 
 std::pair<SpeedCurve, SpeedCurve> splitSpeedCurveAtSource(const SpeedCurve& curve, double uSplit) {
@@ -282,8 +310,16 @@ void SpeedMap::appendInterval(double a, double b, double& accumT) {
 
 void SpeedMap::buildTable(double maxU) {
     samples_.clear();
+    holds_.clear();
     samples_.push_back({sourceStart_, 0.0});
-    if (maxU <= sourceStart_) return;
+    if (maxU < sourceStart_) return;
+
+    auto holdFramesAt = [&](double u) -> double {
+        for (const auto& k : curve_.keys) {
+            if (std::abs(k.source - u) <= 1e-9 && k.holdFrames > 0.0) return k.holdFrames;
+        }
+        return 0.0;
+    };
 
     std::vector<double> breaks;
     breaks.push_back(sourceStart_);
@@ -292,17 +328,40 @@ void SpeedMap::buildTable(double maxU) {
             breaks.push_back(k.source);
         }
     }
-    breaks.push_back(maxU);
+    if (maxU > sourceStart_ + 1e-12) breaks.push_back(maxU);
 
     double accumT = 0.0;
+    if (const double h0 = holdFramesAt(sourceStart_); h0 > 0.0) {
+        holds_.push_back({accumT, accumT + h0, sourceStart_});
+        accumT += h0;
+        samples_.push_back({sourceStart_, accumT});
+    }
     for (size_t i = 0; i + 1 < breaks.size(); ++i) {
         appendInterval(breaks[i], breaks[i + 1], accumT);
+        if (const double hk = holdFramesAt(breaks[i + 1]); hk > 0.0) {
+            holds_.push_back({accumT, accumT + hk, breaks[i + 1]});
+            accumT += hk;
+            samples_.push_back({breaks[i + 1], accumT});
+        }
     }
 }
 
 double SpeedMap::speedAtSource(double u) const {
     if (identity_) return 1.0;
     return evalSpeedCurveAtSource(curve_, u);
+}
+
+bool SpeedMap::isHoldAtTimeline(double t) const {
+    for (const auto& h : holds_) {
+        if (t >= h.tBegin - 1e-9 && t < h.tEnd - 1e-9) return true;
+    }
+    return false;
+}
+
+double SpeedMap::speedAtTimeline(double t) const {
+    if (identity_) return 1.0;
+    if (isHoldAtTimeline(t)) return 0.0;
+    return evalSpeedCurveAtSource(curve_, sourceAtTimeline(t));
 }
 
 double SpeedMap::timelineAtSource(double u) const {

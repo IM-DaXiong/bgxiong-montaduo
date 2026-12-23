@@ -1,4 +1,7 @@
 #include "Engine.h"
+extern "C" {
+#include <libavcodec/avcodec.h>
+}
 #include "domain/SpeedMap.h"
 #include <mutex>
 #include "common/PathUtf8.h"
@@ -320,6 +323,7 @@ struct SpeedWarpState {
     int64_t duration{1};
     bool hasVideo{true};
     bool hasAudio{false};
+    bool preservePitch{true};
     double fps{25.0};
     double videoFps{25.0};
     mlt_position videoMaxFrame{-1};
@@ -341,6 +345,32 @@ struct SpeedWarpState {
         std::vector<float> pcm;
     };
     std::vector<std::shared_ptr<AudioChunk>> audioCache;
+    // WSOLA pitch-preserving overlap-add state (D1)
+    int wsolaRate{0};
+    int wsolaCh{0};
+    int64_t wsolaNextPos{-1};
+    int64_t wsolaRingStart{0};
+    int64_t wsolaNextGrainOut{0};
+    bool wsolaHasPrev{false};
+    double wsolaPrevAnalysis{0.0};
+    std::vector<float> wsolaRing;
+    std::vector<float> wsolaHann;
+    void resetWsola(int64_t startSample, int ch, int rate) {
+        constexpr int kWin = 2048;
+        wsolaRate = rate;
+        wsolaCh = ch;
+        wsolaRingStart = startSample;
+        wsolaNextGrainOut = startSample;
+        wsolaHasPrev = false;
+        wsolaPrevAnalysis = 0.0;
+        wsolaRing.clear();
+        if (wsolaHann.size() != kWin) {
+            wsolaHann.resize(kWin);
+            for (int k = 0; k < kWin; ++k) {
+                wsolaHann[k] = 0.5f * (1.0f - std::cos(2.0f * 3.14159265358979323846f * float(k) / float(kWin)));
+            }
+        }
+    }
     ~SpeedWarpState() {
         if (videoInner && videoInner != audioInner) mlt_producer_close(videoInner);
         if (audioInner) mlt_producer_close(audioInner);
@@ -444,18 +474,21 @@ int speedWarpGetAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int
                 }
                 mlt_frame_close(innerFrame);
             }
-            if (st->audioCache.size() >= 16) st->audioCache.erase(st->audioCache.begin());
+            if (st->audioCache.size() >= 48) st->audioCache.erase(st->audioCache.begin());
             st->audioCache.push_back(chunk);
             return chunk;
         };
 
-        for (int i = 0; i < outSamples; ++i) {
-            const double t = static_cast<double>(pos) + static_cast<double>(i) / static_cast<double>(outSamples);
-            const double u = std::max(0.0, st->map.sourceAtTimeline(t));
+        const double samplesPerFrame = static_cast<double>(outRate) / std::max(1.0, st->fps);
+        auto readSrcAtFrame = [&](double uFrame, float* dstCh) {
+            const double u = std::max(0.0, uFrame);
             const auto sf = static_cast<mlt_position>(std::floor(u));
             const double frac = u - std::floor(u);
             auto ch0 = getChunk(sf);
-            if (!ch0 || ch0->samples <= 0 || ch0->channels <= 0) continue;
+            if (!ch0 || ch0->samples <= 0 || ch0->channels <= 0) {
+                for (int c = 0; c < outCh; ++c) dstCh[c] = 0.0f;
+                return;
+            }
             const double posIn = frac * static_cast<double>(ch0->samples);
             const int idx0 = std::clamp(static_cast<int>(std::floor(posIn)), 0, ch0->samples - 1);
             const double alpha = posIn - static_cast<double>(idx0);
@@ -473,8 +506,128 @@ int speedWarpGetAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int
                     const int sc1 = std::min(c, ch1->channels - 1);
                     v1 = ch1->pcm[static_cast<size_t>(idx1) * ch1->channels + sc1];
                 }
-                outBuf[static_cast<size_t>(i) * outCh + c] = static_cast<float>(v0 + (v1 - v0) * alpha);
+                dstCh[c] = static_cast<float>(v0 + (v1 - v0) * alpha);
             }
+        };
+        auto readSrcMonoAtSample = [&](double srcSample) -> float {
+            float tmp[8] = {};
+            readSrcAtFrame(srcSample / samplesPerFrame, tmp);
+            float sum = 0.0f;
+            const int nch = std::min(outCh, 8);
+            for (int c = 0; c < nch; ++c) sum += tmp[c];
+            return nch > 0 ? sum / static_cast<float>(nch) : 0.0f;
+        };
+
+        if (!st->preservePitch) {
+            float tmpCh[8] = {};
+            for (int i = 0; i < outSamples; ++i) {
+                const double t = static_cast<double>(pos) + static_cast<double>(i) / static_cast<double>(outSamples);
+                if (st->map.isHoldAtTimeline(t)) continue;
+                const double u = std::max(0.0, st->map.sourceAtTimeline(t));
+                readSrcAtFrame(u, tmpCh);
+                for (int c = 0; c < outCh; ++c) {
+                    outBuf[static_cast<size_t>(i) * outCh + c] = tmpCh[std::min(c, 7)];
+                }
+            }
+        } else {
+            // Pure C++ WSOLA overlap-add pitch-preserving time-stretcher (D1)
+            constexpr int kWin = 2048;
+            constexpr int kHop = kWin / 2;
+            constexpr int kSearch = 480;
+            constexpr int kCorrLen = 512;
+            const int64_t frameStartSample = static_cast<int64_t>(std::llround(static_cast<double>(pos) * samplesPerFrame));
+            const int64_t frameEndSample = frameStartSample + outSamples;
+            if (st->wsolaNextPos != pos || st->wsolaRate != outRate || st->wsolaCh != outCh ||
+                frameStartSample < st->wsolaRingStart) {
+                st->resetWsola(frameStartSample, outCh, outRate);
+            }
+            st->wsolaNextPos = pos + 1;
+
+            std::vector<float> refMono(kCorrLen / 2);
+            float tmpCh[8] = {};
+            while (st->wsolaNextGrainOut < frameEndSample) {
+                const int64_t gOut = st->wsolaNextGrainOut;
+                const double tGrain = static_cast<double>(gOut) / samplesPerFrame;
+                const double tMid = static_cast<double>(gOut + kHop) / samplesPerFrame;
+                const int64_t neededEnd = gOut + kWin;
+                const size_t neededSize = static_cast<size_t>(std::max<int64_t>(0, neededEnd - st->wsolaRingStart)) * static_cast<size_t>(outCh);
+                if (st->wsolaRing.size() < neededSize) st->wsolaRing.resize(neededSize, 0.0f);
+
+                if (st->map.isHoldAtTimeline(tGrain) && st->map.isHoldAtTimeline(tMid)) {
+                    st->wsolaHasPrev = false;
+                } else {
+                    const double sTarget = st->map.sourceAtTimeline(tGrain) * samplesPerFrame;
+                    const double spd = st->map.speedAtTimeline(tGrain);
+                    double sAnalysis = sTarget;
+                    if (st->wsolaHasPrev && std::abs(spd - 1.0) > 1e-4) {
+                        const double sNat = st->wsolaPrevAnalysis + static_cast<double>(kHop);
+                        double refEnergy = 1e-9;
+                        for (int k = 0; k < kCorrLen / 2; ++k) {
+                            const float rv = readSrcMonoAtSample(sNat + static_cast<double>(k * 2));
+                            refMono[k] = rv;
+                            refEnergy += static_cast<double>(rv) * static_cast<double>(rv);
+                        }
+                        int bestDelta = 0;
+                        double bestScore = -1e30;
+                        auto evalDelta = [&](int d) -> double {
+                            const double cand = sTarget + static_cast<double>(d);
+                            if (cand < 0.0) return -1e30;
+                            double dot = 0.0, candE = 1e-9;
+                            for (int k = 0; k < kCorrLen / 2; ++k) {
+                                const float cv = readSrcMonoAtSample(cand + static_cast<double>(k * 2));
+                                dot += static_cast<double>(refMono[k]) * static_cast<double>(cv);
+                                candE += static_cast<double>(cv) * static_cast<double>(cv);
+                            }
+                            return dot / std::sqrt(refEnergy * candE);
+                        };
+                        for (int d = -kSearch; d <= kSearch; d += 4) {
+                            const double sc = evalDelta(d);
+                            if (sc > bestScore) { bestScore = sc; bestDelta = d; }
+                        }
+                        const int coarseBest = bestDelta;
+                        for (int d = std::max(-kSearch, coarseBest - 3); d <= std::min(kSearch, coarseBest + 3); ++d) {
+                            const double sc = evalDelta(d);
+                            if (sc > bestScore) { bestScore = sc; bestDelta = d; }
+                        }
+                        sAnalysis = std::max(0.0, sTarget + static_cast<double>(bestDelta));
+                    }
+                    const size_t baseOff = static_cast<size_t>(gOut - st->wsolaRingStart);
+                    const bool firstGrain = !st->wsolaHasPrev;
+                    for (int k = 0; k < kWin; ++k) {
+                        const double tSample = static_cast<double>(gOut + k) / samplesPerFrame;
+                        if (st->map.isHoldAtTimeline(tSample)) continue;
+                        const float w = (firstGrain && k < kHop) ? 1.0f : st->wsolaHann[k];
+                        readSrcAtFrame((sAnalysis + static_cast<double>(k)) / samplesPerFrame, tmpCh);
+                        const size_t dst = (baseOff + static_cast<size_t>(k)) * static_cast<size_t>(outCh);
+                        for (int c = 0; c < outCh; ++c) {
+                            st->wsolaRing[dst + static_cast<size_t>(c)] += tmpCh[std::min(c, 7)] * w;
+                        }
+                    }
+                    st->wsolaPrevAnalysis = sAnalysis;
+                    st->wsolaHasPrev = true;
+                }
+                st->wsolaNextGrainOut += kHop;
+            }
+
+            const size_t readOff = static_cast<size_t>(frameStartSample - st->wsolaRingStart);
+            for (int i = 0; i < outSamples; ++i) {
+                const double t = static_cast<double>(pos) + static_cast<double>(i) / static_cast<double>(outSamples);
+                if (st->map.isHoldAtTimeline(t)) continue;
+                const size_t src = (readOff + static_cast<size_t>(i)) * static_cast<size_t>(outCh);
+                if (src + static_cast<size_t>(outCh) <= st->wsolaRing.size()) {
+                    for (int c = 0; c < outCh; ++c) {
+                        outBuf[static_cast<size_t>(i) * outCh + c] = std::clamp(st->wsolaRing[src + static_cast<size_t>(c)], -1.0f, 1.0f);
+                    }
+                }
+            }
+            const size_t consumeSamples = readOff + static_cast<size_t>(outSamples);
+            const size_t consumeFloats = consumeSamples * static_cast<size_t>(outCh);
+            if (consumeFloats >= st->wsolaRing.size()) {
+                st->wsolaRing.clear();
+            } else if (consumeFloats > 0) {
+                st->wsolaRing.erase(st->wsolaRing.begin(), st->wsolaRing.begin() + static_cast<ptrdiff_t>(consumeFloats));
+            }
+            st->wsolaRingStart = frameEndSample;
         }
     }
 
@@ -488,7 +641,7 @@ int speedWarpGetAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int
 
 mlt_producer speedWarpProducer(mlt_profile profile, mlt_producer videoInner, mlt_producer audioInner,
                                mlt_profile videoProfile, double videoFps, const SpeedMap& map,
-                               int64_t duration, bool hasVideo, bool hasAudio, double fps) {
+                               int64_t duration, bool hasVideo, bool hasAudio, double fps, bool preservePitch = true) {
     auto* producer = mlt_producer_new(profile);
     if (!producer) {
         if (videoInner && videoInner != audioInner) mlt_producer_close(videoInner);
@@ -504,6 +657,7 @@ mlt_producer speedWarpProducer(mlt_profile profile, mlt_producer videoInner, mlt
     st->duration = std::max<int64_t>(1, duration);
     st->hasVideo = hasVideo;
     st->hasAudio = hasAudio;
+    st->preservePitch = preservePitch;
     st->fps = (fps > 0.0) ? fps : 25.0;
     st->videoFps = (videoFps > 0.0) ? videoFps : st->fps;
     if (videoInner) {
@@ -773,7 +927,10 @@ Engine::Engine(std::filesystem::path mltPrefix)
 }
 
 void Engine::applyHwAccelEnvironment() {
-    if (hwAccel_.empty()) return;
+    if (hwAccel_.empty()) {
+        setEnvVar("MLT_AVFORMAT_HWACCEL", "");
+        return;
+    }
     setEnvVar("MLT_AVFORMAT_HWACCEL", hwAccel_);
     if (!std::getenv("MLT_AVFORMAT_HWACCEL_DEVICE")) setEnvVar("MLT_AVFORMAT_HWACCEL_DEVICE", "0");
     // Do not set MLT_AVFORMAT_HWACCEL_PPS; a threshold would disable hwaccel when PPS exceeds it.
@@ -1254,7 +1411,8 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                     prod = nullptr;
                 }
                 prod = speedWarpProducer(profile, videoInner, audioInner, videoProfile, videoFps,
-                                         *clipSpeedMap, clip.timeline.duration(), hasVid, hasAud, sequence.frameRate.toDouble());
+                                         *clipSpeedMap, clip.timeline.duration(), hasVid, hasAud, sequence.frameRate.toDouble(),
+                                         clip.speed ? clip.speed->preservePitch : true);
                 if (!prod) {
                     ++failed;
                     log << " warp-fail:" << clip.clipId;
@@ -1612,135 +1770,191 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
         report.frameCount=ext==".png"?1:int(endFrame-beginFrame);
         return report;
     }
-    mlt_consumer consumer = mlt_factory_consumer(profile, "avformat", nullptr);
-    if (!consumer) {
-        report.notes = "avformat consumer unavailable";
-        return report;
-    }
     const auto target = posixPath(staged.path);
-    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "target", target.c_str());
-    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vcodec", "libx264");
-    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "acodec", "aac");
-    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer),"mlt_audio_format","f32le");
-    mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer),"sample_fmt","fltp");
     const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
     const int renderThreads = std::clamp(hwThreads > 0 ? hwThreads / 2 : 2, 2, 4);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "real_time", 0);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "threads", renderThreads);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "terminate_on_pause", 1);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "width", profile->width);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "height", profile->height);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "frequency", hz);
-    mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "channels", ch);
-    if (settings.kbps>0) {
-        auto kb=std::to_string(settings.kbps)+"k";
-        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer),"vb",kb.c_str());
+    std::vector<std::string> rawCandidates;
+    if (settings.hwAccel == "auto") {
+        rawCandidates = {"h264_nvenc", "h264_qsv", "h264_mf", "libx264"};
+    } else if (settings.hwAccel == "nvenc") {
+        rawCandidates = {"h264_nvenc", "libx264"};
+    } else if (settings.hwAccel == "qsv") {
+        rawCandidates = {"h264_qsv", "libx264"};
+    } else if (settings.hwAccel == "mf") {
+        rawCandidates = {"h264_mf", "libx264"};
+    } else {
+        rawCandidates = {"libx264"};
     }
-    auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
-    // A cut has a zero-based consumer clock. Applying the source offset a
-    // second time at the consumer discards the leading frames.
-    auto cut=mlt_producer_cut(producer,mlt_position(beginFrame),mlt_position(endFrame-1));
-    if (!cut) {mlt_consumer_close(consumer);report.notes="cannot prepare range";return report;}
-    struct CutGuard {mlt_producer p;~CutGuard(){mlt_producer_close(p);}} cutGuard{cut};
-    producer=cut;
-    auto padding=mlt_filter_new();
-    if (!padding) {mlt_consumer_close(consumer);report.notes="AAC padding unavailable";return report;}
-    mlt_properties_set_int(MLT_FILTER_PROPERTIES(padding),"remaining",int(endFrame-beginFrame));
-    padding->process=[](mlt_filter filter,mlt_frame frame) {
-        mlt_frame_push_audio(frame,filter);
-        mlt_frame_push_audio(frame,reinterpret_cast<void*>(padAacTail));
-        return frame;
-    };
-    if (mlt_producer_attach(producer,padding)) {
-        mlt_filter_close(padding);
-        mlt_consumer_close(consumer);
-        report.notes="cannot attach AAC padding";
-        return report;
-    }
-    struct PaddingGuard {
-        mlt_producer producer;
-        mlt_filter filter;
-        ~PaddingGuard() { mlt_producer_detach(producer,filter); mlt_filter_close(filter); }
-    } paddingGuard{producer,padding};
-    mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "eof", "pause");
-    mlt_producer_seek(producer,0);
-    mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer),"in",0);
-    mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer),"out",mlt_position(endFrame-beginFrame-1));
-    if (mlt_consumer_connect(consumer, MLT_PRODUCER_SERVICE(producer)) || mlt_consumer_start(consumer)) {
-        mlt_consumer_close(consumer);
-        report.notes = "cannot start encoder";
-        return report;
-    }
-    const auto startClock = std::chrono::steady_clock::now();
-    const auto exportDeadline = startClock
-        + std::chrono::seconds(static_cast<long long>(std::max<int64_t>(300, (endFrame - beginFrame) * 10 / std::max(1, fps) + 180)));
-    auto lastProgressClock = startClock;
-    mlt_position lastPos = -1;
-    bool timedOut = false;
-    bool stalled = false;
-    while (!mlt_consumer_is_stopped(consumer)) {
-        const auto pos = mlt_consumer_position(consumer);
-        notify(pos);
-        const auto now = std::chrono::steady_clock::now();
-        if (pos != lastPos) {
-            lastPos = pos;
-            lastProgressClock = now;
+    std::vector<std::string> codecCandidates;
+    for (const auto& c : rawCandidates) {
+        if (c == "libx264" || avcodec_find_encoder_by_name(c.c_str()) != nullptr) {
+            codecCandidates.push_back(c);
         }
-        if (now - lastProgressClock > std::chrono::seconds(120)) {
+    }
+    if (codecCandidates.empty()) codecCandidates.push_back("libx264");
+    auto* baseProducer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
+    std::string usedCodec;
+    std::string lastFailure;
+    for (size_t ci = 0; ci < codecCandidates.size(); ++ci) {
+        const std::string& vcodec = codecCandidates[ci];
+        const bool isLast = (ci + 1 == codecCandidates.size());
+        std::error_code rmEc;
+        std::filesystem::remove(staged.path, rmEc);
+        mlt_consumer consumer = mlt_factory_consumer(profile, "avformat", nullptr);
+        if (!consumer) {
+            lastFailure = "avformat consumer unavailable";
+            if (isLast) { report.notes = lastFailure; return report; }
+            continue;
+        }
+        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "target", target.c_str());
+        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vcodec", vcodec.c_str());
+        if (vcodec == "h264_nvenc") {
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "preset", "p4");
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "bf", "0");
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "pix_fmt", "yuv420p");
+        } else if (vcodec == "h264_qsv") {
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "pix_fmt", "nv12");
+        } else if (vcodec == "h264_mf") {
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "hw_encoding", "1");
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "pix_fmt", "nv12");
+        }
+        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "acodec", "aac");
+        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "mlt_audio_format", "f32le");
+        mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "sample_fmt", "fltp");
+        mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "real_time", 0);
+        mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "threads", renderThreads);
+        mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "terminate_on_pause", 1);
+        mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "width", profile->width);
+        mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "height", profile->height);
+        mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "frequency", hz);
+        mlt_properties_set_int(MLT_CONSUMER_PROPERTIES(consumer), "channels", ch);
+        if (settings.kbps > 0) {
+            auto kb = std::to_string(settings.kbps) + "k";
+            mlt_properties_set(MLT_CONSUMER_PROPERTIES(consumer), "vb", kb.c_str());
+        }
+        // A cut has a zero-based consumer clock. Applying the source offset a
+        // second time at the consumer discards the leading frames.
+        auto cut = mlt_producer_cut(baseProducer, mlt_position(beginFrame), mlt_position(endFrame - 1));
+        if (!cut) { mlt_consumer_close(consumer); report.notes = "cannot prepare range"; return report; }
+        struct CutGuard { mlt_producer p; ~CutGuard() { mlt_producer_close(p); } } cutGuard{cut};
+        auto* producer = cut;
+        auto padding = mlt_filter_new();
+        if (!padding) { mlt_consumer_close(consumer); report.notes = "AAC padding unavailable"; return report; }
+        mlt_properties_set_int(MLT_FILTER_PROPERTIES(padding), "remaining", int(endFrame - beginFrame));
+        padding->process = [](mlt_filter filter, mlt_frame frame) {
+            mlt_frame_push_audio(frame, filter);
+            mlt_frame_push_audio(frame, reinterpret_cast<void*>(padAacTail));
+            return frame;
+        };
+        if (mlt_producer_attach(producer, padding)) {
+            mlt_filter_close(padding);
+            mlt_consumer_close(consumer);
+            report.notes = "cannot attach AAC padding";
+            return report;
+        }
+        struct PaddingGuard {
+            mlt_producer producer;
+            mlt_filter filter;
+            ~PaddingGuard() { mlt_producer_detach(producer, filter); mlt_filter_close(filter); }
+        } paddingGuard{producer, padding};
+        mlt_properties_set(MLT_PRODUCER_PROPERTIES(producer), "eof", "pause");
+        mlt_producer_seek(producer, 0);
+        mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer), "in", 0);
+        mlt_properties_set_position(MLT_CONSUMER_PROPERTIES(consumer), "out", mlt_position(endFrame - beginFrame - 1));
+        if (mlt_consumer_connect(consumer, MLT_PRODUCER_SERVICE(producer)) || mlt_consumer_start(consumer)) {
+            mlt_consumer_close(consumer);
+            lastFailure = "cannot start encoder (" + vcodec + ")";
+            if (isLast) { report.notes = lastFailure; return report; }
+            continue;
+        }
+        const auto startClock = std::chrono::steady_clock::now();
+        const auto exportDeadline = startClock
+            + std::chrono::seconds(static_cast<long long>(std::max<int64_t>(300, (endFrame - beginFrame) * 10 / std::max(1, fps) + 180)));
+        auto lastProgressClock = startClock;
+        mlt_position lastPos = -1;
+        bool timedOut = false;
+        bool stalled = false;
+        try {
+            while (!mlt_consumer_is_stopped(consumer)) {
+                const auto pos = mlt_consumer_position(consumer);
+                notify(pos);
+                const auto now = std::chrono::steady_clock::now();
+                if (pos != lastPos) {
+                    lastPos = pos;
+                    lastProgressClock = now;
+                }
+                if (now - lastProgressClock > std::chrono::seconds(120)) {
+                    mlt_consumer_stop(consumer);
+                    stalled = true;
+                    break;
+                }
+                if (now > exportDeadline) {
+                    mlt_consumer_stop(consumer);
+                    timedOut = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        } catch (...) {
             mlt_consumer_stop(consumer);
-            stalled = true;
-            break;
+            mlt_consumer_close(consumer);
+            throw;
         }
-        if (now > exportDeadline) {
-            mlt_consumer_stop(consumer);
-            timedOut = true;
-            break;
+        mlt_consumer_close(consumer);
+        if (stalled) {
+            report.notes = "export stalled with no frame progress for 120s";
+            return report;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (timedOut) {
+            report.notes = "export exceeded maximum wall-clock deadline";
+            return report;
+        }
+        std::error_code szEc;
+        if (std::filesystem::file_size(staged.path, szEc) < 1024 || szEc) {
+            lastFailure = "MLT did not write a complete output file (" + vcodec + ")";
+            if (isLast) { report.notes = lastFailure; return report; }
+            continue;
+        }
+        // AAC padding can extend the container by a fraction of one frame.
+        auto* check = mlt_factory_producer(profile, "avformat", target.c_str());
+        if (!check) {
+            lastFailure = "encoded file cannot be opened (" + vcodec + ")";
+            if (isLast) { report.notes = lastFailure; return report; }
+            continue;
+        }
+        mlt_producer_probe(check);
+        auto meta = MLT_PRODUCER_PROPERTIES(check);
+        const auto length = mlt_producer_get_length(check);
+        const auto expected = endFrame - beginFrame;
+        bool valid = length >= expected && length <= expected + 1 &&
+            mlt_properties_get_int(meta, "video_index") >= 0 && mlt_properties_get_int(meta, "audio_index") >= 0;
+        if (valid) {
+            mlt_producer_seek(check, static_cast<mlt_position>(expected - 1));
+            mlt_frame last = nullptr;
+            mlt_service_get_frame(MLT_PRODUCER_SERVICE(check), &last, 0);
+            uint8_t* bytes = nullptr;
+            mlt_image_format format = mlt_image_none;
+            int w = 0, h = 0;
+            valid = last && !mlt_frame_is_test_card(last) &&
+                    !mlt_frame_get_image(last, &bytes, &format, &w, &h, 0) && bytes &&
+                    w == profile->width && h == profile->height;
+            if (last) mlt_frame_close(last);
+        }
+        mlt_producer_close(check);
+        if (!valid) {
+            lastFailure = "encoded file failed stream, duration or final frame validation (" + vcodec + ")";
+            if (isLast) { report.notes = lastFailure; return report; }
+            continue;
+        }
+        usedCodec = vcodec;
+        break;
     }
-    mlt_consumer_close(consumer);
-    if (stalled) {
-        report.notes = "export stalled with no frame progress for 120s";
-        return report;
-    }
-    if (timedOut) {
-        report.notes = "export exceeded maximum wall-clock deadline";
-        return report;
-    }
-    std::error_code fileError;
-    if (std::filesystem::file_size(staged.path, fileError) < 1024 || fileError) {
-        report.notes = "MLT did not write a complete output file";
-        return report;
-    }
-    // AAC padding can extend the container by a fraction of one frame.
-    auto* check = mlt_factory_producer(profile, "avformat", target.c_str());
-    if (!check) {
-        report.notes = "encoded file cannot be opened";
-        return report;
-    }
-    mlt_producer_probe(check);
-    auto meta = MLT_PRODUCER_PROPERTIES(check);
-    const auto length = mlt_producer_get_length(check);
+    harvestHwFlag();
+    report.videoCodecUsed = usedCodec;
+    report.usedHardwareEncode = (usedCodec != "libx264" && !usedCodec.empty());
+    report.usedHardwareDecode = usedHardwareDecode_;
     const auto expected = endFrame - beginFrame;
-    bool valid = length >= expected && length <= expected + 1 &&
-        mlt_properties_get_int(meta,"video_index") >= 0 && mlt_properties_get_int(meta,"audio_index") >= 0;
-    if (valid) {
-        mlt_producer_seek(check, static_cast<mlt_position>(expected - 1));
-        mlt_frame last = nullptr;
-        mlt_service_get_frame(MLT_PRODUCER_SERVICE(check), &last, 0);
-        uint8_t* bytes = nullptr;
-        mlt_image_format format = mlt_image_none;
-        int w = 0, h = 0;
-        valid = last && !mlt_frame_is_test_card(last) &&
-                !mlt_frame_get_image(last, &bytes, &format, &w, &h, 0) && bytes &&
-                w == profile->width && h == profile->height;
-        if (last) mlt_frame_close(last);
-    }
-    mlt_producer_close(check);
-    if (!valid) {
-        report.notes = "encoded file failed stream, duration or final frame validation";
-        return report;
-    }
+    std::error_code fileError;
     report.width = profile->width;
     report.height = profile->height;
     std::filesystem::rename(staged.path,output,fileError);

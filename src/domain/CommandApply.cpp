@@ -136,6 +136,17 @@ ApplyOutcome splice(Sequence seq,const SpliceRange& cmd,int index) {
         sortClips(t);
     }
     if (!changed && !cmd.openSpace) return fail(std::move(seq),{index,"empty_range","no affected clips"});
+    if (delta != 0) {
+        for (auto& m : result.sequence.markers) {
+            if (m.frame >= boundary) m.frame = std::max<int64_t>(0, m.frame + delta);
+        }
+        for (auto& cue : result.sequence.captions) {
+            if (cue.begin >= boundary) {
+                cue.begin = std::max<int64_t>(0, cue.begin + delta);
+                cue.end = std::max<int64_t>(cue.begin, cue.end + delta);
+            }
+        }
+    }
     result.ok=true;
     return result;
 }
@@ -393,13 +404,22 @@ ApplyOutcome applyDelete(Sequence seq, const DeleteClip& cmd, int index, bool ri
                        track->clips.end());
     pushChange(o, ripple ? "rippleDeleteClip" : "deleteClip", id, before, std::nullopt, trackId);
     if (ripple) {
-        // First-release ripple only affects the selected unlocked target track.
+        // Ripple shifts subsequent clips on the unlocked target track plus markers & captions.
         for (auto& c : track->clips) {
             if (c.timeline.begin >= begin) {
                 const auto b = c.timeline;
                 c.timeline.begin -= duration;
                 c.timeline.end -= duration;
                 pushChange(o, "rippleShift", c.clipId, b, c.timeline, trackId);
+            }
+        }
+        for (auto& m : o.sequence.markers) {
+            if (m.frame >= before.end) m.frame = std::max<int64_t>(0, m.frame - duration);
+        }
+        for (auto& cue : o.sequence.captions) {
+            if (cue.begin >= before.end) {
+                cue.begin = std::max<int64_t>(0, cue.begin - duration);
+                cue.end = std::max<int64_t>(cue.begin, cue.end - duration);
             }
         }
     }

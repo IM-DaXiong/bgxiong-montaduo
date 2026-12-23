@@ -8,12 +8,15 @@
 
 namespace montaduo::media {
 
+std::string mediaInputsDigest(const MediaInputs& inputs);
+
 nlohmann::json readSourceFrames(const std::filesystem::path& file,
                                 const std::filesystem::path& cacheDir,
                                 const std::string& assetVersionId,
                                 const std::vector<int64_t>& frames,
                                 int maxDimension = 640,
-                                bool makeContactSheet = false);
+                                bool makeContactSheet = false,
+                                Engine* sharedEngine = nullptr);
 
 nlohmann::json readSourceAudioWav(const std::filesystem::path& file,
                                   const std::filesystem::path& outputWav,
@@ -34,12 +37,14 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
                                    const std::filesystem::path& cacheDir,
                                    const std::vector<int64_t>& frames,
                                    int maxDimension = 640,
-                                   bool makeContactSheet = false);
+                                   bool makeContactSheet = false,
+                                   Engine* cachedEngine = nullptr);
 
 nlohmann::json reviewProgramRange(const Sequence& sequence,
                                   const MediaInputs& mediaInputs,
                                   const std::filesystem::path& outputMp4,
                                   int64_t beginFrame,
-                                  int64_t endFrame);
+                                  int64_t endFrame,
+                                  Engine* cachedEngine = nullptr);
 
 }  // namespace montaduo::media

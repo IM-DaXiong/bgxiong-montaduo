@@ -51,6 +51,8 @@ public:
     double sourceEnd() const { return sourceEnd_; }
 
     double speedAtSource(double u) const;
+    double speedAtTimeline(double t) const;
+    bool isHoldAtTimeline(double t) const;
     double timelineAtSource(double u) const;
     double sourceAtTimeline(double t) const;
 
@@ -69,6 +71,11 @@ private:
         double u{0.0};
         double t{0.0};
     };
+    struct HoldSpan {
+        double tBegin{0.0};
+        double tEnd{0.0};
+        double source{0.0};
+    };
 
     bool identity_{true};
     double sourceStart_{0.0};
@@ -76,6 +83,7 @@ private:
     double totalTimeline_{0.0};
     SpeedCurve curve_{};
     std::vector<Sample> samples_;
+    std::vector<HoldSpan> holds_;
 
     void buildTable(double maxU);
     void appendInterval(double a, double b, double& accumT);

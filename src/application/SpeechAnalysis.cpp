@@ -312,9 +312,25 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     if (!std::filesystem::exists(mediaPath)) {
         return {{"ok", false}, {"code", "media_offline"}, {"message", "media file does not exist"}};
     }
-    if (opts.asrCommand.empty()) {
+    std::string resolvedCommand = opts.asrCommand;
+    if (resolvedCommand.empty()) {
+        if (const char* envCmd = std::getenv("MONTADUO_ANY2TEXT"); envCmd && *envCmd) {
+            resolvedCommand = envCmd;
+        }
+    }
+    if (resolvedCommand.empty()) {
         return {{"ok", false}, {"code", "asr_service_unavailable"},
                 {"message", "no ASR service command configured (user-initiated Any2Text endpoint required)"}};
+    }
+    std::vector<std::string> resolvedArgs = opts.asrArgs;
+    {
+        std::string fname = std::filesystem::path(pathFromUtf8(resolvedCommand)).filename().string();
+        std::transform(fname.begin(), fname.end(), fname.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (fname == "bgxiong-any2text.exe" || fname == "bgxiong-any2text" || fname == "any2text.exe") {
+            const bool hasMcp = std::find(resolvedArgs.begin(), resolvedArgs.end(), "--mcp") != resolvedArgs.end();
+            if (!hasMcp) resolvedArgs.insert(resolvedArgs.begin(), "--mcp");
+        }
     }
 
     const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -356,7 +372,7 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
                 {"message", "failed to extract selected audio stream 0:a:" + std::to_string(opts.audioStreamIndex)}};
     }
 
-    const auto rpcRes = runAny2TextRpc(opts.asrCommand, opts.asrArgs, stageDir, inDir, outDir, opts.language, externalCancel);
+    const auto rpcRes = runAny2TextRpc(resolvedCommand, resolvedArgs, stageDir, inDir, outDir, opts.language, externalCancel);
     if (!rpcRes.ok) {
         return {{"ok", false},
                 {"code", rpcRes.code},

@@ -34,6 +34,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -54,9 +59,56 @@ constexpr auto canvasUri = "montaduo://contracts/roughcut/v1/canvas-snapshot.sch
 constexpr auto mediaReadUri = "montaduo://contracts/roughcut/v1/media-read.schema.json";
 constexpr auto jobUri = "montaduo://contracts/roughcut/v1/job.schema.json";
 
+struct AsyncExportTask {
+    std::string jobId;
+    std::string outputPath;
+    int64_t frozenRevision{0};
+    int64_t startFrame{0};
+    int64_t endFrame{0};
+    std::atomic<bool> cancelFlag{false};
+    std::atomic<int64_t> currentFrame{0};
+    std::atomic<int64_t> totalFrames{0};
+    std::atomic<double> progressPct{0.0};
+    std::atomic<bool> done{false};
+    bool persisted{false};
+    std::mutex mu;
+    std::string state{"running"};
+    Json outcome;
+    std::thread worker;
+};
+
 struct ServerState {
     bool initialized{false};
     std::shared_ptr<Session> session;
+#ifdef MONTADUO_HAS_MEDIA
+    struct CachedProgramEngine {
+        std::string projectRoot;
+        std::string sequenceId;
+        int64_t revision{-1};
+        std::string inputsDigest;
+        std::unique_ptr<montaduo::media::Engine> engine;
+    } programCache;
+    void clearProgramCache() {
+        programCache.engine.reset();
+        programCache.projectRoot.clear();
+        programCache.sequenceId.clear();
+        programCache.revision = -1;
+        programCache.inputsDigest.clear();
+    }
+#else
+    void clearProgramCache() {}
+#endif
+    std::unordered_map<std::string, std::shared_ptr<AsyncExportTask>> asyncExports;
+    ~ServerState() {
+        for (auto& [id, task] : asyncExports) {
+            if (task) {
+                task->cancelFlag.store(true);
+                if (task->worker.joinable()) task->worker.join();
+            }
+        }
+        asyncExports.clear();
+        clearProgramCache();
+    }
 };
 
 Json failure(const Json& id, int code, const std::string& message) {
@@ -335,8 +387,14 @@ Json handle(const Json& request, ServerState& state) {
              {"required", Json::array({"undoToken", "requestId"})},
              {"additionalProperties", false}},
             false);
-        add("montaduo_dump_sequence", "Dump a sequence as JSON.",
-            {{"type", "object"}, {"properties", {{"sequenceId", {{"type", "string"}}}}}, {"additionalProperties", false}}, true);
+        add("montaduo_dump_sequence", "Dump a sequence as JSON (use summaryOnly=true or trackIds for compact inspection).",
+            {{"type", "object"},
+             {"properties",
+              {{"sequenceId", {{"type", "string"}}},
+               {"summaryOnly", {{"type", "boolean"}}},
+               {"trackIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
+             {"additionalProperties", false}},
+            true);
         add("montaduo_search", "Search the project media index.",
             {{"type", "object"},
              {"properties", {{"text", {{"type", "string"}}}, {"scope", {{"type", "string"}}}, {"limit", {{"type", "integer"}}}}},
@@ -351,6 +409,24 @@ Json handle(const Json& request, ServerState& state) {
                {"mediaPath", {{"type", "string"}}},
                {"keywords", {{"type", "string"}}}}},
              {"required", Json::array({"assetVersionId", "alias", "mediaPath"})},
+             {"additionalProperties", true}},
+            false);
+        add("montaduo_import_assets", "Batch register multiple media assets in parallel with a single SQLite transaction and per-item error isolation.",
+            {{"type", "object"},
+             {"properties",
+              {{"items",
+                {{"type", "array"},
+                 {"items",
+                  {{"type", "object"},
+                   {"properties",
+                    {{"assetVersionId", {{"type", "string"}}},
+                     {"alias", {{"type", "string"}}},
+                     {"mediaPath", {{"type", "string"}}},
+                     {"keywords", {{"type", "string"}}},
+                     {"intent", {{"type", "string"}}}}},
+                   {"required", Json::array({"assetVersionId", "alias", "mediaPath"})}}}}},
+               {"maxConcurrency", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8}}}}},
+             {"required", Json::array({"items"})},
              {"additionalProperties", true}},
             false);
         add("montaduo_import_canvas", "Import a canvas snapshot. Partial pages cannot refresh the current set.",
@@ -461,9 +537,15 @@ Json handle(const Json& request, ServerState& state) {
              {"properties", {{"assetVersionId", {{"type", "string"}}}}},
              {"required", Json::array({"assetVersionId"})}},
             true);
-        add("montaduo_list_folder", "List importable media files in a local folder before importing.",
+        add("montaduo_list_folder", "List importable media files in a local folder with pagination and extension filtering.",
             {{"type", "object"},
-             {"properties", {{"folderPath", {{"type", "string"}}}, {"recursive", {{"type", "boolean"}}}}},
+             {"properties",
+              {{"folderPath", {{"type", "string"}}},
+               {"recursive", {{"type", "boolean"}}},
+               {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 1000}}},
+               {"offset", {{"type", "integer"}, {"minimum", 0}}},
+               {"mediaOnly", {{"type", "boolean"}}},
+               {"extensions", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
              {"required", Json::array({"folderPath"})}},
             true);
         add("montaduo_inspect_cut", "Inspect a clip or timeline frame for adjacent clips, trim handles, linked tracks and lock state.",
@@ -517,6 +599,8 @@ Json handle(const Json& request, ServerState& state) {
                {"kbps", {{"type", "integer"}}},
                {"captions", {{"type", "boolean"}}},
                {"overwrite", {{"type", "boolean"}}},
+               {"hwAccel", {{"type", "string"}, {"enum", Json::array({"off", "auto", "nvenc", "qsv"})}}},
+               {"async", {{"type", "boolean"}}},
                {"jobId", {{"type", "string"}}}}},
              {"required", Json::array({"outputPath"})}},
             false);
@@ -542,14 +626,23 @@ Json handle(const Json& request, ServerState& state) {
                {"sampleStepFrames", {{"type", "integer"}}},
                {"intentionalIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}}},
             true);
-        add("montaduo_read_source_frames", "Extract source video frames (and optional contact sheet) with raw PTS and timebase.",
+        add("montaduo_read_source_frames", "Extract source video frames for one asset or a batch of assets (items) with raw PTS and timebase.",
             {{"type", "object"},
              {"properties",
               {{"assetVersionId", {{"type", "string"}}},
                {"frames", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}}}},
                {"maxDimension", {{"type", "integer"}}},
-               {"contactSheet", {{"type", "boolean"}}}}},
-             {"required", Json::array({"assetVersionId", "frames"})}},
+               {"contactSheet", {{"type", "boolean"}}},
+               {"items",
+                {{"type", "array"},
+                 {"items",
+                  {{"type", "object"},
+                   {"properties",
+                    {{"assetVersionId", {{"type", "string"}}},
+                     {"frames", {{"type", "array"}, {"items", {{"type", "integer"}, {"minimum", 0}}}}},
+                     {"maxDimension", {{"type", "integer"}}},
+                     {"contactSheet", {{"type", "boolean"}}}}},
+                   {"required", Json::array({"assetVersionId", "frames"})}}}}}}}},
             true);
         add("montaduo_read_source_audio", "Extract a playable WAV clip from a specific source audio stream without changing track selection.",
             {{"type", "object"},
@@ -713,6 +806,7 @@ Json handle(const Json& request, ServerState& state) {
                {"sequenceId", {{"type", "string"}}},
                {"requestId", {{"type", "string"}}},
                {"durationMode", {{"type", "string"}, {"enum", Json::array({"ripple", "keep"})}}},
+               {"preservePitch", {{"type", "boolean"}}},
                {"template", {{"type", "string"}, {"enum", Json::array({"middle", "start", "end"})}}},
                {"slowSpeed", {{"type", "number"}}},
                {"clear", {{"type", "boolean"}}},
@@ -772,6 +866,7 @@ Json handle(const Json& request, ServerState& state) {
                 }
                 const int width = arguments.value("width", 1920);
                 const int height = arguments.value("height", 1080);
+                state.clearProgramCache();
                 state.session = SessionRegistry::instance().create(
                     arguments.at("path").get<std::string>(), arguments.at("projectId").get<std::string>(),
                     arguments.value("name", "Untitled"), rate, width, height);
@@ -785,6 +880,7 @@ Json handle(const Json& request, ServerState& state) {
                                  {"height", height},
                                  {"sequences", state.session->store().sequenceIds()}});
             } else if (name == "montaduo_open_project") {
+                state.clearProgramCache();
                 state.session = SessionRegistry::instance().openExisting(arguments.at("path").get<std::string>());
                 state.session->clearRunBinding();
                 bindIfRequested(*state.session, arguments);
@@ -909,7 +1005,62 @@ Json handle(const Json& request, ServerState& state) {
                 }
             } else if (name == "montaduo_dump_sequence") {
                 auto& store = requireSession(state)->store();
-                result = okCall({{"ok", true}, {"sequence", montaduo::toJson(store.loadSequence(arguments.value("sequenceId", "seq-1")))}});
+                auto seq = store.loadSequence(arguments.value("sequenceId", "seq-1"));
+                const bool summaryOnly = arguments.value("summaryOnly", false);
+                std::unordered_set<std::string> filterTracks;
+                if (arguments.contains("trackIds") && arguments["trackIds"].is_array()) {
+                    for (const auto& t : arguments["trackIds"]) {
+                        if (t.is_string()) filterTracks.insert(t.get<std::string>());
+                    }
+                }
+                if (!filterTracks.empty()) {
+                    auto keep = [&](std::vector<montaduo::Track>& tracks) {
+                        tracks.erase(std::remove_if(tracks.begin(), tracks.end(),
+                            [&](const montaduo::Track& tr) { return filterTracks.count(tr.trackId) == 0; }), tracks.end());
+                    };
+                    keep(seq.videoTracks);
+                    keep(seq.audioTracks);
+                }
+                if (!summaryOnly) {
+                    result = okCall({{"ok", true}, {"sequence", montaduo::toJson(seq)}});
+                } else {
+                    int64_t endFrame = 0;
+                    auto summarizeTracks = [&](const std::vector<montaduo::Track>& tracks) {
+                        Json arr = Json::array();
+                        for (const auto& tr : tracks) {
+                            Json clips = Json::array();
+                            for (const auto& c : tr.clips) {
+                                if (c.enabled) endFrame = std::max(endFrame, c.timeline.end);
+                                Json cj = {{"clipId", c.clipId},
+                                           {"assetVersionId", c.assetVersionId},
+                                           {"start", c.timeline.begin},
+                                           {"end", c.timeline.end},
+                                           {"enabled", c.enabled}};
+                                if (c.speed.has_value()) cj["hasSpeedCurve"] = true;
+                                clips.push_back(std::move(cj));
+                            }
+                            arr.push_back({{"trackId", tr.trackId},
+                                           {"locked", tr.locked},
+                                           {"muted", tr.muted},
+                                           {"clipCount", tr.clips.size()},
+                                           {"clips", std::move(clips)}});
+                        }
+                        return arr;
+                    };
+                    Json vTracks = summarizeTracks(seq.videoTracks);
+                    Json aTracks = summarizeTracks(seq.audioTracks);
+                    Json summary = {{"sequenceId", seq.sequenceId},
+                                    {"revision", seq.revision},
+                                    {"width", seq.width},
+                                    {"height", seq.height},
+                                    {"frameRate", {{"num", seq.frameRate.num}, {"den", seq.frameRate.den}}},
+                                    {"endFrame", endFrame},
+                                    {"captionCount", seq.captions.size()},
+                                    {"markerCount", seq.markers.size()},
+                                    {"videoTracks", std::move(vTracks)},
+                                    {"audioTracks", std::move(aTracks)}};
+                    result = okCall({{"ok", true}, {"summaryOnly", true}, {"sequence", std::move(summary)}});
+                }
             } else if (name == "montaduo_search") {
                 auto& store = requireSession(state)->store();
                 montaduo::project::SearchQuery q;
@@ -952,6 +1103,118 @@ Json handle(const Json& request, ServerState& state) {
                     session->store().upsertAsset(rec);
                     result = okCall({{"ok", true}, {"assetVersionId", rec.assetVersionId},
                                      {"online", std::filesystem::is_regular_file(std::filesystem::u8path(*rec.originalPath))}});
+                }
+            } else if (name == "montaduo_import_assets") {
+                auto& session = requireSession(state);
+                if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {
+                    result = blocked;
+                } else if (!arguments.contains("items") || !arguments["items"].is_array()) {
+                    result = okCall(withNext({{"ok", false}, {"code", "invalid_argument"}, {"message", "items must be an array"}}));
+                } else {
+                    const auto& itemsJson = arguments["items"];
+                    const size_t n = itemsJson.size();
+                    struct ImportTaskResult {
+                        bool ok{false};
+                        bool online{false};
+                        std::string assetVersionId;
+                        std::string code;
+                        std::string error;
+                        montaduo::project::AssetVersionRecord rec;
+                    };
+                    std::vector<ImportTaskResult> results(n);
+                    const montaduo::Rational projRate{session->store().frameRateNum(), session->store().frameRateDen()};
+                    const int defaultThreads = std::clamp<int>(static_cast<int>(std::thread::hardware_concurrency()), 2, 8);
+                    const int maxConc = std::clamp(arguments.value("maxConcurrency", defaultThreads), 1, 8);
+                    const size_t workerCount = std::min<size_t>(n, static_cast<size_t>(maxConc));
+                    std::atomic<size_t> nextIdx{0};
+                    auto workerFn = [&]() {
+                        while (true) {
+                            const size_t i = nextIdx.fetch_add(1);
+                            if (i >= n) break;
+                            auto& r = results[i];
+                            const auto& item = itemsJson[i];
+                            if (!item.is_object() || !item.contains("assetVersionId") || !item.contains("alias") || !item.contains("mediaPath")) {
+                                r.code = "invalid_item";
+                                r.error = "each item requires assetVersionId, alias, and mediaPath";
+                                continue;
+                            }
+                            try {
+                                r.assetVersionId = item.at("assetVersionId").get<std::string>();
+                                r.rec.assetVersionId = r.assetVersionId;
+                                r.rec.alias = item.at("alias").get<std::string>();
+                                const auto rawPath = std::filesystem::u8path(item.at("mediaPath").get<std::string>());
+                                const auto absPath = std::filesystem::absolute(rawPath);
+                                r.rec.originalPath = montaduo::pathToUtf8(absPath);
+                                r.rec.mediaObjectId = "media-" + r.rec.assetVersionId;
+                                if (item.contains("keywords") && item["keywords"].is_string()) r.rec.keywords = item["keywords"].get<std::string>();
+                                if (item.contains("intent") && item["intent"].is_string()) r.rec.intent = item["intent"].get<std::string>();
+                                std::error_code ec;
+                                r.online = std::filesystem::is_regular_file(absPath, ec);
+                                if (!r.online) {
+                                    r.code = "media_not_found";
+                                    r.error = "mediaPath does not exist: " + *r.rec.originalPath;
+                                    continue;
+                                }
+#ifdef MONTADUO_HAS_MEDIA
+                                const auto info = montaduo::media::probeLocal(absPath, projRate);
+                                if (info.video || info.audio || info.still) {
+                                    r.rec.timeBase = info.timeBase;
+                                    r.rec.durationTicks = info.duration > 0 ? info.duration : info.frames;
+                                    if (info.width > 0) r.rec.width = info.width;
+                                    if (info.height > 0) r.rec.height = info.height;
+                                    r.rec.hasAudio = info.audio;
+                                    if (info.sampleRate > 0) r.rec.sampleRate = info.sampleRate;
+                                    if (info.channels > 0) r.rec.channels = info.channels;
+                                    r.rec.kind = info.still ? montaduo::project::MediaKind::Image
+                                                            : (info.video ? montaduo::project::MediaKind::Video : montaduo::project::MediaKind::Audio);
+                                }
+#endif
+                                r.ok = true;
+                            } catch (const std::exception& ex) {
+                                r.ok = false;
+                                r.code = "import_error";
+                                r.error = ex.what();
+                            }
+                        }
+                    };
+                    std::vector<std::thread> threads;
+                    threads.reserve(workerCount);
+                    for (size_t w = 0; w < workerCount; ++w) threads.emplace_back(workerFn);
+                    for (auto& t : threads) t.join();
+                    std::vector<montaduo::project::AssetVersionRecord> validRecords;
+                    validRecords.reserve(n);
+                    for (const auto& r : results) {
+                        if (r.ok) validRecords.push_back(r.rec);
+                    }
+                    if (!validRecords.empty()) {
+                        session->store().upsertAssets(validRecords);
+                    }
+                    Json outItems = Json::array();
+                    size_t importedCount = 0, failedCount = 0;
+                    for (const auto& r : results) {
+                        if (r.ok) {
+                            ++importedCount;
+                            outItems.push_back({{"assetVersionId", r.assetVersionId},
+                                                {"ok", true},
+                                                {"online", r.online},
+                                                {"kind", r.rec.kindName()},
+                                                {"width", r.rec.width},
+                                                {"height", r.rec.height},
+                                                {"durationTicks", r.rec.durationTicks}});
+                        } else {
+                            ++failedCount;
+                            outItems.push_back({{"assetVersionId", r.assetVersionId},
+                                                {"ok", false},
+                                                {"online", false},
+                                                {"code", r.code},
+                                                {"error", r.error}});
+                        }
+                    }
+                    result = okCall({{"ok", failedCount == 0},
+                                     {"totalCount", n},
+                                     {"importedCount", importedCount},
+                                     {"failedCount", failedCount},
+                                     {"items", std::move(outItems)}});
                 }
             } else if (name == "montaduo_import_canvas") {
                 auto& session = requireSession(state);
@@ -1015,7 +1278,7 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall({{"ok", true},
                                  {"serverId", serverId},
                                  {"sameStoreAsCli", true},
-                                 {"compile", {{"media", compiledMedia}, {"speedRamp", true}}},
+                                 {"compile", {{"media", compiledMedia}, {"speedRamp", true}, {"batchImport", true}, {"hwAccelExport", compiledMedia}, {"asyncExport", compiledMedia}, {"programEngineCache", compiledMedia}}},
                                  {"runtime", runtimeObj},
                                  {"mediaEngine", compiledMedia ? "mlt-ffmpeg" : "absent"},
                                  {"editCommands", Json::array({"split", "ripple_delete", "overwrite", "insert", "move", "trim", "slip", "slide", "disable", "lock_track"})},
@@ -1237,11 +1500,26 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "montaduo_list_folder") {
                 const auto folder = std::filesystem::u8path(arguments.at("folderPath").get<std::string>());
                 const bool recursive = arguments.value("recursive", false);
+                const int limit = std::clamp(arguments.value("limit", 100), 1, 1000);
+                const int offset = std::max(0, arguments.value("offset", 0));
+                const bool mediaOnly = arguments.value("mediaOnly", true);
+                std::unordered_set<std::string> customExts;
+                if (arguments.contains("extensions") && arguments["extensions"].is_array()) {
+                    for (const auto& e : arguments["extensions"]) {
+                        if (!e.is_string()) continue;
+                        std::string s = e.get<std::string>();
+                        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (!s.empty() && s[0] != '.') s = "." + s;
+                        if (!s.empty()) customExts.insert(std::move(s));
+                    }
+                }
                 if (!std::filesystem::is_directory(folder)) {
                     result = okCall(withNext({{"ok", false}, {"code", "folder_not_found"}, {"message", "folderPath is not a directory"}}));
                 } else {
-                    auto isMediaExt = [](std::string ext) {
+                    auto matchesExt = [&](std::string ext) {
                         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (!customExts.empty()) return customExts.count(ext) > 0;
+                        if (!mediaOnly) return true;
                         return ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".mxf" || ext == ".avi" ||
                                ext == ".wav" || ext == ".mp3" || ext == ".aac" || ext == ".flac" || ext == ".m4a" ||
                                ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp";
@@ -1250,23 +1528,35 @@ Json handle(const Json& request, ServerState& state) {
                     std::error_code ec;
                     if (recursive) {
                         for (const auto& entry : std::filesystem::recursive_directory_iterator(folder, ec)) {
-                            if (entry.is_regular_file(ec) && isMediaExt(entry.path().extension().string()))
+                            if (entry.is_regular_file(ec) && matchesExt(entry.path().extension().string()))
                                 found.push_back(entry.path());
                         }
                     } else {
                         for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
-                            if (entry.is_regular_file(ec) && isMediaExt(entry.path().extension().string()))
+                            if (entry.is_regular_file(ec) && matchesExt(entry.path().extension().string()))
                                 found.push_back(entry.path());
                         }
                     }
                     std::sort(found.begin(), found.end());
+                    const size_t totalCount = found.size();
+                    const size_t startIdx = std::min<size_t>(static_cast<size_t>(offset), totalCount);
+                    const size_t endIdx = std::min<size_t>(startIdx + static_cast<size_t>(limit), totalCount);
+                    const bool truncated = endIdx < totalCount;
                     Json files = Json::array();
-                    for (const auto& f : found) {
+                    for (size_t i = startIdx; i < endIdx; ++i) {
+                        const auto& f = found[i];
                         files.push_back({{"path", montaduo::pathToUtf8(f)},
                                          {"name", montaduo::pathToUtf8(f.filename())},
                                          {"bytes", std::filesystem::file_size(f, ec)}});
                     }
-                    result = okCall({{"ok", true}, {"folderPath", montaduo::pathToUtf8(folder)}, {"files", files}});
+                    result = okCall({{"ok", true},
+                                     {"folderPath", montaduo::pathToUtf8(folder)},
+                                     {"totalCount", totalCount},
+                                     {"offset", offset},
+                                     {"limit", limit},
+                                     {"count", files.size()},
+                                     {"truncated", truncated},
+                                     {"files", std::move(files)}});
                 }
             } else if (name == "montaduo_inspect_cut") {
                 auto& store = requireSession(state)->store();
@@ -1309,29 +1599,64 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "montaduo_job_status") {
                 auto& store = requireSession(state)->store();
                 const auto jobId = arguments.at("jobId").get<std::string>();
-                sqlite3_stmt* stmt = nullptr;
-                if (sqlite3_prepare_v2(store.raw(),
-                        "SELECT job_id,kind,status,frozen_revision,request,result,created_at,updated_at FROM job WHERE job_id=?",
-                        -1, &stmt, nullptr) == SQLITE_OK) {
-                    sqlite3_bind_text(stmt, 1, jobId.c_str(), -1, SQLITE_TRANSIENT);
-                    if (sqlite3_step(stmt) == SQLITE_ROW) {
-                        auto col = [&](int c) {
-                            const auto* t = sqlite3_column_text(stmt, c);
-                            return t ? std::string(reinterpret_cast<const char*>(t)) : std::string{};
-                        };
-                        Json out = {
-                            {"ok", true},
-                            {"jobId", col(0)}, {"kind", col(1)}, {"status", col(2)},
-                            {"frozenRevision", sqlite3_column_int64(stmt, 3)},
-                            {"request", Json::parse(col(4), nullptr, false)},
-                            {"result", Json::parse(col(5), nullptr, false)},
-                            {"createdAt", col(6)}, {"updatedAt", col(7)}
-                        };
-                        result = okCall(out);
-                    } else {
-                        result = okCall(withNext({{"ok", false}, {"code", "job_not_found"}, {"message", "jobId not found"}}));
+                auto ait = state.asyncExports.find(jobId);
+                if (ait != state.asyncExports.end() && ait->second) {
+                    auto& task = ait->second;
+                    if (task->done.load() && !task->persisted) {
+                        if (task->worker.joinable()) task->worker.join();
+                        std::lock_guard<std::mutex> lk(task->mu);
+                        recordJob(store, "export", task->state, task->frozenRevision,
+                                  {{"outputPath", task->outputPath}, {"rangeStart", task->startFrame}, {"rangeEnd", task->endFrame}, {"async", true}},
+                                  task->outcome, task->jobId);
+                        task->persisted = true;
                     }
-                    sqlite3_finalize(stmt);
+                    std::string liveState;
+                    Json liveOutcome;
+                    {
+                        std::lock_guard<std::mutex> lk(task->mu);
+                        liveState = task->state;
+                        liveOutcome = task->outcome;
+                    }
+                    Json out = {
+                        {"ok", true},
+                        {"jobId", task->jobId},
+                        {"kind", "export"},
+                        {"status", liveState},
+                        {"async", true},
+                        {"frozenRevision", task->frozenRevision},
+                        {"currentFrame", task->currentFrame.load()},
+                        {"totalFrames", task->totalFrames.load()},
+                        {"progress", task->done.load() && liveState == "completed" ? 100.0 : task->progressPct.load()},
+                        {"done", task->done.load()},
+                        {"outputPath", task->outputPath}
+                    };
+                    if (task->done.load()) out["result"] = liveOutcome;
+                    result = okCall(out);
+                } else {
+                    sqlite3_stmt* stmt = nullptr;
+                    if (sqlite3_prepare_v2(store.raw(),
+                            "SELECT job_id,kind,status,frozen_revision,request,result,created_at,updated_at FROM job WHERE job_id=?",
+                            -1, &stmt, nullptr) == SQLITE_OK) {
+                        sqlite3_bind_text(stmt, 1, jobId.c_str(), -1, SQLITE_TRANSIENT);
+                        if (sqlite3_step(stmt) == SQLITE_ROW) {
+                            auto col = [&](int c) {
+                                const auto* t = sqlite3_column_text(stmt, c);
+                                return t ? std::string(reinterpret_cast<const char*>(t)) : std::string{};
+                            };
+                            Json out = {
+                                {"ok", true},
+                                {"jobId", col(0)}, {"kind", col(1)}, {"status", col(2)},
+                                {"frozenRevision", sqlite3_column_int64(stmt, 3)},
+                                {"request", Json::parse(col(4), nullptr, false)},
+                                {"result", Json::parse(col(5), nullptr, false)},
+                                {"createdAt", col(6)}, {"updatedAt", col(7)}
+                            };
+                            result = okCall(out);
+                        } else {
+                            result = okCall(withNext({{"ok", false}, {"code", "job_not_found"}, {"message", "jobId not found"}}));
+                        }
+                        sqlite3_finalize(stmt);
+                    }
                 }
             } else if (name == "montaduo_job_list") {
                 auto& store = requireSession(state)->store();
@@ -1471,6 +1796,38 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "montaduo_job_cancel") {
                 auto& store = requireSession(state)->store();
                 const auto jid = arguments.at("jobId").get<std::string>();
+                auto ait = state.asyncExports.find(jid);
+                if (ait != state.asyncExports.end() && ait->second) {
+                    auto& task = ait->second;
+                    if (task->done.load()) {
+                        std::string st;
+                        { std::lock_guard<std::mutex> lk(task->mu); st = task->state; }
+                        if (st == "completed" || st == "failed") {
+                            result = okCall({{"ok", false}, {"jobId", jid}, {"status", st}, {"reason", "job already terminal"}});
+                        } else {
+                            result = okCall({{"ok", true}, {"jobId", jid}, {"status", st}});
+                        }
+                    } else {
+                        task->cancelFlag.store(true);
+                        // Wait briefly for quick cancellation so callers see terminal state when possible.
+                        for (int w = 0; w < 25 && !task->done.load(); ++w) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        }
+                        std::string st = "cancelling";
+                        if (task->done.load()) {
+                            if (task->worker.joinable()) task->worker.join();
+                            std::lock_guard<std::mutex> lk(task->mu);
+                            st = task->state;
+                            if (!task->persisted) {
+                                recordJob(store, "export", task->state, task->frozenRevision,
+                                          {{"outputPath", task->outputPath}, {"rangeStart", task->startFrame}, {"rangeEnd", task->endFrame}, {"async", true}},
+                                          task->outcome, task->jobId);
+                                task->persisted = true;
+                            }
+                        }
+                        result = okCall({{"ok", true}, {"jobId", jid}, {"status", st}, {"cancelRequested", true}});
+                    }
+                } else {
                 sqlite3_stmt* stmt = nullptr;
                 std::string curStatus;
                 if (sqlite3_prepare_v2(store.raw(), "SELECT status FROM job WHERE job_id=?", -1, &stmt, nullptr) == SQLITE_OK) {
@@ -1494,6 +1851,7 @@ Json handle(const Json& request, ServerState& state) {
                     }
                     result = okCall({{"ok", true}, {"jobId", jid}, {"status", "cancelled"}});
                 }
+                }
 #ifdef MONTADUO_HAS_MEDIA
             } else if (name == "montaduo_export_job") {
                 auto sess = requireSession(state);
@@ -1510,10 +1868,12 @@ Json handle(const Json& request, ServerState& state) {
                 req.kbps = arguments.value("kbps", 0);
                 req.captions = arguments.value("captions", true);
                 req.overwrite = arguments.value("overwrite", false);
+                req.hwAccel = arguments.value("hwAccel", "off");
+                const bool isAsync = arguments.value("async", false);
                 auto snap = montaduo::application::freezeExportSnapshot(store, req);
                 ensureGuiForCaptions(snap.sequence);
                 recordJob(store, "export", "running", snap.revision,
-                          {{"outputPath", arguments.at("outputPath")}, {"rangeStart", snap.startFrame}, {"rangeEnd", snap.endFrame}},
+                          {{"outputPath", arguments.at("outputPath")}, {"rangeStart", snap.startFrame}, {"rangeEnd", snap.endFrame}, {"hwAccel", req.hwAccel}, {"async", isAsync}},
                           Json::object(), snap.jobId);
                 std::atomic<bool> cancelFlag{false};
                 if (const char* fault = std::getenv("MONTADUO_TEST_EXPORT_FAULT")) {
@@ -1552,12 +1912,54 @@ Json handle(const Json& request, ServerState& state) {
                         };
                     }
                 }
-                auto outcome = montaduo::application::runFrozenExportJob(snap, req, &cancelFlag);
-                const auto jOut = montaduo::application::toJson(outcome);
-                recordJob(store, "export", outcome.state, snap.revision,
-                          {{"outputPath", arguments.at("outputPath")}, {"rangeStart", snap.startFrame}, {"rangeEnd", snap.endFrame}},
-                          jOut, snap.jobId);
-                result = okCall(jOut);
+                if (isAsync) {
+                    auto task = std::make_shared<AsyncExportTask>();
+                    task->jobId = snap.jobId;
+                    task->outputPath = arguments.at("outputPath").get<std::string>();
+                    task->frozenRevision = snap.revision;
+                    task->startFrame = snap.startFrame;
+                    task->endFrame = snap.endFrame;
+                    task->totalFrames.store(std::max<int64_t>(0, snap.endFrame - snap.startFrame));
+                    state.asyncExports[snap.jobId] = task;
+                    auto snapCopy = std::move(snap);
+                    auto reqCopy = req;
+                    reqCopy.progressCallback = [task](int64_t cur, int64_t tot, double pct) {
+                        task->currentFrame.store(cur);
+                        task->totalFrames.store(tot);
+                        task->progressPct.store(pct);
+                    };
+                    task->worker = std::thread([task, snapCopy = std::move(snapCopy), reqCopy = std::move(reqCopy)]() mutable {
+                        auto outcome = montaduo::application::runFrozenExportJob(snapCopy, reqCopy, &task->cancelFlag);
+                        const auto jOut = montaduo::application::toJson(outcome);
+                        {
+                            std::lock_guard<std::mutex> lk(task->mu);
+                            task->state = outcome.state;
+                            task->outcome = jOut;
+                        }
+                        if (outcome.state == "completed") {
+                            task->currentFrame.store(task->totalFrames.load());
+                            task->progressPct.store(100.0);
+                        }
+                        task->done.store(true);
+                    });
+                    result = okCall({{"ok", true},
+                                     {"async", true},
+                                     {"jobId", task->jobId},
+                                     {"state", "running"},
+                                     {"frozenRevision", task->frozenRevision},
+                                     {"startFrame", task->startFrame},
+                                     {"endFrame", task->endFrame},
+                                     {"totalFrames", task->totalFrames.load()},
+                                     {"hwAccelRequested", req.hwAccel},
+                                     {"outputPath", task->outputPath}});
+                } else {
+                    auto outcome = montaduo::application::runFrozenExportJob(snap, req, &cancelFlag);
+                    const auto jOut = montaduo::application::toJson(outcome);
+                    recordJob(store, "export", outcome.state, snap.revision,
+                              {{"outputPath", arguments.at("outputPath")}, {"rangeStart", snap.startFrame}, {"rangeEnd", snap.endFrame}, {"hwAccel", req.hwAccel}},
+                              jOut, snap.jobId);
+                    result = okCall(jOut);
+                }
             } else if (name == "montaduo_verify_delivery") {
                 auto sess = requireSession(state);
                 auto& store = sess->store();
@@ -1602,22 +2004,64 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(montaduo::media::toJson(report));
             } else if (name == "montaduo_read_source_frames") {
                 auto& store = requireSession(state)->store();
-                const auto assetId = arguments.at("assetVersionId").get<std::string>();
-                const auto rec = store.getAsset(assetId);
-                if (!rec) {
-                    result = okCall(withNext({{"ok", false}, {"code", "asset_not_found"}, {"message", "assetVersionId not found"}}));
+                if (arguments.contains("items") && arguments["items"].is_array()) {
+                    const int defaultMaxDim = arguments.value("maxDimension", 640);
+                    const bool defaultSheet = arguments.value("contactSheet", false);
+                    montaduo::media::Engine sharedEngine;
+                    montaduo::media::Engine* engPtr = sharedEngine.ok() ? &sharedEngine : nullptr;
+                    Json outItems = Json::array();
+                    size_t succeeded = 0, failed = 0;
+                    for (const auto& item : arguments["items"]) {
+                        if (!item.is_object() || !item.contains("assetVersionId") || !item.contains("frames")) {
+                            ++failed;
+                            outItems.push_back({{"ok", false}, {"code", "invalid_item"}, {"message", "item requires assetVersionId and frames"}});
+                            continue;
+                        }
+                        const auto assetId = item.at("assetVersionId").get<std::string>();
+                        const auto rec = store.getAsset(assetId);
+                        if (!rec) {
+                            ++failed;
+                            outItems.push_back({{"ok", false}, {"assetVersionId", assetId}, {"code", "asset_not_found"}, {"message", "assetVersionId not found"}});
+                            continue;
+                        }
+                        std::vector<int64_t> frames;
+                        for (const auto& f : item.at("frames")) frames.push_back(f.get<int64_t>());
+                        const int maxDim = item.value("maxDimension", defaultMaxDim);
+                        const bool sheet = item.value("contactSheet", defaultSheet);
+                        auto itemRes = montaduo::media::readSourceFrames(resolveAssetPath(store, *rec),
+                                                                         store.root() / "cache" / "review",
+                                                                         assetId, frames, maxDim, sheet, engPtr);
+                        if (itemRes.value("ok", false)) ++succeeded; else ++failed;
+                        outItems.push_back(std::move(itemRes));
+                    }
+                    Json batchRes = {{"ok", failed == 0},
+                                     {"kind", "source_frames_batch"},
+                                     {"totalCount", outItems.size()},
+                                     {"succeededCount", succeeded},
+                                     {"failedCount", failed},
+                                     {"items", std::move(outItems)}};
+                    const auto jid = recordJob(store, "source_frames_batch", failed == 0 ? "succeeded" : "failed",
+                                               store.currentRevision(), arguments, batchRes);
+                    batchRes["jobId"] = jid;
+                    result = okCall(batchRes);
                 } else {
-                    std::vector<int64_t> frames;
-                    for (const auto& f : arguments.at("frames")) frames.push_back(f.get<int64_t>());
-                    const int maxDim = arguments.value("maxDimension", 640);
-                    const bool sheet = arguments.value("contactSheet", false);
-                    auto res = montaduo::media::readSourceFrames(resolveAssetPath(store, *rec),
-                                                                 store.root() / "cache" / "review",
-                                                                 assetId, frames, maxDim, sheet);
-                    const auto jid = recordJob(store, "source_frames", res.value("ok", false) ? "succeeded" : "failed",
-                                               store.currentRevision(), arguments, res);
-                    res["jobId"] = jid;
-                    result = okCall(res);
+                    const auto assetId = arguments.at("assetVersionId").get<std::string>();
+                    const auto rec = store.getAsset(assetId);
+                    if (!rec) {
+                        result = okCall(withNext({{"ok", false}, {"code", "asset_not_found"}, {"message", "assetVersionId not found"}}));
+                    } else {
+                        std::vector<int64_t> frames;
+                        for (const auto& f : arguments.at("frames")) frames.push_back(f.get<int64_t>());
+                        const int maxDim = arguments.value("maxDimension", 640);
+                        const bool sheet = arguments.value("contactSheet", false);
+                        auto res = montaduo::media::readSourceFrames(resolveAssetPath(store, *rec),
+                                                                     store.root() / "cache" / "review",
+                                                                     assetId, frames, maxDim, sheet);
+                        const auto jid = recordJob(store, "source_frames", res.value("ok", false) ? "succeeded" : "failed",
+                                                   store.currentRevision(), arguments, res);
+                        res["jobId"] = jid;
+                        result = okCall(res);
+                    }
                 }
             } else if (name == "montaduo_read_source_audio") {
                 auto& store = requireSession(state)->store();
@@ -1663,10 +2107,34 @@ Json handle(const Json& request, ServerState& state) {
                 std::vector<int64_t> frames;
                 for (const auto& f : arguments.at("frames")) frames.push_back(f.get<int64_t>());
                 ensureGuiForCaptions(seq);
-                auto res = montaduo::media::reviewProgramFrames(seq, collectMediaInputs(store),
+                const auto inputs = collectMediaInputs(store);
+                const auto digest = montaduo::media::mediaInputsDigest(inputs);
+                const auto projRoot = montaduo::pathToUtf8(store.root());
+                bool wasHit = (state.programCache.engine && state.programCache.engine->ok() &&
+                               state.programCache.projectRoot == projRoot &&
+                               state.programCache.sequenceId == seqId &&
+                               state.programCache.revision == seq.revision &&
+                               state.programCache.inputsDigest == digest);
+                if (!wasHit) {
+                    state.clearProgramCache();
+                    auto eng = std::make_unique<montaduo::media::Engine>();
+                    if (eng->ok()) {
+                        eng->setMediaInputs(inputs);
+                        if (eng->buildGraph(seq)) {
+                            state.programCache.projectRoot = projRoot;
+                            state.programCache.sequenceId = seqId;
+                            state.programCache.revision = seq.revision;
+                            state.programCache.inputsDigest = digest;
+                            state.programCache.engine = std::move(eng);
+                        }
+                    }
+                }
+                auto res = montaduo::media::reviewProgramFrames(seq, inputs,
                                                                 store.root() / "cache" / "review", frames,
                                                                 arguments.value("maxDimension", 640),
-                                                                arguments.value("contactSheet", false));
+                                                                arguments.value("contactSheet", false),
+                                                                state.programCache.engine.get());
+                res["engineCacheHit"] = wasHit;
                 const auto jid = recordJob(store, "program_frames", res.value("ok", false) ? "succeeded" : "failed",
                                            seq.revision, arguments, res);
                 res["jobId"] = jid;
@@ -1681,7 +2149,31 @@ Json handle(const Json& request, ServerState& state) {
                                     ("prog-" + seqId + "-r" + std::to_string(seq.revision) + "-" +
                                      std::to_string(beginFrame) + "_" + std::to_string(endFrame) + ".mp4");
                 ensureGuiForCaptions(seq);
-                auto res = montaduo::media::reviewProgramRange(seq, collectMediaInputs(store), outMp4, beginFrame, endFrame);
+                const auto inputs = collectMediaInputs(store);
+                const auto digest = montaduo::media::mediaInputsDigest(inputs);
+                const auto projRoot = montaduo::pathToUtf8(store.root());
+                bool wasHit = (state.programCache.engine && state.programCache.engine->ok() &&
+                               state.programCache.projectRoot == projRoot &&
+                               state.programCache.sequenceId == seqId &&
+                               state.programCache.revision == seq.revision &&
+                               state.programCache.inputsDigest == digest);
+                if (!wasHit) {
+                    state.clearProgramCache();
+                    auto eng = std::make_unique<montaduo::media::Engine>();
+                    if (eng->ok()) {
+                        eng->setMediaInputs(inputs);
+                        if (eng->buildGraph(seq)) {
+                            state.programCache.projectRoot = projRoot;
+                            state.programCache.sequenceId = seqId;
+                            state.programCache.revision = seq.revision;
+                            state.programCache.inputsDigest = digest;
+                            state.programCache.engine = std::move(eng);
+                        }
+                    }
+                }
+                auto res = montaduo::media::reviewProgramRange(seq, inputs, outMp4, beginFrame, endFrame,
+                                                               state.programCache.engine.get());
+                res["engineCacheHit"] = wasHit;
                 const auto jid = recordJob(store, "program_range", res.value("ok", false) ? "succeeded" : "failed",
                                            seq.revision, arguments, res);
                 res["jobId"] = jid;
@@ -1828,17 +2320,19 @@ Json handle(const Json& request, ServerState& state) {
                 } else {
                     const int64_t beforeDur = clip->timeline.duration();
                     const std::string mode = arguments.value("durationMode", clip->speed ? clip->speed->durationMode : std::string{"ripple"});
+                    const bool defaultPitch = clip->speed ? clip->speed->preservePitch : true;
+                    const bool preservePitch = arguments.value("preservePitch", defaultPitch);
                     std::optional<montaduo::SpeedCurve> curve;
                     if (!arguments.value("clear", false)) {
                         if (arguments.contains("template") && arguments["template"].is_string()) {
                             const double u0 = montaduo::ticksToProjectFrameDouble(clip->sourceStart.pts, clip->sourceStart.timeBase, seq.frameRate);
                             const double u1 = montaduo::ticksToProjectFrameDouble(clip->sourceEnd.pts, clip->sourceEnd.timeBase, seq.frameRate);
                             const double slowSpd = arguments.value("slowSpeed", 0.25);
-                            curve = montaduo::makeSlowMoTemplate(u0, u1, slowSpd, arguments["template"].get<std::string>(), mode);
+                            curve = montaduo::makeSlowMoTemplate(u0, u1, slowSpd, arguments["template"].get<std::string>(), mode, preservePitch);
                         } else if (arguments.contains("keys") && arguments["keys"].is_array()) {
                             montaduo::SpeedCurve sc;
                             sc.durationMode = mode;
-                            sc.preservePitch = false;
+                            sc.preservePitch = preservePitch;
                             sc.keys = arguments["keys"].get<std::vector<montaduo::SpeedKey>>();
                             for (size_t i = 0; i + 1 < sc.keys.size(); ++i) {
                                 if (sc.keys[i].preset != "custom") {
@@ -1849,6 +2343,7 @@ Json handle(const Json& request, ServerState& state) {
                         } else if (clip->speed) {
                             montaduo::SpeedCurve sc = *clip->speed;
                             sc.durationMode = mode;
+                            sc.preservePitch = preservePitch;
                             curve = std::move(sc);
                         }
                     }
@@ -1874,6 +2369,7 @@ Json handle(const Json& request, ServerState& state) {
                                          {"beforeDurationFrames", beforeDur},
                                          {"afterDurationFrames", afterClip ? afterClip->timeline.duration() : int64_t{0}},
                                          {"durationMode", mode},
+                                         {"preservePitch", afterClip && afterClip->speed ? afterClip->speed->preservePitch : preservePitch},
                                          {"changes", changesJson}});
                     }
                 }

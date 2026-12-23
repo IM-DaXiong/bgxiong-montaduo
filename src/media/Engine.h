@@ -14,6 +14,7 @@ std::filesystem::path defaultMltPrefix();
 
 struct EncodeSettings {
     int rate{48000},channels{2},kbps{};
+    std::string hwAccel{"off"};  // "off" | "auto" | "nvenc" | "qsv"
     std::function<void(int)> progress;
 };
 
@@ -74,6 +75,9 @@ struct ExportReport {
     int sampleRate{0};
     bool frameIdsMatch{false};
     bool pulsesMatch{false};
+    bool usedHardwareDecode{false};
+    bool usedHardwareEncode{false};
+    std::string videoCodecUsed;
     std::string notes;
 };
 
