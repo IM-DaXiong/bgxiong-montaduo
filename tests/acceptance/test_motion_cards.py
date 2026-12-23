@@ -114,10 +114,46 @@ def exercise(proc, work, real_bundle=None):
         video = next(f for f in bundle["files"] if f["relativePath"] in scene["artifactRefs"])
         success("create_project", path=str(work / "real"), projectId="p", frameRate=video["fps"],
                 width=video["width"], height=video["height"])
+        width, height, fps = video["width"], video["height"], video["fps"]
+        count = video["frameCount"]
+        base = work / "real-base.mp4"
+        rate = f'{fps["num"]}/{fps["den"]}'
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                        f"color=blue:s={width}x{height}:r={rate}", "-frames:v", str(count + 20),
+                        "-c:v", "libx264", "-preset", "ultrafast", str(base)], check=True)
+        success("import_asset", assetVersionId="base", alias="base", mediaPath=str(base))
+        tb = dict(num=fps["den"], den=fps["num"])
+        op = dict(op="insertClip", trackId="V1", clipId="base", assetVersionId="base",
+                  timeline=dict(begin=0, end=count + 20), sourceStart=dict(pts=0, timeBase=tb),
+                  sourceEnd=dict(pts=count + 20, timeBase=tb))
+        base_edit = success("commit_edit", batch=dict(projectId="p", sequenceId="seq-1",
+                            requestId="base", expectedRevision=0, operations=[op]))
         card = success("import_motion_card", projectId="p", sequenceId="seq-1",
-                       expectedRevision=0, bundleDir=str(real_bundle), sceneId=scene["sceneId"], startFrame=0)
+                       expectedRevision=base_edit["revision"], bundleDir=str(real_bundle),
+                       sceneId=scene["sceneId"], startFrame=10)
         receipt = apply(card)
         verify_media(card, real_bundle)
+        dest = work / "program.mp4"
+        success("export_job", outputPath=str(dest), captions=False, overwrite=True)
+        n = count // 2
+        def pixels(index):
+            return subprocess.check_output(["ffmpeg", "-loglevel", "error", "-i", str(dest),
+                                            "-vf", f"select=eq(n\\,{index})", "-vframes", "1",
+                                            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        pre, mid, post = (pixels(i) for i in (9, 10+n, count+10))
+        assert len(pre) == len(mid) == len(post) == width*height*3
+        source = Image.open(real_bundle / video["relativePath"] / f"frame_{n:06d}.png").convert("RGBA")
+        blank = source.getchannel("A").tobytes()
+        foreground = background = 0
+        for i in range(0, width*height, 17):
+            j = i * 3
+            if blank[i] > 200 and sum(abs(a-b) for a, b in zip(mid[j:j+3], pre[j:j+3])) > 50:
+                foreground += 1
+            elif blank[i] == 0 and mid[j+2] > 200:
+                background += 1
+            assert pre[j+2] > 200 and post[j+2] > 200
+        assert foreground and background, (foreground, background)
+        print("Creator MP4 overlay", dest.stat().st_size, foreground, background, flush=True)
         success("undo", undoToken=receipt["undoToken"], requestId="undo-real")
         assert card["assetVersionId"] not in dump()
         print("Creator scene OK", scene["sceneId"], video["frameCount"], flush=True)
