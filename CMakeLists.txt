@@ -145,6 +145,8 @@ if(MONTADUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cp
   target_include_directories(montaduo_media PRIVATE "${MD_AV_HEADERS}")
   target_link_libraries(montaduo_media PUBLIC montaduo_project PRIVATE SDL2::SDL2 "${MD_avformat}" "${MD_avcodec}" "${MD_avutil}")
   if(MONTADUO_HAVE_QT)
+    target_sources(montaduo_media PRIVATE src/application/MotionCards.cpp)
+    target_compile_definitions(montaduo-mcp PRIVATE MONTADUO_MOTION_CARDS)
     target_link_libraries(montaduo_media PRIVATE Qt6::Gui)
     target_link_libraries(montaduo-cli PRIVATE Qt6::Gui)
     target_compile_definitions(montaduo-cli PRIVATE MONTADUO_CAPTIONS QT_NO_KEYWORDS)

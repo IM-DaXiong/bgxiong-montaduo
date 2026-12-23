@@ -9,6 +9,7 @@
 #include "project/Sha256.h"
 #ifdef MONTADUO_HAS_MEDIA
 #include "media/CutWriteback.h"
+#include "application/MotionCards.h"
 #include "media/MediaRead.h"
 #include "media/QualityCheck.h"
 #include "application/DeliveryCheck.h"
@@ -52,6 +53,25 @@ using montaduo::application::SessionRegistry;
 
 constexpr auto serverId = "bgxiong-montaduo";
 constexpr auto statusTool = "montaduo_connection_status";
+constexpr auto motionInstructions =
+    "剪片时可选用比格熊动态模板库展示重点、数据或步骤，也可以不加。"
+    "模板由单独连接的比格熊 Creator 提供；先在其可用工具中查 motion.library.list，"
+    "按模板字段改图卡，用 motion.scene.save 保存，预览、渲染并用 motion.bundle.export 导出。"
+#ifdef MONTADUO_MOTION_CARDS
+    "使用本机 montaduo_import_motion_card 导入图卡，预演后再提交。"
+#endif
+    "未连接 Creator 时可以继续独立剪辑。";
+
+Json motionCapabilities() {
+    Json info{{"optional", true}, {"provider", "BGXiong Creator"}, {"providerConnection", "check_in_client"},
+              {"instructions", motionInstructions}, {"guide", "montaduo://docs/connect"}};
+#ifdef MONTADUO_MOTION_CARDS
+    info["importTool"] = "montaduo_import_motion_card";
+    info["inputProfile"] = "transparent-png-sequence";
+    info["editTools"] = {"montaduo_preview_edit", "montaduo_commit_edit", "montaduo_dump_sequence", "montaduo_undo"};
+#endif
+    return info;
+}
 constexpr auto guideUri = "montaduo://docs/connect";
 constexpr auto editBatchUri = "montaduo://contracts/roughcut/v1/edit-batch.schema.json";
 constexpr auto observationUri = "montaduo://contracts/roughcut/v1/observation.schema.json";
@@ -329,6 +349,7 @@ Json handle(const Json& request, ServerState& state) {
         const auto version = params.value("protocolVersion", "");
         result = {{"protocolVersion", version == "2025-06-18" ? version : "2025-11-25"},
                   {"capabilities", {{"resources", Json::object()}, {"tools", Json::object()}}},
+                  {"instructions", motionInstructions},
                   {"serverInfo", {{"name", serverId}, {"version", "0.2.0"}}}};
         state.initialized = true;
     } else if (method == "ping") {
@@ -341,7 +362,7 @@ Json handle(const Json& request, ServerState& state) {
         const auto& canvasSchema = parsedSchema(canvasSnapshotSchemaText);
         Json tools = Json::array();
         auto add = [&](const char* n, const char* d, const Json& schema, bool ro) { tools.push_back(toolDef(n, d, schema, ro)); };
-        add(statusTool, "Read the bgxiong-montaduo service identity and available connection scope.", emptyObjectSchema(), true);
+        add(statusTool, "Read service identity, connection scope and optional BGXiong dynamic template workflow (via Creator).", emptyObjectSchema(), true);
         add("montaduo_create_project", "Create a project and attach this MCP session to it.",
             {{"type", "object"},
              {"properties", {{"path", {{"type", "string"}}},
@@ -441,7 +462,25 @@ Json handle(const Json& request, ServerState& state) {
              {"required", Json::array({"path"})},
              {"additionalProperties", false}},
             false);
-        add("montaduo_capabilities", "List compile-time and runtime capability separately.", emptyObjectSchema(), true);
+        add("montaduo_capabilities", "List compile-time and runtime capabilities and the optional BGXiong motion template workflow.", emptyObjectSchema(), true);
+#ifdef MONTADUO_MOTION_CARDS
+        add("montaduo_import_motion_card",
+            "Optional BGXiong motion template. In the connected Creator service, discover motion.library.list, "
+            "edit a scene, render a silent transparent PNG sequence at matching dimensions and frame rate, "
+            "then export a local bundle. Import registers project media only. Preview the returned batch with "
+            "montaduo_preview_edit, then commit it. startFrame is relative to this sequence, defaults to the "
+            "scene start relative to its timeline origin. replaceClipId updates only a matching card on the same interval.",
+            {{"type", "object"},
+             {"properties", {{"projectId", {{"type","string"},{"minLength",1}}},
+                             {"sequenceId", {{"type","string"},{"minLength",1}}},
+                             {"expectedRevision", {{"type","integer"},{"minimum",0}}},
+                             {"bundleDir", {{"type","string"},{"minLength",1},{"description","Absolute local directory containing bundle.json."}}},
+                             {"sceneId", {{"type","string"},{"minLength",1},{"maxLength",64}}},
+                             {"startFrame", {{"type","integer"},{"minimum",0},{"maximum",2147483647}}},
+                             {"replaceClipId", {{"type","string"},{"minLength",1}}}}},
+             {"required",Json::array({"projectId","sequenceId","expectedRevision","bundleDir","sceneId"})},
+             {"additionalProperties",false}}, false);
+#endif
 #ifdef MONTADUO_HAS_MEDIA
         add("montaduo_detect_cuts", "Detect hard cuts on an imported asset and persist candidates. Does not write the timeline.",
             {{"type", "object"},
@@ -838,7 +877,7 @@ Json handle(const Json& request, ServerState& state) {
             if (name == statusTool) {
                 if (!arguments.empty()) return failure(id, -32602, "Unknown tool or unsupported arguments");
                 Json status = {{"serverId", serverId}, {"transport", "stdio"}, {"scope", "connection-discovery"},
-                               {"projectTools", true}, {"guideUri", guideUri}};
+                               {"projectTools", true}, {"guideUri", guideUri}, {"motionTemplates", motionCapabilities()}};
                 if (state.session) {
                     status["projectId"] = state.session->projectId();
                     status["path"] = state.session->root().string();
@@ -1278,6 +1317,7 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall({{"ok", true},
                                  {"serverId", serverId},
                                  {"sameStoreAsCli", true},
+                                 {"motionTemplates", motionCapabilities()},
                                  {"compile", {{"media", compiledMedia}, {"speedRamp", true}, {"batchImport", true}, {"hwAccelExport", compiledMedia}, {"asyncExport", compiledMedia}, {"programEngineCache", compiledMedia}}},
                                  {"runtime", runtimeObj},
                                  {"mediaEngine", compiledMedia ? "mlt-ffmpeg" : "absent"},
@@ -1295,6 +1335,22 @@ Json handle(const Json& request, ServerState& state) {
                                  {"roughCut", Json::array({"run_start", "run_status", "run_observe", "run_stop", "run_finish", "attach_music"})},
                                  {"cutWriteback", compiledMedia ? Json::array({"detect_cuts", "apply_cuts_preview", "apply_cuts_commit"})
                                                                 : Json::array()}});
+#ifdef MONTADUO_MOTION_CARDS
+            } else if (name == "montaduo_import_motion_card") {
+                auto& session = requireSession(state);
+                if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {
+                    result = blocked;
+                } else {
+                    try {
+                        result = okCall(montaduo::application::importMotionCard(session->store(), arguments));
+                    } catch (const std::exception& ex) {
+                        const std::string message(ex.what());
+                        const std::string code = message.starts_with("motion_") ? message : "motion_invalid_bundle";
+                        result = okCall({{"ok",false},{"code",code},{"timelineChanged",false},
+                            {"nextAction","Check project, revision, target track and exported PNG sequence. Read montaduo://docs/connect."}});
+                    }
+                }
+#endif
 #ifdef MONTADUO_HAS_MEDIA
             } else if (name == "montaduo_detect_cuts") {
                 auto& session = requireSession(state);

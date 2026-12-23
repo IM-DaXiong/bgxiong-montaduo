@@ -1448,9 +1448,12 @@ static AssetVersionRecord readBinAsset(const StmtPtr& stmt, const std::filesyste
 std::optional<AssetVersionRecord> ProjectStore::getAssetUnlocked(const Id& assetVersionId) const {
     auto stmt = prepare(db_.get(),
                         "SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,"
-                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,i.kind,i.has_audio,i.sample_rate,i.channels "
+                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,i.kind,i.has_audio,i.sample_rate,i.channels,t.keywords,t.mood,t.synopsis,s.shot_index "
                         "FROM asset_version a LEFT JOIN media_object m ON m.media_object_id=a.media_object_id "
                         "LEFT JOIN asset_media_info i ON i.asset_version_id=a.asset_version_id "
+                        "LEFT JOIN source_node s ON s.source_node_id=a.source_node_id "
+                        "LEFT JOIN intent t ON t.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id "
+                        "ORDER BY x.revision DESC,x.rowid DESC LIMIT 1) "
                         "WHERE a.asset_version_id=?");
     bindText(stmt.get(), 1, assetVersionId);
     if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
