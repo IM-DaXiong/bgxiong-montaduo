@@ -26,7 +26,10 @@ if (-not $thirdParty) {
   }
 }
 
-$LauncherName = "bgxiong-montaduo-启动.cmd"
+# Resolve by ASCII wildcard: Windows PowerShell 5.1 misreads non-ASCII literals in this UTF-8 file without BOM.
+$launcherMatches = @(Get-ChildItem -LiteralPath $Repo -File | Where-Object { $_.Name -like "bgxiong-montaduo-*.cmd" })
+if ($launcherMatches.Count -ne 1) { throw "Expected exactly one bgxiong-montaduo-*.cmd launcher in $Repo, found $($launcherMatches.Count)." }
+$LauncherName = $launcherMatches[0].Name
 
 function Get-VsWhere {
   Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -142,8 +145,9 @@ foreach ($name in @("montaduo-cli.exe","montaduo-mcp.exe","montaduo-app.exe","mo
     $copied += $name
   }
 }
-$guide = Join-Path $Repo "src\agent\接入说明.md"
-if (Test-Path $guide) { Copy-Item $guide -Destination $Dest -Force }
+$guideMatches = @(Get-ChildItem -LiteralPath (Join-Path $Repo "src\agent") -File -Filter "*.md")
+if ($guideMatches.Count -eq 1) { Copy-Item -LiteralPath $guideMatches[0].FullName -Destination $Dest -Force }
+
 $registerScript = Join-Path $Repo "scripts\register-mcp.ps1"
 if (Test-Path $registerScript) { Copy-Item $registerScript -Destination $Dest -Force }
 $roughContracts = Join-Path $Repo "contracts\roughcut"

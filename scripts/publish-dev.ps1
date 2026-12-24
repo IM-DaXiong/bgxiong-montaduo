@@ -5,6 +5,51 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Get-RelativePath {
+    # Windows PowerShell 5.1 runs on .NET Framework, which has no [IO.Path]::GetRelativePath.
+    # Behave like that API: normalize both paths, compare case-insensitively on Windows,
+    # return '.' when they are the same, and return the full target path when the roots differ.
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativeTo,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path
+    )
+    if ([string]::IsNullOrEmpty($RelativeTo)) { throw [ArgumentException]::new('RelativeTo must not be empty.', 'RelativeTo') }
+    if ([string]::IsNullOrEmpty($Path)) { throw [ArgumentException]::new('Path must not be empty.', 'Path') }
+
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $separators = [char[]]@($separator, [IO.Path]::AltDirectorySeparatorChar)
+    $comparison = [StringComparison]::OrdinalIgnoreCase
+    $basePath = [IO.Path]::GetFullPath($RelativeTo)
+    $targetPath = [IO.Path]::GetFullPath($Path)
+    $baseRoot = [IO.Path]::GetPathRoot($basePath)
+    $targetRoot = [IO.Path]::GetPathRoot($targetPath)
+    if (-not [string]::Equals($baseRoot, $targetRoot, $comparison)) { return $targetPath }
+
+    $baseParts = @($basePath.Substring($baseRoot.Length).Split($separators, [StringSplitOptions]::RemoveEmptyEntries))
+    $targetParts = @($targetPath.Substring($targetRoot.Length).Split($separators, [StringSplitOptions]::RemoveEmptyEntries))
+    $common = 0
+    $limit = [Math]::Min($baseParts.Count, $targetParts.Count)
+    while ($common -lt $limit -and [string]::Equals([string]$baseParts[$common], [string]$targetParts[$common], $comparison)) { $common++ }
+
+    $segments = New-Object 'System.Collections.Generic.List[string]'
+    for ($i = $common; $i -lt $baseParts.Count; $i++) { [void]$segments.Add('..') }
+    for ($i = $common; $i -lt $targetParts.Count; $i++) { [void]$segments.Add([string]$targetParts[$i]) }
+    if ($segments.Count -eq 0) { return '.' }
+    return [string]::Join([string]$separator, $segments.ToArray())
+}
+
+function Find-RepoFile {
+    # Locate a repo file by ASCII wildcard so the script does not depend on how Windows
+    # PowerShell 5.1 decodes non-ASCII literals in a UTF-8 file without BOM.
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][string]$Pattern
+    )
+    $found = @(Get-ChildItem -LiteralPath $Directory -File | Where-Object { $_.Name -like $Pattern })
+    if ($found.Count -ne 1) { throw "Expected exactly one file matching $Pattern in $Directory, found $($found.Count)." }
+    return $found[0]
+}
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Build) { $Build = Join-Path $repo 'build/windows-msvc-x64-release' }
 $Build = (Resolve-Path -LiteralPath $Build).Path
@@ -78,7 +123,7 @@ try {
     $exe = Join-Path $payload 'montaduo-app.exe'
     $required = @(Get-ChildItem -LiteralPath $payload -Recurse -File |
         Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('montaduo-app.exe', 'actions.json') } |
-        ForEach-Object { [IO.Path]::GetRelativePath($payload, $_.FullName).Replace('\', '/') })
+        ForEach-Object { (Get-RelativePath $payload $_.FullName).Replace('\', '/') })
     $receipt = [ordered]@{
         schemaVersion = 1
         sourceCommit = $commit
@@ -87,7 +132,7 @@ try {
         requiredFiles = $required
     }
     [IO.File]::WriteAllText((Join-Path $payload 'montaduo.build.json'), ($receipt | ConvertTo-Json))
-    $launcher = Get-Item -LiteralPath (Join-Path $repo 'bgxiong-montaduo-启动.cmd')
+    $launcher = Find-RepoFile $repo 'bgxiong-montaduo-*.cmd'
     Copy-Item -LiteralPath $launcher.FullName -Destination $root -Force
 
     $previousPointer = $null
@@ -100,7 +145,12 @@ try {
     $temporary = Join-Path $root ('.current-' + $generation)
     [IO.File]::WriteAllText($temporary, $generation + [Environment]::NewLine)
     try {
-        [IO.File]::Move($temporary, $pointer, $true)
+        # .NET Framework (Windows PowerShell 5.1) has no File.Move(source, dest, overwrite).
+        if ([IO.File]::Exists($pointer)) {
+            [IO.File]::Replace($temporary, $pointer, [NullString]::Value)
+        } else {
+            [IO.File]::Move($temporary, $pointer)
+        }
         if (Test-Path -LiteralPath $register) {
             & $register -PackageRoot $payload | Out-Host
         }
