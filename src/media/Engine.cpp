@@ -2107,10 +2107,24 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
     if (!fr) return false;
     int w = (maxW > 0) ? maxW : profile->width;
     int h = (maxH > 0) ? maxH : profile->height;
-    const bool ok = readRgb(fr, profile, w, h, rgb);
+    std::vector<uint8_t> rawRgb;
+    const bool ok = readRgb(fr, profile, w, h, rawRgb);
     if (ok) {
-        width = w;
-        height = h;
+        // readRgb overwrites w/h with the decoded frame size; downscale when exceeding caller bounds.
+        if (w > 0 && h > 0 && ((maxW > 0 && w > maxW) || (maxH > 0 && h > maxH))) {
+            const double scaleW = (maxW > 0) ? static_cast<double>(maxW) / static_cast<double>(w) : 1.0;
+            const double scaleH = (maxH > 0) ? static_cast<double>(maxH) / static_cast<double>(h) : 1.0;
+            const double scale = std::min(scaleW, scaleH);
+            const int tw = std::max(2, static_cast<int>(std::floor(w * scale)) & ~1);
+            const int th = std::max(2, static_cast<int>(std::floor(h * scale)) & ~1);
+            downscaleRgbBilinear(rawRgb, w, h, rgb, tw, th);
+            width = tw;
+            height = th;
+        } else {
+            rgb = std::move(rawRgb);
+            width = w;
+            height = h;
+        }
     }
     mlt_frame_close(fr);
     harvestHwFlag();

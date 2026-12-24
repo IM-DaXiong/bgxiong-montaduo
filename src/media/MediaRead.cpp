@@ -169,9 +169,15 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
     const int targetW = info.width > 0 ? info.width : 1920;
     const int targetH = info.height > 0 ? info.height : 1080;
     const int maxD = std::clamp(maxDimension > 0 ? maxDimension : 640, 64, 3840);
-    const std::string keyInput = assetVersionId + "|" + pathToUtf8(file) + "|" +
-                                 std::to_string(std::filesystem::file_size(file, ec)) + "|" + std::to_string(maxD);
-    const std::string cacheKey = project::sha256Bytes(keyInput).substr(0, 16);
+    std::string framesSig;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        if (i) framesSig.push_back(',');
+        framesSig += std::to_string(frames[i]);
+    }
+    const std::string baseKeyInput = assetVersionId + "|" + pathToUtf8(file) + "|" +
+                                     std::to_string(std::filesystem::file_size(file, ec)) + "|" + std::to_string(maxD);
+    const std::string cacheKey = project::sha256Bytes(baseKeyInput).substr(0, 16);
+    const std::string sheetKey = project::sha256Bytes(baseKeyInput + "|sheet|" + framesSig).substr(0, 16);
     const auto outDir = cacheDir / ("src-" + cacheKey);
     std::filesystem::create_directories(outDir, ec);
 
@@ -232,10 +238,11 @@ nlohmann::json readSourceFrames(const std::filesystem::path& file,
         {"artifacts", artifacts}
     };
     if (makeContactSheet && !tiles.empty()) {
-        const auto sheetPath = outDir / "contact-sheet.ppm";
+        const auto sheetPath = outDir / ("contact-sheet-" + sheetKey + ".ppm");
         if (writeContactSheetPpm(sheetPath, tiles)) {
             out["contactSheetPath"] = pathToUtf8(sheetPath);
             out["outputPath"] = pathToUtf8(sheetPath);
+            out["sheetKey"] = sheetKey;
         }
     }
     if (!out.contains("outputPath") && !artifacts.empty()) {
@@ -490,9 +497,15 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
         }
     }
     const int maxD = std::clamp(maxDimension > 0 ? maxDimension : 640, 64, 3840);
-    const std::string keyInput = sequence.sequenceId + "|rev" + std::to_string(sequence.revision) + "|" +
-                                 mediaInputsDigest(mediaInputs) + "|" + std::to_string(maxD);
-    const std::string cacheKey = project::sha256Bytes(keyInput).substr(0, 16);
+    std::string framesSig;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        if (i) framesSig.push_back(',');
+        framesSig += std::to_string(frames[i]);
+    }
+    const std::string baseKeyInput = sequence.sequenceId + "|rev" + std::to_string(sequence.revision) + "|" +
+                                     mediaInputsDigest(mediaInputs) + "|" + std::to_string(maxD);
+    const std::string cacheKey = project::sha256Bytes(baseKeyInput).substr(0, 16);
+    const std::string sheetKey = project::sha256Bytes(baseKeyInput + "|sheet|" + framesSig).substr(0, 16);
     const auto outDir = cacheDir / ("prog-" + sequence.sequenceId + "-r" + std::to_string(sequence.revision) + "-" + cacheKey);
     std::error_code ec;
     std::filesystem::create_directories(outDir, ec);
@@ -532,10 +545,11 @@ nlohmann::json reviewProgramFrames(const Sequence& sequence,
         {"artifacts", artifacts}
     };
     if (makeContactSheet && !tiles.empty()) {
-        const auto sheetPath = outDir / "program-contact-sheet.ppm";
+        const auto sheetPath = outDir / ("program-contact-sheet-" + sheetKey + ".ppm");
         if (writeContactSheetPpm(sheetPath, tiles)) {
             out["contactSheetPath"] = pathToUtf8(sheetPath);
             out["outputPath"] = pathToUtf8(sheetPath);
+            out["sheetKey"] = sheetKey;
         }
     }
     if (!out.contains("outputPath") && !artifacts.empty()) {

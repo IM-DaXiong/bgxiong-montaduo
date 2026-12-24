@@ -39,6 +39,8 @@ struct QualityReport {
     int64_t revision{0};
     int64_t rangeStart{0};
     int64_t rangeEnd{0};
+    std::string coverage{"timelineOnly"}; // timelineOnly | mediaChecked | mediaMissing | mediaDecodeFailed
+    std::string mediaError;
     std::vector<QualityIssue> timelineIssues;
     std::vector<QualityIssue> mediaIssues;
 };

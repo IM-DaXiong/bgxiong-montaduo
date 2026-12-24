@@ -4,3 +4,5 @@ inline constexpr char observationSchemaText[] = R"SCHEMA(@observation_schema@)SC
 inline constexpr char canvasSnapshotSchemaText[] = R"SCHEMA(@canvas_snapshot_schema@)SCHEMA";
 inline constexpr char mediaReadSchemaText[] = R"SCHEMA(@media_read_schema@)SCHEMA";
 inline constexpr char jobSchemaText[] = R"SCHEMA(@job_schema@)SCHEMA";
+inline constexpr char decisionsSchemaText[] = R"SCHEMA(@decisions_schema@)SCHEMA";
+inline constexpr char episodeReviewSchemaText[] = R"SCHEMA(@episode_review_schema@)SCHEMA";

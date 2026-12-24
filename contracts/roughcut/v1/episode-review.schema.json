@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "montaduo://contracts/roughcut/v1/episode-review.schema.json",
+  "title": "EpisodeReviewRequest",
+  "type": "object",
+  "required": ["assetVersionIds"],
+  "properties": {
+    "assetVersionIds": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "samples": {
+      "type": "array",
+      "items": { "enum": ["first", "mid", "last"] },
+      "default": ["first", "mid", "last"]
+    },
+    "maxDimension": {
+      "type": "integer",
+      "minimum": 64,
+      "maximum": 3840,
+      "default": 240
+    },
+    "maxTilesPerPage": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 64,
+      "default": 24
+    },
+    "maxPagePixels": {
+      "type": "integer",
+      "minimum": 65536,
+      "default": 4147200
+    },
+    "includeAudioSummary": {
+      "type": "boolean",
+      "default": false
+    },
+    "view": {
+      "enum": ["summary", "full"],
+      "default": "summary"
+    }
+  },
+  "additionalProperties": false
+}

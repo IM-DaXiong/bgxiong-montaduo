@@ -24,7 +24,8 @@ public:
                                         const std::string& requestId,
                                         const std::string& trackId = "V1",
                                         Rational sequenceFps = {24, 1},
-                                        const std::vector<std::pair<int64_t, int64_t>>& forbiddenRanges = {});
+                                        const std::vector<std::pair<int64_t, int64_t>>& forbiddenRanges = {},
+                                        bool strict = false);
 };
 
 }  // namespace montaduo::application

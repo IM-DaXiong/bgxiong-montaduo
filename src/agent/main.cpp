@@ -1,4 +1,5 @@
 ﻿#include "application/Session.h"
+#include "application/ReceiptView.h"
 #include "application/RoughCutRun.h"
 #include "application/MusicAttach.h"
 #include "application/ProgramUpdate.h"
@@ -78,6 +79,8 @@ constexpr auto observationUri = "montaduo://contracts/roughcut/v1/observation.sc
 constexpr auto canvasUri = "montaduo://contracts/roughcut/v1/canvas-snapshot.schema.json";
 constexpr auto mediaReadUri = "montaduo://contracts/roughcut/v1/media-read.schema.json";
 constexpr auto jobUri = "montaduo://contracts/roughcut/v1/job.schema.json";
+constexpr auto decisionsUri = "montaduo://contracts/roughcut/v1/decisions.schema.json";
+constexpr auto episodeReviewUri = "montaduo://contracts/roughcut/v1/episode-review.schema.json";
 
 struct AsyncExportTask {
     std::string jobId;
@@ -119,6 +122,27 @@ struct ServerState {
     void clearProgramCache() {}
 #endif
     std::unordered_map<std::string, std::shared_ptr<AsyncExportTask>> asyncExports;
+    struct ScopedPlanRef {
+        std::string instanceKey;
+        std::string sequenceId;
+        int64_t expectedRevision{0};
+        Json batch;
+    };
+    struct ScopedPreviewRef {
+        std::string instanceKey;
+        std::string sequenceId;
+        int64_t expectedRevision{0};
+        std::string batchDigest;
+        Json batch;
+    };
+    struct ScopedReceiptRef {
+        std::string instanceKey;
+        std::string kind;
+        Json full;
+    };
+    std::unordered_map<std::string, ScopedPlanRef> plans;
+    std::unordered_map<std::string, ScopedPreviewRef> previews;
+    std::unordered_map<std::string, ScopedReceiptRef> receipts;
     ~ServerState() {
         for (auto& [id, task] : asyncExports) {
             if (task) {
@@ -384,16 +408,14 @@ Json handle(const Json& request, ServerState& state) {
              {"additionalProperties", false}},
             false);
         add("montaduo_project_status", "Read the open project's path, revision and sequences.", emptyObjectSchema(), true);
-        add("montaduo_preview_edit", "Preview an edit batch without writing. Check advertised operations first. Frame ranges are half-open. setCaptions replaces all cues.",
+        add("montaduo_preview_edit", "Preview an edit batch (or planRef) without writing. Pass exactly one of batch or planRef.",
             {{"type", "object"},
-             {"properties", {{"batch", editSchema}}},
-             {"required", Json::array({"batch"})},
+             {"properties", {{"batch", editSchema}, {"planRef", {{"type", "string"}}}}},
              {"additionalProperties", true}},
             true);
-        add("montaduo_commit_edit", "Commit an edit batch through the same ProjectStore as the CLI.",
+        add("montaduo_commit_edit", "Commit an edit batch (or previewRef) through the same ProjectStore as the CLI. Pass exactly one of batch or previewRef.",
             {{"type", "object"},
-             {"properties", {{"batch", editSchema}, {"runId", {{"type", "string"}}}}},
-             {"required", Json::array({"batch"})},
+             {"properties", {{"batch", editSchema}, {"previewRef", {{"type", "string"}}}, {"runId", {{"type", "string"}}}, {"view", {{"type", "string"}, {"enum", Json::array({"summary", "full"})}}}}},
              {"additionalProperties", true}},
             false);
         add("montaduo_undo", "Undo the last committed edit in this process.",
@@ -450,9 +472,9 @@ Json handle(const Json& request, ServerState& state) {
              {"required", Json::array({"items"})},
              {"additionalProperties", true}},
             false);
-        add("montaduo_import_canvas", "Import a canvas snapshot. Partial pages cannot refresh the current set.",
+        add("montaduo_import_canvas", "Import a canvas snapshot. Partial pages cannot refresh the current set. Set bindProjectMedia=true when files are already frozen inside <project>/media/.",
             {{"type", "object"},
-             {"properties", {{"snapshot", canvasSchema}, {"refreshCurrent", {{"type", "boolean"}}}}},
+             {"properties", {{"snapshot", canvasSchema}, {"refreshCurrent", {{"type", "boolean"}}}, {"bindProjectMedia", {{"type", "boolean"}}}}},
              {"required", Json::array({"snapshot"})},
              {"additionalProperties", true}},
             false);
@@ -609,7 +631,7 @@ Json handle(const Json& request, ServerState& state) {
                {"patches", {{"type", "array"}, {"items", {{"type", "object"}}}}}}},
              {"required", Json::array({"expectedRevision", "requestId", "patches"})}},
             false);
-        add("montaduo_plan_decisions", "Translate decisions.schema.json into a real nested-SourceTime EditBatch using exact rational math (no 30s cutoff) with decisionId->clipId bindings.",
+        add("montaduo_plan_decisions", "Translate decisions.schema.json into a real nested-SourceTime EditBatch using exact rational math (no 30s cutoff) with decisionId->clipId bindings and an instance-scoped planRef.",
             {{"type", "object"},
              {"properties",
               {{"decisionsDoc", {{"type", "object"}}},
@@ -617,8 +639,19 @@ Json handle(const Json& request, ServerState& state) {
                {"trackId", {{"type", "string"}}},
                {"requestId", {{"type", "string"}}},
                {"expectedRevision", {{"type", "integer"}}},
+               {"strict", {{"type", "boolean"}}},
                {"forbiddenRanges", {{"type", "array"}}}}},
              {"required", Json::array({"decisionsDoc", "requestId"})}},
+            true);
+        add("montaduo_receipt_detail", "Read a paginated array section from an instance-scoped receiptRef returned by a summary-view tool call.",
+            {{"type", "object"},
+             {"properties",
+              {{"receiptRef", {{"type", "string"}}},
+               {"section", {{"type", "string"}}},
+               {"offset", {{"type", "integer"}, {"minimum", 0}}},
+               {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 200}}}}},
+             {"required", Json::array({"receiptRef", "section"})},
+             {"additionalProperties", false}},
             true);
         add("montaduo_job_cancel", "Cancel a pending or running job by jobId.",
             {{"type", "object"},
@@ -939,47 +972,107 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "montaduo_preview_edit") {
                 auto& session = requireSession(state);
                 auto& store = session->store();
-                if (!arguments.contains("batch") || !arguments["batch"].is_object()) {
+                const std::string instanceKey = store.root().string() + "|" + session->projectId();
+                const bool hasBatch = arguments.contains("batch") && !arguments["batch"].is_null();
+                const bool hasPlanRef = arguments.contains("planRef") && !arguments["planRef"].is_null();
+                if (hasBatch == hasPlanRef) {
                     result = okCall({{"ok", false}, {"code", "invalid_arguments"},
-                                     {"message", "batch object is required"},
-                                     {"nextAction", "Pass a batch object with projectId, sequenceId, requestId, expectedRevision and operations."}});
+                                     {"message", "Pass exactly one of batch or planRef (not both and not neither)."}});
                 } else {
-                    const auto& b = arguments["batch"];
-                    std::string missing;
-                    if (!b.contains("projectId") || !b["projectId"].is_string() || b["projectId"].get<std::string>().empty()) missing = "batch.projectId";
-                    else if (!b.contains("sequenceId") || !b["sequenceId"].is_string()) missing = "batch.sequenceId";
-                    else if (!b.contains("requestId") || !b["requestId"].is_string()) missing = "batch.requestId";
-                    else if (!b.contains("expectedRevision") || !b["expectedRevision"].is_number_integer()) missing = "batch.expectedRevision";
-                    else if (!b.contains("operations") || !b["operations"].is_array()) missing = "batch.operations";
-                    if (!missing.empty()) {
+                    Json b;
+                    bool resolvedOk = true;
+                    if (hasPlanRef) {
+                        const auto ref = arguments.value("planRef", std::string{});
+                        auto pit = state.plans.find(ref);
+                        if (pit == state.plans.end() || pit->second.instanceKey != instanceKey) {
+                            result = okCall({{"ok", false}, {"code", "plan_ref_invalid_or_expired"},
+                                             {"message", "planRef not found for current project instance"}});
+                            resolvedOk = false;
+                        } else {
+                            b = pit->second.batch;
+                        }
+                    } else if (!arguments["batch"].is_object()) {
                         result = okCall({{"ok", false}, {"code", "invalid_arguments"},
-                                         {"message", "missing or invalid required field: " + missing},
-                                         {"activeProjectId", session->projectId()},
-                                         {"nextAction", "Include " + missing + " in batch (active projectId is '" + session->projectId() + "')."}});
+                                         {"message", "batch object is required"}});
+                        resolvedOk = false;
                     } else {
-                const auto preview = store.preview(montaduo::batchFromJson(b));
-                Json changes = Json::array();
-                for (const auto& ch : preview.changes) changes.push_back(montaduo::changeToJson(ch));
-                Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", changes}};
-                if (preview.error) {
-                    Json error = {{"code", preview.error->code}, {"message", preview.error->message}};
-                    if (preview.error->expected) error["expected"] = *preview.error->expected;
-                    if (preview.error->actual) error["actual"] = *preview.error->actual;
-                    out["error"] = withNext(std::move(error));
-                }
-                result = okCall(out);
+                        b = arguments["batch"];
+                    }
+                    if (resolvedOk) {
+                        std::string missing;
+                        if (!b.contains("projectId") || !b["projectId"].is_string() || b["projectId"].get<std::string>().empty()) missing = "batch.projectId";
+                        else if (!b.contains("sequenceId") || !b["sequenceId"].is_string()) missing = "batch.sequenceId";
+                        else if (!b.contains("requestId") || !b["requestId"].is_string()) missing = "batch.requestId";
+                        else if (!b.contains("expectedRevision") || !b["expectedRevision"].is_number_integer()) missing = "batch.expectedRevision";
+                        else if (!b.contains("operations") || !b["operations"].is_array()) missing = "batch.operations";
+                        if (!missing.empty()) {
+                            result = okCall({{"ok", false}, {"code", "invalid_arguments"},
+                                             {"message", "missing or invalid required field: " + missing},
+                                             {"activeProjectId", session->projectId()},
+                                             {"nextAction", "Include " + missing + " in batch (active projectId is '" + session->projectId() + "')."}});
+                        } else {
+                            const auto preview = store.preview(montaduo::batchFromJson(b));
+                            Json changes = Json::array();
+                            for (const auto& ch : preview.changes) changes.push_back(montaduo::changeToJson(ch));
+                            Json out = {{"ok", preview.ok}, {"revision", preview.unchangedRevision}, {"changes", changes}};
+                            if (preview.ok) {
+                                const std::string batchDigest = montaduo::project::sha256Bytes(b.dump());
+                                const std::string previewRef = "prv_" + montaduo::project::sha256Bytes(instanceKey + "|" + batchDigest + "|" + std::to_string(preview.unchangedRevision)).substr(0, 16);
+                                state.previews[previewRef] = {instanceKey, b.value("sequenceId", std::string{}), b.value("expectedRevision", int64_t{0}), batchDigest, b};
+                                out["previewRef"] = previewRef;
+                            }
+                            if (preview.error) {
+                                Json error = {{"code", preview.error->code}, {"message", preview.error->message}};
+                                if (preview.error->expected) error["expected"] = *preview.error->expected;
+                                if (preview.error->actual) error["actual"] = *preview.error->actual;
+                                out["error"] = withNext(std::move(error));
+                            }
+                            result = okCall(out);
+                        }
                     }
                 }
             } else if (name == "montaduo_commit_edit") {
                 auto& session = requireSession(state);
-                auto batchJson = arguments.at("batch");
-                if (arguments.contains("runId")) batchJson["runId"] = arguments.at("runId");
-                const auto runId = batchJson.value("runId", "");
-                const auto sequenceId = batchJson.value("sequenceId", "");
-                if (Json blocked = managedBlock(*session, runId, sequenceId, true); blocked.is_object()) {
-                    result = blocked;
+                const std::string instanceKey = session->store().root().string() + "|" + session->projectId();
+                const bool hasBatch = arguments.contains("batch") && !arguments["batch"].is_null();
+                const bool hasPreviewRef = arguments.contains("previewRef") && !arguments["previewRef"].is_null();
+                if (hasBatch == hasPreviewRef) {
+                    result = okCall({{"ok", false}, {"code", "invalid_arguments"},
+                                     {"message", "Pass exactly one of batch or previewRef (not both and not neither)."}});
                 } else {
-                    result = okCall(commitOut(session->store().commit(montaduo::batchFromJson(batchJson))));
+                    Json batchJson;
+                    bool resolvedOk = true;
+                    if (hasPreviewRef) {
+                        const auto ref = arguments.value("previewRef", std::string{});
+                        auto pit = state.previews.find(ref);
+                        if (pit == state.previews.end() || pit->second.instanceKey != instanceKey) {
+                            result = okCall({{"ok", false}, {"code", "preview_ref_invalid_or_expired"},
+                                             {"message", "previewRef not found for current project instance"}});
+                            resolvedOk = false;
+                        } else {
+                            batchJson = pit->second.batch;
+                        }
+                    } else {
+                        batchJson = arguments.at("batch");
+                    }
+                    if (resolvedOk) {
+                        if (arguments.contains("runId")) batchJson["runId"] = arguments.at("runId");
+                        const auto runId = batchJson.value("runId", "");
+                        const auto sequenceId = batchJson.value("sequenceId", "");
+                        if (Json blocked = managedBlock(*session, runId, sequenceId, true); blocked.is_object()) {
+                            result = blocked;
+                        } else {
+                            Json fullOut = commitOut(session->store().commit(montaduo::batchFromJson(batchJson)));
+                            const std::string view = arguments.value("view", std::string{"full"});
+                            if (view == "summary") {
+                                const std::string receiptRef = "rcp_" + montaduo::project::sha256Bytes(instanceKey + "|" + fullOut.dump()).substr(0, 16);
+                                state.receipts[receiptRef] = {instanceKey, "commit_edit", fullOut};
+                                result = okCall(montaduo::application::projectReceiptSummary(fullOut, receiptRef, "commit_edit"));
+                            } else {
+                                result = okCall(fullOut);
+                            }
+                        }
+                    }
                 }
             } else if (name == "montaduo_run_start") {
                 auto& session = requireSession(state);
@@ -1262,6 +1355,7 @@ Json handle(const Json& request, ServerState& state) {
                 } else {
                     const auto snapshot = arguments.at("snapshot");
                     const bool refresh = arguments.value("refreshCurrent", false);
+                    const bool bindProjectMedia = arguments.value("bindProjectMedia", false);
                     const bool partial = snapshot.value("partial", false) ||
                                          (snapshot.contains("nextPageToken") && snapshot["nextPageToken"].is_string() &&
                                           !snapshot["nextPageToken"].get<std::string>().empty()) ||
@@ -1270,6 +1364,46 @@ Json handle(const Json& request, ServerState& state) {
                         result = okCall(withNext({{"ok", false},
                                                   {"code", "partial_snapshot_cannot_refresh"},
                                                   {"message", "a partial story page cannot refresh the whole current set"}}));
+                    } else if (bindProjectMedia) {
+                        if (refresh) {
+                            result = okCall(withNext({{"ok", false},
+                                                      {"code", "bind_project_media_cannot_refresh"},
+                                                      {"message", "bindProjectMedia only supports partial isolated project imports"}}));
+                        } else {
+                            // Validate every relativeMediaPath resolves strictly inside <projectRoot>/media/.
+                            std::error_code ec;
+                            const auto projectRoot = std::filesystem::weakly_canonical(session->store().root(), ec);
+                            const auto mediaRoot = std::filesystem::weakly_canonical(projectRoot / "media", ec);
+                            bool valid = snapshot.contains("versions") && snapshot["versions"].is_array();
+                            std::string badReason;
+                            if (valid) {
+                                for (const auto& v : snapshot["versions"]) {
+                                    const std::string rel = v.value("relativeMediaPath", std::string{});
+                                    if (rel.empty() || rel.find("..") != std::string::npos) {
+                                        valid = false;
+                                        badReason = "relativeMediaPath missing or contains traversal";
+                                        break;
+                                    }
+                                    const auto resolved = std::filesystem::weakly_canonical(projectRoot / rel, ec);
+                                    const auto rStr = resolved.generic_string();
+                                    const auto mStr = mediaRoot.generic_string();
+                                    if (ec || rStr.rfind(mStr + "/", 0) != 0 || !std::filesystem::is_regular_file(resolved, ec)) {
+                                        valid = false;
+                                        badReason = "relativeMediaPath outside project media/ or missing: " + rel;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!valid) {
+                                result = okCall(withNext({{"ok", false},
+                                                          {"code", "invalid_project_media_binding"},
+                                                          {"message", badReason.empty() ? "invalid versions array" : badReason}}));
+                            } else {
+                                auto report = session->store().importCanvasReport(snapshot, false);
+                                report["boundProjectMedia"] = true;
+                                result = okCall(report);
+                            }
+                        }
                     } else {
                         result = okCall(session->store().importCanvasReport(snapshot, refresh));
                     }
@@ -1833,8 +1967,15 @@ Json handle(const Json& request, ServerState& state) {
                         if (fr.is_object()) forb.push_back({fr.value("begin", int64_t{0}), fr.value("end", int64_t{0})});
                     }
                 }
+                const bool strict = arguments.value("strict", false);
                 auto planned = montaduo::application::RoughCutPlanner::planDecisions(
-                    arguments.at("decisionsDoc"), store.projectId(), seqId, expRev, reqId, trackId, seq.frameRate, forb);
+                    arguments.at("decisionsDoc"), store.projectId(), seqId, expRev, reqId, trackId, seq.frameRate, forb, strict);
+                if (planned.value("ok", false)) {
+                    const std::string instanceKey = store.root().string() + "|" + sess->projectId();
+                    const std::string planRef = "pln_" + montaduo::project::sha256Bytes(instanceKey + "|" + reqId + "|" + planned["batch"].dump()).substr(0, 16);
+                    state.plans[planRef] = {instanceKey, seqId, expRev, planned["batch"]};
+                    planned["planRef"] = planRef;
+                }
                 if (planned.value("ok", false) && planned.contains("decisionBindings") && !planned["decisionBindings"].empty()) {
                     montaduo::project::AnalysisRecord trace;
                     trace.analysisId = "decision-trace-" + reqId;
@@ -1849,6 +1990,20 @@ Json handle(const Json& request, ServerState& state) {
                     planned["traceAnalysisId"] = trace.analysisId;
                 }
                 result = okCall(planned);
+            } else if (name == "montaduo_receipt_detail") {
+                auto sess = requireSession(state);
+                const std::string instanceKey = sess->store().root().string() + "|" + sess->projectId();
+                const std::string ref = arguments.value("receiptRef", std::string{});
+                const std::string section = arguments.value("section", std::string{});
+                const size_t offset = static_cast<size_t>(std::max<int64_t>(0, arguments.value("offset", int64_t{0})));
+                const size_t limit = static_cast<size_t>(std::max<int64_t>(1, arguments.value("limit", int64_t{50})));
+                auto rit = state.receipts.find(ref);
+                if (rit == state.receipts.end() || rit->second.instanceKey != instanceKey) {
+                    result = okCall({{"ok", false}, {"code", "receipt_ref_invalid_or_expired"},
+                                     {"message", "receiptRef not found for current project instance"}});
+                } else {
+                    result = okCall(montaduo::application::paginateReceiptSection(rit->second.full, section, offset, limit));
+                }
             } else if (name == "montaduo_job_cancel") {
                 auto& store = requireSession(state)->store();
                 const auto jid = arguments.at("jobId").get<std::string>();
@@ -2465,7 +2620,9 @@ Json handle(const Json& request, ServerState& state) {
                                 {{"uri", observationUri}, {"name", "observation.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", canvasUri}, {"name", "canvas-snapshot.schema.json"}, {"mimeType", "application/schema+json"}},
                                 {{"uri", mediaReadUri}, {"name", "media-read.schema.json"}, {"mimeType", "application/schema+json"}},
-                                {{"uri", jobUri}, {"name", "job.schema.json"}, {"mimeType", "application/schema+json"}}})}};
+                                {{"uri", jobUri}, {"name", "job.schema.json"}, {"mimeType", "application/schema+json"}},
+                                {{"uri", decisionsUri}, {"name", "decisions.schema.json"}, {"mimeType", "application/schema+json"}},
+                                {{"uri", episodeReviewUri}, {"name", "episode-review.schema.json"}, {"mimeType", "application/schema+json"}}})}};
     } else if (method == "resources/read") {
         const auto uri = params.value("uri", "");
         if (uri == guideUri) {
@@ -2480,6 +2637,10 @@ Json handle(const Json& request, ServerState& state) {
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", mediaReadSchemaText}}})}};
         } else if (uri == jobUri) {
             result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", jobSchemaText}}})}};
+        } else if (uri == decisionsUri) {
+            result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", decisionsSchemaText}}})}};
+        } else if (uri == episodeReviewUri) {
+            result = {{"contents", Json::array({{{"uri", uri}, {"mimeType", "application/schema+json"}, {"text", episodeReviewSchemaText}}})}};
         } else {
             return failure(id, -32002, "Resource not found");
         }

@@ -241,19 +241,22 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
     }
 
     // Atomic promotion (on Windows, replace existing only when overwrite=true).
+    // Keep per-job backup until AFTER final post-promote SHA-256 verification succeeds.
+    std::filesystem::path backup;
+    bool hasBackup = false;
     if (req.overwrite && std::filesystem::exists(snap.finalPath, ec)) {
-        std::filesystem::path backup = snap.finalPath;
-        backup += L".old-bak";
+        backup = snap.finalPath;
+        backup += L"." + std::filesystem::path(req.jobId).wstring() + L".old-bak";
         std::filesystem::remove(backup, ec);
         std::filesystem::rename(snap.finalPath, backup, ec);
         if (ec) return fail("promote_failed", "cannot stage existing target backup: " + ec.message());
+        hasBackup = true;
         std::filesystem::rename(snap.tempPath, snap.finalPath, ec);
         if (ec) {
             std::error_code rb;
             std::filesystem::rename(backup, snap.finalPath, rb);
             return fail("promote_failed", "cannot promote temp file: " + ec.message());
         }
-        std::filesystem::remove(backup, ec);
     } else {
         std::filesystem::rename(snap.tempPath, snap.finalPath, ec);
         if (ec) return fail("promote_failed", "cannot promote temp file: " + ec.message());
@@ -267,11 +270,23 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         ? project::sha256File(snap.finalPath)
         : std::string{};
     if (!finalExists || finalEc || finalBytes != out.tempCheck.fileSize || finalHash != out.tempCheck.sha256) {
+        if (hasBackup) {
+            std::error_code rb;
+            std::filesystem::path quarantine = snap.finalPath;
+            quarantine += L"." + std::filesystem::path(req.jobId).wstring() + L".failed";
+            std::filesystem::remove(quarantine, rb);
+            std::filesystem::rename(snap.finalPath, quarantine, rb);
+            std::filesystem::rename(backup, snap.finalPath, rb);
+        }
         out.ok = false;
         out.state = "failed";
         out.errorCode = "post_promote_verification_failed";
         out.errorMessage = "final delivered file failed verification or digest mismatch";
         return out;
+    }
+    if (hasBackup) {
+        std::error_code rmEc;
+        std::filesystem::remove(backup, rmEc);
     }
     out.finalCheck = out.tempCheck;
     out.finalCheck.path = pathToUtf8(snap.finalPath);

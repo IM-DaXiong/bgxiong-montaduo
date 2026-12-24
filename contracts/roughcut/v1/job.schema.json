@@ -22,7 +22,8 @@
         "cancelling",
         "cancelled",
         "failed",
-        "succeeded"
+        "succeeded",
+        "completed"
       ]
     },
     "frozenRevision": {

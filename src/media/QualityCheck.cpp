@@ -386,7 +386,24 @@ QualityReport runQualityCheck(const Sequence& seq,
     r.rangeEnd = opts.rangeEnd;
     r.timelineIssues = scanTimelineQuality(seq, assets, opts);
     if (!opts.renderedMediaPath.empty()) {
-        r.mediaIssues = scanMediaQuality(opts.renderedMediaPath, seq.revision, seq.frameRate, opts);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(opts.renderedMediaPath, ec)) {
+            r.coverage = "mediaMissing";
+            r.mediaError = "rendered media file does not exist";
+            QualityIssue q;
+            q.issueId = makeIssueId("media_missing", opts.rangeStart, opts.rangeEnd);
+            q.revision = seq.revision;
+            q.range = {opts.rangeStart, opts.rangeEnd};
+            q.category = "missing_rendered_media";
+            q.confidence = 1.0;
+            q.evidence = {{"path", pathToUtf8(opts.renderedMediaPath)}};
+            r.mediaIssues.push_back(std::move(q));
+        } else {
+            r.coverage = "mediaChecked";
+            r.mediaIssues = scanMediaQuality(opts.renderedMediaPath, seq.revision, seq.frameRate, opts);
+        }
+    } else {
+        r.coverage = "timelineOnly";
     }
     auto hasUnresolved = [](const std::vector<QualityIssue>& list) {
         for (const auto& q : list) {
@@ -394,7 +411,8 @@ QualityReport runQualityCheck(const Sequence& seq,
         }
         return false;
     };
-    r.ok = !hasUnresolved(r.timelineIssues) && !hasUnresolved(r.mediaIssues);
+    r.ok = r.coverage != "mediaMissing" && r.coverage != "mediaDecodeFailed" &&
+           !hasUnresolved(r.timelineIssues) && !hasUnresolved(r.mediaIssues);
     return r;
 }
 
@@ -416,14 +434,17 @@ nlohmann::json toJson(const QualityReport& r) {
     for (const auto& q : r.timelineIssues) ti.push_back(toJson(q));
     nlohmann::json mi = nlohmann::json::array();
     for (const auto& q : r.mediaIssues) mi.push_back(toJson(q));
-    return {
+    nlohmann::json out = {
         {"ok", r.ok},
         {"revision", r.revision},
         {"rangeStart", r.rangeStart},
         {"rangeEnd", r.rangeEnd},
+        {"coverage", r.coverage},
         {"timelineIssues", ti},
         {"mediaIssues", mi}
     };
+    if (!r.mediaError.empty()) out["mediaError"] = r.mediaError;
+    return out;
 }
 
 } // namespace montaduo::media

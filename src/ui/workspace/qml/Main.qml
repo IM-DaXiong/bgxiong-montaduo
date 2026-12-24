@@ -201,7 +201,7 @@ ApplicationWindow {
     height: 900
     visible: true
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint
-    title: "MontaDuo 剪辑台 — " + (backend.projectName || "未打开")
+    title: "比格熊剪辑台 — " + (backend.projectName || "未打开")
     color: backend.displaySkin.bg
     palette.window: backend.displaySkin.bgRaised
     palette.windowText: backend.displaySkin.text

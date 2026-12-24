@@ -229,7 +229,8 @@ def main():
         assert pf["ok"] and Path(pf["outputPath"]).is_file(), pf
         pi = probe_json(Path(pf["outputPath"]))
         vs = next(s for s in pi["streams"] if s["codec_type"] == "video")
-        assert vs["width"] == 540 and vs["height"] == 960, vs
+        # Default maxDimension=640 scales 540x960 portrait down to 360x640 preserving 9:16 ratio (RC24 T06 fix).
+        assert vs["width"] == 360 and vs["height"] == 640, vs
         sa = c.call("montaduo_analyze_source_audio", {"assetVersionId": "av-3"})
         # Silent/no-audio video must NOT fabricate speech or fake loud signal
         assert (not sa["ok"]) or (len(sa.get("speechRegions", [])) == 0), sa
