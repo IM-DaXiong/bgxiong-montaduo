@@ -7,6 +7,40 @@ param(
     [switch]$AllowDirtySource
 )
 $ErrorActionPreference = 'Stop'
+
+function Get-RelativePath {
+    # Windows PowerShell 5.1 runs on .NET Framework, which has no [IO.Path]::GetRelativePath.
+    # Behave like that API: normalize both paths, compare case-insensitively on Windows,
+    # return '.' when they are the same, and return the full target path when the roots differ.
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$RelativeTo,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path
+    )
+    if ([string]::IsNullOrEmpty($RelativeTo)) { throw [ArgumentException]::new('RelativeTo must not be empty.', 'RelativeTo') }
+    if ([string]::IsNullOrEmpty($Path)) { throw [ArgumentException]::new('Path must not be empty.', 'Path') }
+
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $separators = [char[]]@($separator, [IO.Path]::AltDirectorySeparatorChar)
+    $comparison = [StringComparison]::OrdinalIgnoreCase
+    $basePath = [IO.Path]::GetFullPath($RelativeTo)
+    $targetPath = [IO.Path]::GetFullPath($Path)
+    $baseRoot = [IO.Path]::GetPathRoot($basePath)
+    $targetRoot = [IO.Path]::GetPathRoot($targetPath)
+    if (-not [string]::Equals($baseRoot, $targetRoot, $comparison)) { return $targetPath }
+
+    $baseParts = @($basePath.Substring($baseRoot.Length).Split($separators, [StringSplitOptions]::RemoveEmptyEntries))
+    $targetParts = @($targetPath.Substring($targetRoot.Length).Split($separators, [StringSplitOptions]::RemoveEmptyEntries))
+    $common = 0
+    $limit = [Math]::Min($baseParts.Count, $targetParts.Count)
+    while ($common -lt $limit -and [string]::Equals([string]$baseParts[$common], [string]$targetParts[$common], $comparison)) { $common++ }
+
+    $segments = New-Object 'System.Collections.Generic.List[string]'
+    for ($i = $common; $i -lt $baseParts.Count; $i++) { [void]$segments.Add('..') }
+    for ($i = $common; $i -lt $targetParts.Count; $i++) { [void]$segments.Add([string]$targetParts[$i]) }
+    if ($segments.Count -eq 0) { return '.' }
+    return [string]::Join([string]$separator, $segments.ToArray())
+}
+
 $repo = Split-Path -Parent $PSScriptRoot
 $Build = (Resolve-Path -LiteralPath $Build).Path
 $MediaPrefix = (Resolve-Path -LiteralPath $MediaPrefix).Path
@@ -26,7 +60,10 @@ if (Test-Path -LiteralPath $installer) { throw "Choose an empty installer output
 & (Join-Path $PSScriptRoot 'stage-windows-runtime.ps1') -Build $Build -MediaPrefix $MediaPrefix -MediaDependencyRoot $MediaDependencyRoot -Payload $payload
 
 Copy-Item -LiteralPath (Join-Path $repo 'prototype/mcp-handoff.txt'), (Join-Path $PSScriptRoot 'register-mcp.ps1') -Destination $payload
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot '复制给智能体.cmd') -Destination $payload
+# Resolve by ASCII wildcard: Windows PowerShell 5.1 misreads non-ASCII literals in this UTF-8 file without BOM.
+$agentCmd = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.cmd')
+if ($agentCmd.Count -ne 1) { throw "Expected exactly one .cmd file in $PSScriptRoot, found $($agentCmd.Count)." }
+Copy-Item -LiteralPath $agentCmd[0].FullName -Destination $payload
 foreach ($file in @('PACKAGE.txt','package-self-test.out.txt','package-self-test.err.txt','montaduo-domain-test.exe','montaduo-media-bench.exe')) {
     $path = Join-Path $payload $file
     if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination $stage }
@@ -40,7 +77,7 @@ Get-ChildItem -LiteralPath (Join-Path $MediaDependencyRoot 'share') -Directory |
 $requiredFiles = @(
     Get-ChildItem -LiteralPath $payload -Recurse -File |
         Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('montaduo-app.exe', 'actions.json') } |
-        ForEach-Object { [IO.Path]::GetRelativePath($payload, $_.FullName).Replace('\', '/') }
+        ForEach-Object { (Get-RelativePath $payload $_.FullName).Replace('\', '/') }
 )
 $receipt = @{
     sourceCommit = $commit
@@ -53,14 +90,16 @@ $receipt = @{
 
 $removeScript = Join-Path $stage 'remove-files.nsh'
 $removeLines = foreach ($entry in (Get-ChildItem -LiteralPath $payload -Recurse -File)) {
-    $relative = [IO.Path]::GetRelativePath($payload, $entry.FullName).Replace('$', '$$')
+    $relative = (Get-RelativePath $payload $entry.FullName).Replace('$', '$$')
     'Delete "$INSTDIR\' + $relative + '"'
 }
 $removeLines += foreach ($entry in (Get-ChildItem -LiteralPath $payload -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending)) {
-    $relative = [IO.Path]::GetRelativePath($payload, $entry.FullName).Replace('$', '$$')
+    $relative = (Get-RelativePath $payload $entry.FullName).Replace('$', '$$')
     'RMDir "$INSTDIR\' + $relative + '"'
 }
-Set-Content -LiteralPath $removeScript -Value $removeLines -Encoding utf8BOM
+# -Encoding utf8BOM exists only in PowerShell 6+; write UTF-8 with BOM explicitly for Windows PowerShell 5.1.
+$removeText = (@($removeLines) | ForEach-Object { [string]$_ + [Environment]::NewLine }) -join ''
+[IO.File]::WriteAllText($removeScript, $removeText, [Text.UTF8Encoding]::new($true))
 & $compiler /V2 "/DPRODUCT_VERSION=$Version" "/DPAYLOAD=$payload" "/DUNINSTALL_FILES=$removeScript" "/DINSTALLER_OUTPUT=$installer" (Join-Path $PSScriptRoot 'windows/montaduo.nsi')
 if ($LASTEXITCODE -ne 0) { throw "MontaDuo installer compilation failed with exit $LASTEXITCODE" }
 Get-Item -LiteralPath $installer
