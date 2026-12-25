@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>剧本与提示词 · MontaDuo 设计演示</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#17191c;color:#f0f0f2;font:14px/1.55 "Microsoft YaHei",sans-serif}
+main{max-width:1240px;margin:auto;padding:24px}header,nav,.line,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{margin-bottom:22px}
+strong,h2{font-size:16px}small,.muted{color:#b6b9c0}small{font-size:13px}b,.accent{color:#ff9858}h1{font-size:25px;margin:0 0 6px}h2,h3,p{margin:0}h3{font-size:14px;margin-bottom:5px}button,textarea{font:inherit;color:inherit;border:1px solid #424448;border-radius:5px;background:#2c2e32;padding:6px 13px;cursor:pointer}
+button:hover{background:#414347}button[aria-pressed=true],.select{color:#ffad79;border-color:#ff9858;background:#40342b}button:focus-visible,textarea:focus-visible{outline:2px solid #ffad79}button:disabled{opacity:.48;cursor:default}
+#save{background:#ff9858;color:#241811;font-weight:bold}.push{margin-left:auto}
+.layout{display:grid;grid-template-columns:minmax(252px,1fr) 1.1fr minmax(340px,1.35fr);gap:10px}
+article,aside,.flow>div,.edge{background:#202124;border:1px solid #36383b;border-radius:7px;overflow:hidden}
+.line,footer{padding:12px 14px;min-height:56px;border-bottom:1px solid #36383b}
+section{padding:16px;border-bottom:1px solid #36383b}
+#pool button,#track button{display:block;text-align:left;width:100%;margin-bottom:10px;padding:13px}#pool small,#track small{display:block;margin-top:4px}
+#track button{border-left:4px solid #a0a2a7}#track .select{border-left-color:#ff9858}
+#ref{min-width:0}#ref section{overflow-wrap:anywhere}#ref nav{padding:10px 14px 0}#ref p{white-space:pre-wrap}textarea{background:#191a1d;cursor:text;width:100%;margin:8px 0;min-height:82px;resize:vertical}
+footer{border:0}summary{cursor:pointer;color:#ffad79}details p{margin:10px 0}
+.flow{display:grid;grid-template-columns:1fr 30px 1fr 30px 1fr;align-items:stretch;margin:24px 0 14px}
+.flow>div,.edge{padding:20px}.flow p,.edge p{margin:8px 0 0;color:#d1d3d8}.flow i{align-self:center;text-align:center;font-size:20px;color:#ff9858}.flow section{padding:15px 0}.flow section:last-child{border:0}
+.edge{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;border-top:2px solid #ff9858}
+[hidden]{display:none!important}@media(max-width:960px){.layout{grid-template-columns:1fr 1fr}#ref{grid-column:1/-1}.flow,.edge{display:block}.flow i{display:block;transform:rotate(90deg)}.edge div{margin:12px 0}}
+@media(max-width:590px){main{padding:12px}.layout{display:block}article,aside{margin-bottom:12px}.push{margin-left:0}}
+.cells{display:flex;gap:2px;margin:12px 0 20px}.cells span{flex:1;min-width:0;text-align:center;background:#36383b;font-size:13px;padding:16px 0}.cells .dup{color:#ffad79;background:#583723}@media(max-width:720px){.cells{gap:1px}.cells span{writing-mode:vertical-rl;text-orientation:upright;font-size:10px;display:grid;place-items:center}}
+</style>
+<main><header><strong>MontaDuo</strong><small>设计演示 · R2 · 2026-12-25 · 示例数据</small><nav class="push"><button id="ui" aria-pressed="true">01　剪辑参考</button><button id="arch" aria-pressed="false">02　数据流</button><button id="fps" aria-pressed="false">03　帧率与时长</button></nav></header>
+<div id="demo">
+<div class="layout">
+<article><div class="line"><strong>媒体池</strong><button class="push" id="open">剧本与提示词</button></div><section id="pool"></section></article>
+<article><div class="line"><strong>时间线</strong><small class="push">第一集 · 渡口</small></div><section><h3>V1</h3><div id="track"></div><small>缺片 · 第 02 镜未上轨</small></section><section><b>演示操作</b><p class="muted">选择不同版本，核对右侧的生成记录。修改备注后可模拟另一窗口先保存，再尝试保存本地草稿。</p><br><button id="conflict">模拟并发修改</button></section></article>
+<aside id="ref"><div class="line"><strong>剧本与提示词</strong><button id="close" class="push">收起</button></div>
+<nav><button id="one">本镜头</button><button id="all">本集剧本</button></nav>
+<div id="shot"><section><small id="identity"></small><h2 id="title"></h2><p id="intent"></p></section>
+<section><details open><summary>生成记录</summary><p id="prompt"></p><button id="copy">复制提示词</button> <small id="copied" role="status"></small></details></section>
+<section><h3>画面观察</h3><p class="muted" id="observation"></p></section>
+<section><label for="note">剪辑备注</label><textarea id="note"></textarea><p id="previous" class="muted"></p><footer style="padding:0"><small role="status" id="status"></small><button id="reload" hidden>读取新版</button><button id="save" class="push">保存</button></footer></section></div>
+<div id="episode" hidden><section><small>第一集 · 渡口</small><h2>大纲</h2><p>船即将开走，阿青却在岸上发现了父亲留下的信。</p></section>
+<section><h3>剧本</h3><p id="script"></p><footer><button id="prev">上一页</button><small id="page"></small><button id="next">下一页</button></footer></section>
+<section><h3>场次与镜头</h3><p>场 01　渡口 · 阿青</p><br>01　渡船靠岸<br><b>02　岸上的信 · 缺片</b><p class="muted">旁白　那是父亲的笔迹。</p><br>03　阿青回头</section></div></aside>
+</div></div>
+<div id="map" hidden><h1>从剧集到镜头</h1><small>目标设计 · 需求 1–4 · 计划 §3–§7　　橙色编号为本次改动，灰字标明复用入口</small>
+<div class="flow"><div><b>01　比格熊</b><section><h2>定位本集</h2><p>按故事和顺序查剧集，读取剧本、场次与对白。检查阶段只读，不创建工作区。</p></section><section><h2>核对版本</h2><p>按播放顺序保留全部槽位。按素材版本取生成证据，单列当前草稿。</p></section><small>复用剧集排序与正文解析</small></div><i>→</i>
+<div><b>02　两条导入路径</b><section><h2>画布同步</h2><p>确认后取一致快照，区分媒体变化与文字变化。仅改文字时复用已核验媒体。</p></section><section><h2>整集粗剪</h2><p>检查 → 冻结 → 探测 → 复核。只把可用版本铺轨，缺片仍可查剧情。</p></section><small>复用画布桥与整集任务</small></div><i>→</i>
+<div><b>03　MontaDuo</b><section><h2>同一事务入库</h2><p>校验归属和摘要，写入剧集、版本意图、生成记录与索引。人工备注独立修订。</p></section><section><h2>按需查看</h2><p>媒体池显示摘要。右侧面板、MCP 和 CLI 按版本读详情，按修订翻阅本集剧本。</p></section><small>复用工程库与观察证据</small></div></div>
+<div class="edge"><div><h3>来源变更或取消</h3><p>停止本次冻结，保留旧工程。重新检查后再试。</p></div><div><h3>版本冲突或写入失败</h3><p>回滚整批，保留上次缓存，不发布新任务成果。</p></div><div><h3>备注被其他窗口修改</h3><p>保留草稿，读取新版，核对后再次保存。</p></div></div></div><div id="rates" hidden><h1>同一秒，按时间线帧率取画面</h1><small>R2 · 需求 5 · 计划 §3.1　　示例源片为 24 fps 恒定帧率，正常速度</small>
+<article style="margin-top:20px">
+<div class="line"><strong>新建方式</strong><button id="canvas">画布自动打开</button><button id="agent">Agent 跟随视频</button></div>
+<div class="line"><strong>用户指定</strong><button id="unset">未指定</button><button id="set25">25 fps</button><button id="set30">30 fps</button></div>
+<section><h3>源视频　24 帧</h3><div id="src" class="cells"></div>
+<h3 id="target"></h3><div id="out" class="cells"></div><div class="line" style="justify-content:space-between;padding:0"><small>0 秒</small><b id="count"></b><small>1 秒</small></div>
+<p>音频　1 秒 · 原速</p><div style="height:7px;background:#91c4ac;margin:8px 0 18px"></div>
+<small>数字为源帧编号，橙色为重复取用的帧。示例按输出时刻选取覆盖该时刻的源帧。原片和声音保持原速。</small></section>
+<section><h2>连续拼接 24 个半秒镜头</h2><p id="sum"></p></section></article></div></main>
+<script>
+const el=id=>document.getElementById(id), on=(id,f)=>el(id).onclick=f, show=(id,v)=>el(id).hidden=!v, put=(id,t)=>el(id).textContent=t;
+const data=[
+['渡船靠岸','01 · 版本 2','交代渡口的位置，为岸上的信留出空间。','晨雾中，渡船慢慢靠岸，镜头固定。','00:02　船头驶入画面。','保留靠岸前的停顿。'],
+['渡船靠岸','01 · 版本 1','交代渡口的位置，为岸上的信留出空间。','俯拍渡口，缓慢向前推近。','00:02　岸边仍在画外。',''],
+['阿青回头','03 · 版本 1','阿青察觉身后有人。','中景，阿青回头望向岸边。','尚无观察记录',''],
+['现场收音','本地音频','暂无镜头资料','','暂无转写','']];
+let cur=0,idx=0,epoch=0;const drafts=new Map(),conflicts=new Set(),reviewed=new Set();
+let agentMode=false,chosen=0;
+function rateDemo(){
+ const dst=chosen||(agentMode?24:25);
+ for(const [id,v] of Object.entries({canvas:!agentMode,agent:agentMode,unset:chosen===0,set25:chosen===25,set30:chosen===30}))el(id).ariaPressed=String(v);
+ for(const [id,n] of [['src',24],['out',dst]]){
+  const row=el(id);row.replaceChildren();let prev=-1;
+  for(let i=0;i<n;i++){const frame=Math.floor(i*24/n),s=document.createElement('span');s.textContent=frame+1;if(prev===frame)s.className='dup';row.append(s);prev=frame}
+ }
+ put('target','时间线　'+dst+' 帧 · '+(chosen?'用户指定':agentMode?'跟随视频':'默认设置'));
+ put('count','重复取帧 '+(dst-24)+' 次');
+ const lengths=Array.from({length:4},(_,i)=>Math.round((i+1)*dst/2)-Math.round(i*dst/2));
+ put('sum','前四段依次为 '+lengths.join('、')+' 帧。整段 '+12*dst+' 帧，共 12 秒。')
+}
+for(const [id,value] of [['unset',0],['set25',25],['set30',30]])on(id,()=>{chosen=value;rateDemo()});
+for(const id of ['canvas','agent'])on(id,()=>{agentMode=id==='agent';rateDemo()});
+on('fps',()=>{show('demo',false);show('map',false);show('rates',true);el('ui').ariaPressed=el('arch').ariaPressed='false';el('fps').ariaPressed='true';rateDemo()});
+function view(ui){show('rates',false);el('fps').ariaPressed='false';show('demo',ui);show('map',!ui);el('ui').ariaPressed=String(ui);el('arch').ariaPressed=String(!ui)}
+on('ui',()=>view(true));on('arch',()=>view(false));on('open',()=>show('ref',true));on('close',()=>show('ref',false));
+function tab(one){show('shot',one);show('episode',!one);el('one').ariaPressed=String(one);el('all').ariaPressed=String(!one)}
+on('one',()=>tab(true));on('all',()=>tab(false));
+function select(i){cur=i;epoch++;const r=data[i];show('ref',true);tab(true);el('all').disabled=i===3;
+document.querySelectorAll('[data-i]').forEach(b=>b.classList.toggle('select',+b.dataset.i===i));
+put('identity',i===3?r[1]:'场 01　镜头 '+r[1]+'　·　导入');put('title',r[0]);put('intent',r[2]);put('prompt',r[3]||'暂无生成记录');put('observation',r[4]);put('copied','');el('copy').disabled=!r[3];el('note').value=drafts.get(i)??r[5];state()}
+function state(){const c=conflicts.has(cur);show('reload',c);put('previous',reviewed.has(cur)?'新版备注　'+data[cur][5]:'');put('status',c?'版本冲突，已保留草稿':drafts.has(cur)?'未保存':'');el('save').disabled=!drafts.has(cur)}
+for(const [id,ids] of [['pool',[0,1,2,3]],['track',[1,2]]]) for(const i of ids){const b=document.createElement('button');b.dataset.i=i;b.textContent=data[i][0];const s=document.createElement('small');s.textContent=data[i][1]+(i===3?'':'　·　提示词');b.append(s);b.onclick=()=>select(i);el(id).append(b)}
+el('note').oninput=()=>{drafts.set(cur,el('note').value);state()};
+on('conflict',()=>{show('ref',true);tab(true);data[cur][5]='另一窗口已调整剪点。';reviewed.delete(cur);conflicts.add(cur);state()});
+on('reload',()=>{conflicts.delete(cur);reviewed.add(cur);select(cur)});
+on('save',()=>{if(conflicts.has(cur))return state();data[cur][5]=drafts.get(cur);drafts.delete(cur);reviewed.delete(cur);state();put('status','已保存至演示页')});
+on('copy',async()=>{const e=epoch;try{await navigator.clipboard.writeText(data[cur][3]);if(e===epoch)put('copied','已复制')}catch{if(e===epoch)put('copied','请手动复制')}});
+function flip(n){idx=n;put('script',['薄雾罩着渡口。船靠了岸，阿青走下跳板，看到木桩旁压着一封信。','阿青认出了信封上的字迹。汽笛响起，她回过头，岸边只剩一串湿脚印。'][n]);put('page',(n+1)+' / 2');el('prev').disabled=!n;el('next').disabled=!!n}
+on('prev',()=>flip(0));on('next',()=>flip(1));flip(0);select(0);if(location.hash==="#fps")el("fps").click();else if(location.hash==="#arch")el("arch").click();
+</script></html>
