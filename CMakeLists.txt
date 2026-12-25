@@ -86,6 +86,8 @@ montaduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/med
 montaduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/job.schema.json" job_schema_bytes)
 montaduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/decisions.schema.json" decisions_schema_bytes)
 montaduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/roughcut/v1/episode-review.schema.json" episode_review_schema_bytes)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/contracts/analysis/v1/shot-manifest.schema.json")
+montaduo_embed_text_bytes("${CMAKE_CURRENT_SOURCE_DIR}/contracts/analysis/v1/shot-manifest.schema.json" shot_manifest_schema_bytes)
 configure_file(src/agent/contracts.h.in generated/contracts.h @ONLY)
 target_include_directories(montaduo-mcp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
@@ -129,7 +131,7 @@ if(MONTADUO_ENABLE_MLT)
 endif()
 
 if(MONTADUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp")
-  add_library(montaduo_media STATIC src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/CutWriteback.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/EventSearch.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp)
+  add_library(montaduo_media STATIC src/media/Engine.cpp src/media/GraphCompiler.cpp src/media/Export.cpp src/media/CutDetector.cpp src/media/ShotBoundary.cpp src/media/CutWriteback.cpp src/media/MediaRead.cpp src/media/QualityCheck.cpp src/application/DeliveryCheck.cpp src/application/ExportJob.cpp src/application/SpeechAnalysis.cpp src/application/EventSearch.cpp src/application/ShotFrames.cpp src/application/ShotRhythm.cpp src/application/ShotAnalysis.cpp src/application/PrecisionEdit.cpp src/application/ClipProcess.cpp)
   target_include_directories(montaduo_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
   if(MLT_FOUND)
     target_link_libraries(montaduo_media PUBLIC mlt++)
@@ -204,6 +206,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
     VERSION 1.0
     QML_FILES
       src/ui/workspace/qml/Main.qml
+      src/ui/workspace/qml/ShotReview.qml
       src/ui/shared/qml/MdAgentActivity.qml
       src/ui/shared/qml/MdButton.qml
       src/ui/shared/qml/MdSplit.qml

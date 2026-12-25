@@ -1,4 +1,7 @@
 #include "Backend.h"
+#ifdef MONTADUO_HAS_MEDIA
+#include "application/ShotAnalysis.h"
+#endif
 #include "domain/SpeedMap.h"
 #include "media/AudioEnvelope.h"
 #include <QThreadPool>
@@ -239,6 +242,94 @@ QString Backend::activeContextAssetId() const {
         }
     }
     return selectedAssetId_;
+}
+
+QString Backend::startShotAnalysisJson(const QString& reqJson) {
+    if (!session_) return QStringLiteral("{\"ok\":false,\"code\":\"no_project\"}");
+#ifdef MONTADUO_HAS_MEDIA
+    try {
+        auto j = nlohmann::json::parse(reqJson.toStdString());
+        montaduo::application::ShotAnalysisStartRequest sreq;
+        sreq.requestId = j.value("requestId", "");
+        if (j.contains("items") && j["items"].is_array()) {
+            for (const auto& it : j["items"]) {
+                montaduo::application::ShotAnalysisItemInput item;
+                item.itemId = it.value("itemId", "");
+                item.assetVersionId = it.value("assetVersionId", "");
+                item.threshold = it.value("threshold", 0.35);
+                item.includeAudio = it.value("includeAudio", true);
+                sreq.items.push_back(std::move(item));
+            }
+        }
+        return QString::fromStdString(montaduo::application::startShotAnalysis(session_->store(), sreq).dump());
+    } catch (const std::exception& e) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"code", "bad_request"}, {"message", e.what()}}).dump());
+    }
+#else
+    Q_UNUSED(reqJson);
+    return QStringLiteral("{\"ok\":false,\"code\":\"media_unavailable\"}");
+#endif
+}
+
+QString Backend::readShotAnalysisJson(const QString& analysisRef, int revision, const QString& view, const QString& cursor, int limit) const {
+    if (!session_) return QStringLiteral("{\"ok\":false,\"code\":\"no_project\"}");
+#ifdef MONTADUO_HAS_MEDIA
+    montaduo::application::ShotAnalysisReadRequest rreq;
+    rreq.analysisRef = analysisRef.toStdString();
+    rreq.revision = revision;
+    rreq.view = view.toStdString();
+    rreq.cursor = cursor.toStdString();
+    rreq.limit = limit > 0 ? limit : 50;
+    return QString::fromStdString(montaduo::application::readShotAnalysis(session_->store(), rreq).dump());
+#else
+    Q_UNUSED(analysisRef); Q_UNUSED(revision); Q_UNUSED(view); Q_UNUSED(cursor); Q_UNUSED(limit);
+    return QStringLiteral("{\"ok\":false,\"code\":\"media_unavailable\"}");
+#endif
+}
+
+QString Backend::reviseShotAnalysisJson(const QString& reqJson) {
+    if (!session_) return QStringLiteral("{\"ok\":false,\"code\":\"no_project\"}");
+#ifdef MONTADUO_HAS_MEDIA
+    try {
+        auto j = nlohmann::json::parse(reqJson.toStdString());
+        montaduo::application::ShotAnalysisReviseRequest vreq;
+        vreq.analysisRef = j.value("analysisRef", "");
+        vreq.baseRevision = j.value("baseRevision", int64_t{1});
+        vreq.requestId = j.value("requestId", "");
+        if (j.contains("actions")) vreq.actions = j["actions"];
+        return QString::fromStdString(montaduo::application::reviseShotAnalysis(session_->store(), vreq).dump());
+    } catch (const std::exception& e) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"code", "bad_request"}, {"message", e.what()}}).dump());
+    }
+#else
+    Q_UNUSED(reqJson);
+    return QStringLiteral("{\"ok\":false,\"code\":\"media_unavailable\"}");
+#endif
+}
+
+QString Backend::exportShotFramesJson(const QString& reqJson) {
+    if (!session_) return QStringLiteral("{\"ok\":false,\"code\":\"no_project\"}");
+#ifdef MONTADUO_HAS_MEDIA
+    try {
+        auto j = nlohmann::json::parse(reqJson.toStdString());
+        montaduo::application::ShotAnalysisExportFramesRequest ereq;
+        ereq.analysisRef = j.value("analysisRef", "");
+        ereq.revision = j.value("revision", int64_t{0});
+        ereq.itemId = j.value("itemId", "");
+        ereq.format = j.value("format", "png");
+        ereq.maxWidth = j.value("maxWidth", 1280);
+        if (j.contains("shotIds") && j["shotIds"].is_array()) for (const auto& s : j["shotIds"]) ereq.shotIds.push_back(s.get<std::string>());
+        if (j.contains("roles") && j["roles"].is_array()) for (const auto& r : j["roles"]) ereq.roles.push_back(r.get<std::string>());
+        if (j.contains("explicitFrames") && j["explicitFrames"].is_array()) for (const auto& f : j["explicitFrames"]) ereq.explicitFrames.push_back(f.get<int64_t>());
+        if (j.contains("explicitTimesMs") && j["explicitTimesMs"].is_array()) for (const auto& t : j["explicitTimesMs"]) ereq.explicitTimesMs.push_back(t.get<double>());
+        return QString::fromStdString(montaduo::application::exportShotAnalysisFrames(session_->store(), ereq).dump());
+    } catch (const std::exception& e) {
+        return QString::fromStdString(nlohmann::json({{"ok", false}, {"code", "bad_request"}, {"message", e.what()}}).dump());
+    }
+#else
+    Q_UNUSED(reqJson);
+    return QStringLiteral("{\"ok\":false,\"code\":\"media_unavailable\"}");
+#endif
 }
 
 QString Backend::episodeContextListJson() const {

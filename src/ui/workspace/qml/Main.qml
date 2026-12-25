@@ -280,6 +280,7 @@ ApplicationWindow {
     property real splitRatio: Number(backend.layoutValue("splitRatio", 0.5))
     property real binRatio: Number(backend.layoutValue("binRatio", 0.21))
     property bool episodeContextOpen: false
+    property bool shotReviewOpen: false
     property bool tallMediaPool: Boolean(backend.layoutValue("tallMediaPool", false))
     property real tallBinRatio: Number(backend.layoutValue("tallBinRatio", 0.21))
     property real tallTimelineRatio: Number(backend.layoutValue("tallTimelineRatio", 0.5556))
@@ -596,6 +597,16 @@ ApplicationWindow {
                 onAssetDragMoved: (position, alias, duration, info) => timelineSurface.queueAssetDrag(position, alias, duration,info)
                 onAssetDragFinished: (position, assetId, alias, duration,info) => timelineSurface.finishAssetDrag(position, assetId, alias, duration,info)
                 onAssetDragCanceled: timelineSurface.cancelAssetDrag()
+            }
+            ShotReview {
+                id: shotReviewDrawer
+                visible: root.shotReviewOpen
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: Math.min(Math.max(320, workArea.width * 0.30), workArea.width - 24)
+                z: 41
+                onCloseRequested: root.shotReviewOpen = false
             }
             MdEpisodeContext {
                 id: episodeContextDrawer

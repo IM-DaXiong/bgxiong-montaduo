@@ -148,6 +148,10 @@ public:
     Q_INVOKABLE QString assetDetailJson(const QString& assetVersionId, bool includeAnalysis = false) const;
     Q_INVOKABLE QString saveAssetEditorNotes(const QString& assetVersionId, int expectedRevision, const QString& editorNotes);
     Q_INVOKABLE bool copyPlainText(const QString& text) const;
+    Q_INVOKABLE QString startShotAnalysisJson(const QString& reqJson);
+    Q_INVOKABLE QString readShotAnalysisJson(const QString& analysisRef, int revision = 0, const QString& view = QStringLiteral("summary"), const QString& cursor = {}, int limit = 50) const;
+    Q_INVOKABLE QString reviseShotAnalysisJson(const QString& reqJson);
+    Q_INVOKABLE QString exportShotFramesJson(const QString& reqJson);
     bool framesReady() const { return framesReady_; }
     QImage programFrame() const { return programFrame_; }
     QImage sourceFrame() const { return sourceFrame_; }

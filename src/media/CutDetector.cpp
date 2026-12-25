@@ -1,7 +1,8 @@
-﻿#include "CutDetector.h"
+#include "CutDetector.h"
+#include "SourceClock.h"
 #include <algorithm>
 #include <cmath>
-#include <sstream>
+#include <vector>
 
 #if defined(__has_include)
 #if __has_include(<mlt-7/framework/mlt.h>)
@@ -13,13 +14,30 @@
 #include <framework/mlt.h>
 #endif
 
+namespace montaduo::media::detail {
+bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
+                                double threshold, CutReport& report);
+}  // namespace montaduo::media::detail
+
 namespace montaduo::media {
 
 CutReport detectCuts(const std::filesystem::path& media, double threshold) {
     CutReport report;
     report.source = media;
-    // Default PAL 25 fps would map 24 fps source cuts to 25/50/75. Prefer an explicit 24 fps
-    // profile, then refine from the producer so non-24 sources stay in their native frames.
+    report.algorithm = "shot-boundary-v2";
+
+    const auto clock = SourceClock::fromFile(media);
+    report.timeBase = clock.timeBase;
+    report.fps = clock.fps;
+    report.streamStartPts = clock.streamStartPts;
+    report.variableFrameRate = clock.variable;
+    report.timestampQuality = clock.timestampQuality;
+
+    if (detail::detectBoundariesWithFfmpeg(media, clock, threshold, report)) {
+        return report;
+    }
+
+    // Fallback to MLT sequential RGB decode for exotic formats
     mlt_profile profile = mlt_profile_init("atsc_1080p_24");
     if (!profile) profile = mlt_profile_init(nullptr);
     if (!profile) return report;
@@ -37,7 +55,8 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold) {
         return report;
     }
     const auto length = mlt_producer_get_playtime(prod);
-    std::vector<double> prev(16, 0);
+    report.totalFrames = length;
+    std::vector<double> prevLuma(16, 0), prevR(16, 0), prevG(16, 0), prevB(16, 0);
     bool havePrev = false;
     for (mlt_position i = 0; i < length; ++i) {
         mlt_producer_seek(prod, i);
@@ -51,7 +70,7 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold) {
             mlt_frame_close(fr);
             continue;
         }
-        std::vector<double> hist(16, 0);
+        std::vector<double> hl(16, 0), hr(16, 0), hg(16, 0), hb(16, 0);
         const int stride = w * 3;
         const int step = std::max(1, w / 64);
         int count = 0;
@@ -59,17 +78,42 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold) {
             for (int x = 0; x < w; x += step) {
                 const auto* px = image + y * stride + x * 3;
                 const int luma = (px[0] * 3 + px[1] * 6 + px[2]) / 10;
-                hist[std::min(15, luma * 16 / 256)] += 1;
+                hl[static_cast<size_t>(std::min(15, luma >> 4))] += 1;
+                hr[static_cast<size_t>(std::min(15, px[0] >> 4))] += 1;
+                hg[static_cast<size_t>(std::min(15, px[1] >> 4))] += 1;
+                hb[static_cast<size_t>(std::min(15, px[2] >> 4))] += 1;
                 count++;
             }
         }
-        if (count > 0) for (auto& v : hist) v /= count;
-        if (havePrev) {
-            double diff = 0;
-            for (size_t b = 0; b < hist.size(); ++b) diff += std::abs(hist[b] - prev[b]);
-            if (diff >= threshold) report.cuts.push_back(CutMark{static_cast<int64_t>(i), diff});
+        if (count > 0) {
+            for (size_t b = 0; b < 16; ++b) {
+                hl[b] /= count; hr[b] /= count; hg[b] /= count; hb[b] /= count;
+            }
         }
-        prev.swap(hist);
+        if (havePrev) {
+            double dl = 0, dr = 0, dg = 0, db = 0;
+            for (size_t b = 0; b < 16; ++b) {
+                dl += std::abs(hl[b] - prevLuma[b]);
+                dr += std::abs(hr[b] - prevR[b]);
+                dg += std::abs(hg[b] - prevG[b]);
+                db += std::abs(hb[b] - prevB[b]);
+            }
+            const double dc = (dr + dg + db) / 3.0;
+            const double diff = std::max(dl, dc * 0.90);
+            if (diff >= threshold) {
+                CutMark m;
+                m.frame = static_cast<int64_t>(i);
+                m.pts = clock.frameAt(i).inPts;
+                m.prevFrame = static_cast<int64_t>(i - 1);
+                m.prevPts = clock.frameAt(i - 1).inPts;
+                m.confidence = diff;
+                m.lumaDiff = dl;
+                m.colorDiff = dc;
+                m.type = "hard";
+                report.cuts.push_back(m);
+            }
+        }
+        prevLuma.swap(hl); prevR.swap(hr); prevG.swap(hg); prevB.swap(hb);
         havePrev = true;
         mlt_frame_close(fr);
     }

@@ -1,4 +1,4 @@
-﻿#include "application/Session.h"
+#include "application/Session.h"
 #include "application/ReceiptView.h"
 #include "application/RoughCutRun.h"
 #include "application/MusicAttach.h"
@@ -18,6 +18,7 @@
 #include "application/RoughCutPlanner.h"
 #include "application/SpeechAnalysis.h"
 #include "application/EventSearch.h"
+#include "application/ShotAnalysis.h"
 #include "application/PrecisionEdit.h"
 #include "application/ClipProcess.h"
 #include "application/MusicBudget.h"
@@ -517,6 +518,10 @@ Json handle(const Json& request, ServerState& state) {
                {"mode", {{"type", "string"}}},
                {"sequenceId", {{"type", "string"}}},
                {"requestId", {{"type", "string"}}},
+               {"targetClipId", {{"type", "string"}}},
+               {"targetTrackId", {{"type", "string"}}},
+               {"expectedRevision", {{"type", "integer"}}},
+               {"previewDigest", {{"type", "string"}}},
                {"candidateIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
              {"required", Json::array({"analysisId", "mode"})},
              {"additionalProperties", false}},
@@ -526,6 +531,63 @@ Json handle(const Json& request, ServerState& state) {
              {"properties", {{"assetVersionId", {{"type", "string"}}}, {"kind", {{"type", "string"}}}}},
              {"additionalProperties", false}},
             true);
+        add("montaduo_shot_analysis_start", "Start ordered multi-source shot boundary, representative frame, and audio/rhythm analysis.",
+            {{"type", "object"},
+             {"properties",
+              {{"requestId", {{"type", "string"}}},
+               {"items",
+                {{"type", "array"},
+                 {"items",
+                  {{"type", "object"},
+                   {"properties",
+                    {{"itemId", {{"type", "string"}}},
+                     {"assetVersionId", {{"type", "string"}}},
+                     {"sourceInFrame", {{"type", "integer"}}},
+                     {"sourceOutFrame", {{"type", "integer"}}},
+                     {"threshold", {{"type", "number"}}},
+                     {"audioTrack", {{"type", "integer"}}},
+                     {"includeAudio", {{"type", "boolean"}}},
+                     {"includeEvents", {{"type", "boolean"}}}}},
+                   {"required", Json::array({"assetVersionId"})}}}}}}},
+             {"required", Json::array({"items"})},
+             {"additionalProperties", false}},
+            false);
+        add("montaduo_shot_analysis_read", "Read summary or paginated shots, events, audio, or missing items from a shot analysis manifest.",
+            {{"type", "object"},
+             {"properties",
+              {{"analysisRef", {{"type", "string"}}},
+               {"revision", {{"type", "integer"}, {"minimum", 0}}},
+               {"view", {{"type", "string"}}},
+               {"cursor", {{"type", "string"}}},
+               {"limit", {{"type", "integer"}, {"minimum", 1}}}}},
+             {"required", Json::array({"analysisRef"})},
+             {"additionalProperties", false}},
+            true);
+        add("montaduo_shot_analysis_revise", "Revise a shot analysis manifest (split_shot, merge_shots, lock_frame, set_label) with optimistic baseRevision.",
+            {{"type", "object"},
+             {"properties",
+              {{"analysisRef", {{"type", "string"}}},
+               {"baseRevision", {{"type", "integer"}, {"minimum", 1}}},
+               {"requestId", {{"type", "string"}}},
+               {"actions", {{"type", "array"}}}}},
+             {"required", Json::array({"analysisRef", "baseRevision", "actions"})},
+             {"additionalProperties", false}},
+            false);
+        add("montaduo_shot_frames_export", "Export lossless PNG or JPEG frames with orientation correction, exact PTS, and scoped artifactRef.",
+            {{"type", "object"},
+             {"properties",
+              {{"analysisRef", {{"type", "string"}}},
+               {"revision", {{"type", "integer"}, {"minimum", 0}}},
+               {"shotIds", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+               {"itemId", {{"type", "string"}}},
+               {"roles", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+               {"explicitFrames", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
+               {"explicitTimesMs", {{"type", "array"}, {"items", {{"type", "number"}}}}},
+               {"format", {{"type", "string"}}},
+               {"maxWidth", {{"type", "integer"}, {"minimum", 64}}}}},
+             {"required", Json::array({"analysisRef"})},
+             {"additionalProperties", false}},
+            false);
 #endif
         add("montaduo_run_start", "Start a rough-cut run and bind this session to it.",
             {{"type", "object"},
@@ -718,7 +780,8 @@ Json handle(const Json& request, ServerState& state) {
                {"rangeEnd", {{"type", "integer"}, {"minimum", 0}}},
                {"renderedMediaPath", {{"type", "string"}}},
                {"sampleStepFrames", {{"type", "integer"}}},
-               {"intentionalIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}}},
+               {"intentionalIds", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+               {"intentionalStills", {{"type", "array"}, {"items", {{"type", "object"}}}}}}}},
             true);
         add("montaduo_read_source_frames", "Extract source video frames for one asset or a batch of assets (items) with raw PTS and timebase.",
             {{"type", "object"},
@@ -1548,24 +1611,30 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "montaduo_apply_cuts") {
                 auto& session = requireSession(state);
                 const auto mode = arguments.at("mode").get<std::string>();
+                auto runApply = [&]() {
+                    montaduo::media::ApplyCutsOptions opts;
+                    opts.analysisId = arguments.at("analysisId").get<std::string>();
+                    opts.mode = mode;
+                    opts.sequenceId = arguments.value("sequenceId", "seq-1");
+                    opts.requestId = arguments.value("requestId", "");
+                    opts.targetClipId = arguments.value("targetClipId", "");
+                    opts.targetTrackId = arguments.value("targetTrackId", "");
+                    opts.expectedRevision = arguments.value("expectedRevision", int64_t{-1});
+                    opts.previewDigest = arguments.value("previewDigest", "");
+                    if (arguments.contains("candidateIds") && arguments["candidateIds"].is_array()) {
+                        opts.hasExplicitCandidateIds = true;
+                        for (const auto& item : arguments["candidateIds"]) opts.candidateIds.push_back(item.get<std::string>());
+                    }
+                    return okCall(montaduo::media::applyPersistedCuts(session->store(), opts));
+                };
                 if (mode != "preview") {
                     if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {
                         result = blocked;
                     } else {
-                        std::vector<std::string> ids;
-                        if (arguments.contains("candidateIds") && arguments["candidateIds"].is_array()) {
-                            for (const auto& item : arguments["candidateIds"]) ids.push_back(item.get<std::string>());
-                        }
-                        result = okCall(montaduo::media::applyPersistedCuts(session->store(), arguments.at("analysisId").get<std::string>(), mode,
-                                                                            arguments.value("sequenceId", "seq-1"), arguments.value("requestId", ""), ids));
+                        result = runApply();
                     }
                 } else {
-                    std::vector<std::string> ids;
-                    if (arguments.contains("candidateIds") && arguments["candidateIds"].is_array()) {
-                        for (const auto& item : arguments["candidateIds"]) ids.push_back(item.get<std::string>());
-                    }
-                    result = okCall(montaduo::media::applyPersistedCuts(session->store(), arguments.at("analysisId").get<std::string>(), mode,
-                                                                        arguments.value("sequenceId", "seq-1"), arguments.value("requestId", ""), ids));
+                    result = runApply();
                 }
             } else if (name == "montaduo_list_analysis") {
                 auto& store = requireSession(state)->store();
@@ -1573,6 +1642,63 @@ Json handle(const Json& request, ServerState& state) {
                 for (const auto& row : store.listAnalysis(arguments.value("assetVersionId", ""), arguments.value("kind", "")))
                     arr.push_back(montaduo::media::analysisToJson(row));
                 result = okCall({{"ok", true}, {"rows", arr}});
+            } else if (name == "montaduo_shot_analysis_start") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::ShotAnalysisStartRequest sreq;
+                sreq.requestId = arguments.value("requestId", "");
+                if (arguments.contains("items") && arguments["items"].is_array()) {
+                    for (const auto& it : arguments["items"]) {
+                        montaduo::application::ShotAnalysisItemInput item;
+                        item.itemId = it.value("itemId", "");
+                        item.assetVersionId = it.at("assetVersionId").get<std::string>();
+                        item.sourceInFrame = it.value("sourceInFrame", int64_t{-1});
+                        item.sourceOutFrame = it.value("sourceOutFrame", int64_t{-1});
+                        item.threshold = it.value("threshold", 0.35);
+                        item.audioTrack = it.value("audioTrack", 0);
+                        item.includeAudio = it.value("includeAudio", true);
+                        item.includeEvents = it.value("includeEvents", false);
+                        sreq.items.push_back(std::move(item));
+                    }
+                }
+                result = okCall(montaduo::application::startShotAnalysis(store, sreq));
+            } else if (name == "montaduo_shot_analysis_read") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::ShotAnalysisReadRequest rreq;
+                rreq.analysisRef = arguments.at("analysisRef").get<std::string>();
+                rreq.revision = arguments.value("revision", int64_t{0});
+                rreq.view = arguments.value("view", "summary");
+                rreq.cursor = arguments.value("cursor", "");
+                rreq.limit = arguments.value("limit", 50);
+                result = okCall(montaduo::application::readShotAnalysis(store, rreq));
+            } else if (name == "montaduo_shot_analysis_revise") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::ShotAnalysisReviseRequest vreq;
+                vreq.analysisRef = arguments.at("analysisRef").get<std::string>();
+                vreq.baseRevision = arguments.at("baseRevision").get<int64_t>();
+                vreq.requestId = arguments.value("requestId", "");
+                if (arguments.contains("actions")) vreq.actions = arguments["actions"];
+                result = okCall(montaduo::application::reviseShotAnalysis(store, vreq));
+            } else if (name == "montaduo_shot_frames_export") {
+                auto& store = requireSession(state)->store();
+                montaduo::application::ShotAnalysisExportFramesRequest ereq;
+                ereq.analysisRef = arguments.at("analysisRef").get<std::string>();
+                ereq.revision = arguments.value("revision", int64_t{0});
+                ereq.itemId = arguments.value("itemId", "");
+                ereq.format = arguments.value("format", "png");
+                ereq.maxWidth = arguments.value("maxWidth", 1280);
+                if (arguments.contains("shotIds") && arguments["shotIds"].is_array()) {
+                    for (const auto& s : arguments["shotIds"]) ereq.shotIds.push_back(s.get<std::string>());
+                }
+                if (arguments.contains("roles") && arguments["roles"].is_array()) {
+                    for (const auto& r : arguments["roles"]) ereq.roles.push_back(r.get<std::string>());
+                }
+                if (arguments.contains("explicitFrames") && arguments["explicitFrames"].is_array()) {
+                    for (const auto& f : arguments["explicitFrames"]) ereq.explicitFrames.push_back(f.get<int64_t>());
+                }
+                if (arguments.contains("explicitTimesMs") && arguments["explicitTimesMs"].is_array()) {
+                    for (const auto& ms : arguments["explicitTimesMs"]) ereq.explicitTimesMs.push_back(ms.get<double>());
+                }
+                result = okCall(montaduo::application::exportShotAnalysisFrames(store, ereq));
 #endif
             } else if (name == "montaduo_attach_music") {
                 auto& session = requireSession(state);
@@ -2286,6 +2412,16 @@ Json handle(const Json& request, ServerState& state) {
                 if (arguments.contains("intentionalIds") && arguments["intentionalIds"].is_array()) {
                     for (const auto& item : arguments["intentionalIds"]) {
                         if (item.is_string()) opts.intentionalIds.insert(item.get<std::string>());
+                    }
+                }
+                if (arguments.contains("intentionalStills") && arguments["intentionalStills"].is_array()) {
+                    for (const auto& item : arguments["intentionalStills"]) {
+                        if (!item.is_object()) continue;
+                        montaduo::media::QualityCheckOptions::IntentionalStillRange sr;
+                        sr.begin = item.value("begin", item.value("startFrame", int64_t{0}));
+                        sr.end = item.value("end", item.value("endFrame", int64_t{0}));
+                        sr.reason = item.value("reason", "");
+                        if (sr.end > sr.begin) opts.intentionalStills.push_back(std::move(sr));
                     }
                 }
                 auto report = montaduo::media::runQualityCheck(seq, assets, opts);

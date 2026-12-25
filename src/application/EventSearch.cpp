@@ -2,10 +2,12 @@
 #include "common/PathUtf8.h"
 #include "media/Engine.h"
 #include "media/MediaProbe.h"
+#include "media/SourceClock.h"
 #include "project/SearchNormalize.h"
 #include "project/Sha256.h"
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 
 namespace montaduo::application {
@@ -13,6 +15,7 @@ namespace {
 
 struct FrameMetrics {
     int64_t frame{0};
+    int64_t relPts{0};
     double sec{0.0};
     double luma{0.0};
     double sharpness{0.0};
@@ -69,6 +72,14 @@ int computeColorBucket(const std::vector<uint8_t>& rgb) {
     return (rb << 4) | (gb << 2) | bb;
 }
 
+std::string mediaQuickDigest(const std::filesystem::path& file, const project::AssetVersionRecord& asset) {
+    if (asset.sha256 && !asset.sha256->empty()) return *asset.sha256;
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(file, ec);
+    const auto mt = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
+    return project::sha256Bytes(file.string() + "|" + std::to_string(sz) + "|" + std::to_string(mt)).substr(0, 16);
+}
+
 }  // namespace
 
 nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOptions& opts) {
@@ -81,21 +92,53 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
         return {{"ok", false}, {"code", "media_offline"}, {"message", "media file missing on disk"}};
     }
 
-    const auto info = media::probeLocal(file);
-    if (info.frames <= 0) {
+    const auto clock = media::SourceClock::fromFile(file);
+    const int64_t totalFrames = clock.frameCount();
+    if (totalFrames <= 0) {
         return {{"ok", false}, {"code", "probe_failed"}, {"message", "cannot probe video media"}};
     }
-    const double fps = info.fps.num > 0 && info.fps.den > 0 ? info.fps.toDouble() : 24.0;
-    const double totalDur = static_cast<double>(info.frames) / fps;
+    const double fps = clock.fps.num > 0 && clock.fps.den > 0 ? clock.fps.toDouble() : 24.0;
+    const double totalDur = (clock.durationPts > 0 && clock.timeBase.den > 0)
+                                ? (static_cast<double>(clock.durationPts) * clock.timeBase.toDouble())
+                                : (static_cast<double>(totalFrames) / fps);
     const double s0 = std::clamp(opts.startSec, 0.0, totalDur);
     const double s1 = (opts.endSec > s0) ? std::min(opts.endSec, totalDur) : totalDur;
     const double sampleFps = std::clamp(opts.sampleFps, 0.5, 12.0);
-    const std::string ver = opts.analyzerVersion.empty() ? "montaduo-event-v1" : opts.analyzerVersion;
+    const std::string ver = opts.analyzerVersion.empty() ? "montaduo-event-v2" : opts.analyzerVersion;
+    const std::string digest = mediaQuickDigest(file, *asset);
 
-    const std::string cacheKeyInput = opts.assetVersionId + "|" + std::to_string(static_cast<int64_t>(s0 * 1000)) +
-                                      "|" + std::to_string(static_cast<int64_t>(s1 * 1000)) + "|" +
-                                      std::to_string(static_cast<int>(sampleFps * 10)) + "|" + ver;
-    const std::string analysisId = "evt-" + project::sha256Bytes(cacheKeyInput).substr(0, 16);
+    std::ostringstream keyStream;
+    keyStream << opts.assetVersionId << "|" << digest << "|" << clock.rotation << "|"
+              << static_cast<int64_t>(std::llround(s0 * 1000.0)) << "|"
+              << static_cast<int64_t>(std::llround(s1 * 1000.0)) << "|"
+              << std::fixed << std::setprecision(3) << sampleFps << "|"
+              << std::fixed << std::setprecision(3) << opts.motionThreshold << "|"
+              << ver;
+    const std::string analysisId = "evt-" + project::sha256Bytes(keyStream.str()).substr(0, 16);
+
+    const std::string manualRowId = "evt-manual-" + opts.assetVersionId;
+    if (opts.annotations.is_array() && !opts.annotations.empty()) {
+        project::AnalysisRecord mrec;
+        mrec.analysisId = manualRowId;
+        mrec.assetVersionId = opts.assetVersionId;
+        mrec.kind = "event_manual_annotations";
+        mrec.algorithmVersion = "manual-overlay-v1";
+        mrec.confidence = 1.0;
+        mrec.timeBase = {1, 1000};
+        mrec.payload = nlohmann::json{{"annotations", opts.annotations}}.dump();
+        store.upsertAnalysis(mrec);
+    }
+
+    auto loadManualAnnotations = [&]() -> nlohmann::json {
+        if (opts.annotations.is_array() && !opts.annotations.empty()) return opts.annotations;
+        if (auto existingManual = store.getAnalysis(manualRowId)) {
+            auto doc = nlohmann::json::parse(existingManual->payload, nullptr, false);
+            if (!doc.is_discarded() && doc.contains("annotations") && doc["annotations"].is_array()) {
+                return doc["annotations"];
+            }
+        }
+        return nlohmann::json::array();
+    };
 
     if (!opts.forceRecompute && opts.annotations.empty()) {
         if (auto existing = store.getAnalysis(analysisId)) {
@@ -103,6 +146,7 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
             if (!cached.is_discarded()) {
                 cached["ok"] = true;
                 cached["cacheHit"] = true;
+                cached["manualAnnotations"] = loadManualAnnotations();
                 return cached;
             }
         }
@@ -113,13 +157,16 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
     std::vector<uint8_t> prevRgb;
     const double step = 1.0 / sampleFps;
     for (double t = s0; t <= s1 + 1e-6; t += step) {
-        const int64_t f = std::clamp<int64_t>(static_cast<int64_t>(std::llround(t * fps)), 0, info.frames - 1);
+        const auto ms = static_cast<int64_t>(std::llround(t * 1000.0));
+        const auto timing = clock.frameAtSeconds(Rational{ms, 1000});
+        const int64_t f = timing.frameIndex;
         int w = 0, h = 0;
         std::vector<uint8_t> rgb;
-        if (!engine.getMediaFrameRgb(file, f, w, h, rgb, 160, 160, info.fps, true)) continue;
+        if (!engine.getMediaFrameRgb(file, f, w, h, rgb, 160, 160, clock.fps, true)) continue;
         FrameMetrics m;
         m.frame = f;
-        m.sec = static_cast<double>(f) / fps;
+        m.relPts = timing.inPts;
+        m.sec = static_cast<double>(timing.inPts) * clock.timeBase.toDouble();
         m.luma = computeLuma(rgb);
         m.sharpness = computeSharpness(rgb, w, h);
         m.motionFromPrev = prevRgb.empty() ? 0.0 : computeMad(prevRgb, rgb);
@@ -138,10 +185,13 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
             {"kind", kind},
             {"beginFrame", a.frame},
             {"endFrame", std::max(a.frame + 1, b.frame)},
+            {"beginPts", std::to_string(a.relPts)},
+            {"endPts", std::to_string(b.relPts)},
             {"beginSec", a.sec},
             {"endSec", std::max(a.sec + step, b.sec)},
             {"confidence", std::clamp(conf, 0.0, 1.0)},
             {"similarityGroup", "color-" + std::to_string(a.colorBucket)},
+            {"similarityHintOnly", true},
             {"summary", summary},
             {"needsReview", conf < 0.65},
             {"evidence", {{"peakMetric", peakVal}, {"meanLuma", (a.luma + b.luma) * 0.5},
@@ -158,7 +208,7 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
                 ++i;
                 peak = std::max(peak, samples[i].motionFromPrev);
             }
-            const double conf = std::min(0.95, 0.55 + (peak / (opts.motionThreshold * 3.0)) * 0.4);
+            const double conf = std::min(0.95, 0.55 + (peak / std::max(1.0, opts.motionThreshold * 3.0)) * 0.4);
             pushEvent("motion_peak", samples[start], samples[i], conf, peak,
                       "action/motion burst in continuous shot (peak MAD=" + std::to_string(static_cast<int>(peak)) + ")");
         }
@@ -182,38 +232,45 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
         ++i;
     }
 
-    if (opts.annotations.is_array()) {
-        for (const auto& ann : opts.annotations) {
-            if (!ann.is_object()) continue;
-            const double bSec = ann.value("beginSec", 0.0);
-            const double eSec = ann.value("endSec", bSec + 1.0);
-            events.push_back({
-                {"eventId", ann.value("eventId", analysisId + "-ann-" + std::to_string(++evtCounter))},
-                {"assetVersionId", opts.assetVersionId},
-                {"kind", ann.value("kind", "manual_annotation")},
-                {"beginFrame", static_cast<int64_t>(std::llround(bSec * fps))},
-                {"endFrame", static_cast<int64_t>(std::llround(eSec * fps))},
-                {"beginSec", bSec},
-                {"endSec", eSec},
-                {"confidence", ann.value("confidence", 0.9)},
-                {"similarityGroup", ann.value("similarityGroup", "annotated")},
-                {"summary", ann.value("summary", ann.value("text", ""))},
-                {"needsReview", ann.value("confidence", 0.9) < 0.65},
-                {"evidence", ann.value("evidence", nlohmann::json{{"source", "external_annotation"}})}
-            });
-        }
+    const auto manualAnns = loadManualAnnotations();
+    for (const auto& ann : manualAnns) {
+        if (!ann.is_object()) continue;
+        const double bSec = ann.value("beginSec", 0.0);
+        const double eSec = ann.value("endSec", bSec + 1.0);
+        const auto bt = clock.frameAtSeconds(Rational{static_cast<int64_t>(std::llround(bSec * 1000.0)), 1000});
+        const auto et = clock.frameAtSeconds(Rational{static_cast<int64_t>(std::llround(eSec * 1000.0)), 1000});
+        events.push_back({
+            {"eventId", ann.value("eventId", analysisId + "-ann-" + std::to_string(++evtCounter))},
+            {"assetVersionId", opts.assetVersionId},
+            {"kind", ann.value("kind", "manual_annotation")},
+            {"beginFrame", bt.frameIndex},
+            {"endFrame", std::max(bt.frameIndex + 1, et.frameIndex)},
+            {"beginPts", std::to_string(bt.inPts)},
+            {"endPts", std::to_string(et.inPts)},
+            {"beginSec", bSec},
+            {"endSec", eSec},
+            {"confidence", ann.value("confidence", 0.9)},
+            {"similarityGroup", ann.value("similarityGroup", "annotated")},
+            {"summary", ann.value("summary", ann.value("text", ""))},
+            {"needsReview", ann.value("confidence", 0.9) < 0.65},
+            {"evidence", ann.value("evidence", nlohmann::json{{"source", "external_annotation"}})}
+        });
     }
 
     nlohmann::json payload = {
         {"analysisId", analysisId},
         {"assetVersionId", opts.assetVersionId},
         {"analyzerVersion", ver},
+        {"mediaDigest", digest},
+        {"params", {{"startSec", s0}, {"endSec", s1}, {"sampleFps", sampleFps}, {"motionThreshold", opts.motionThreshold}}},
+        {"timeBase", {{"num", clock.timeBase.num}, {"den", clock.timeBase.den}}},
         {"startSec", s0},
         {"endSec", s1},
         {"fps", fps},
         {"sampledFrames", static_cast<int64_t>(samples.size())},
         {"eventCount", static_cast<int64_t>(events.size())},
-        {"events", events}
+        {"events", events},
+        {"manualAnnotations", manualAnns}
     };
 
     project::AnalysisRecord rec;

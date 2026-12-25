@@ -29,7 +29,13 @@ struct QualityCheckOptions {
     double freezeDiffThreshold{0.5};
     double silenceRmsThreshold{0.002};
     double channelBiasDbThreshold{9.0};
+    struct IntentionalStillRange {
+        int64_t begin{0};
+        int64_t end{0};
+        std::string reason;
+    };
     std::unordered_set<std::string> intentionalIds;
+    std::vector<IntentionalStillRange> intentionalStills;
     std::filesystem::path projectDir;
     std::filesystem::path renderedMediaPath; // optional rendered MP4 to inspect for black/freeze/audio
 };

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://montaduo.local/contracts/analysis/v1/shot-manifest.schema.json",
+  "title": "MontaDuo Shot Analysis Manifest v1",
+  "type": "object",
+  "required": ["analysisRef", "revision", "items", "shots"],
+  "properties": {
+    "analysisRef": { "type": "string", "minLength": 1 },
+    "revision": { "type": "integer", "minimum": 1 },
+    "requestId": { "type": "string" },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["itemId", "assetVersionId", "status"],
+        "properties": {
+          "itemId": { "type": "string" },
+          "assetVersionId": { "type": "string" },
+          "status": { "type": "string", "enum": ["ok", "deduplicated", "failed"] },
+          "duplicateOfItemId": { "type": "string" },
+          "errorCode": { "type": "string" },
+          "errorMessage": { "type": "string" },
+          "shotCount": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "shots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["itemId", "assetVersionId", "analysisRevision", "shotId", "ordinal", "timeBase", "streamStartPts", "inPts", "outPts"],
+        "properties": {
+          "itemId": { "type": "string" },
+          "assetVersionId": { "type": "string" },
+          "analysisRevision": { "type": "integer", "minimum": 1 },
+          "shotId": { "type": "string" },
+          "ordinal": { "type": "integer", "minimum": 1 },
+          "parentShotId": { "type": "string" },
+          "tombstone": { "type": "boolean" },
+          "timeBase": {
+            "type": "object",
+            "required": ["num", "den"],
+            "properties": { "num": { "type": "integer" }, "den": { "type": "integer" } }
+          },
+          "streamStartPts": { "type": "string" },
+          "inFrame": { "type": "integer" },
+          "outFrame": { "type": "integer" },
+          "inPts": { "type": "string" },
+          "outPts": { "type": "string" },
+          "boundaryOut": { "type": "object" },
+          "frames": { "type": "array" },
+          "eventRefs": { "type": "array" },
+          "audioRefs": { "type": "array" },
+          "manualLocks": { "type": "array" },
+          "review": { "type": "string" }
+        }
+      }
+    }
+  }
+}

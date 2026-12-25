@@ -6,6 +6,7 @@
 #include "common/PathUtf8.h"
 #ifdef MONTADUO_HAS_MEDIA
 #include "media/CutWriteback.h"
+#include "application/ShotAnalysis.h"
 #include "media/Engine.h"
 #endif
 #include <fstream>
@@ -387,6 +388,69 @@ int main(int argc, char** argv) {
                 while (std::getline(ss, item, ',')) if (!item.empty()) ids.push_back(item);
             }
             const auto out = montaduo::media::applyPersistedCuts(store, argv[3], mode, sequenceId, requestId, ids);
+            std::cout << out.dump() << "\n";
+            return out.value("ok", false) ? 0 : 3;
+        }
+        if (cmd == "shot-analysis-start") {
+            require(4, "shot-analysis-start <dir> <jsonPathOrInline>");
+            std::string rawArg = argv[3];
+            Json j = std::filesystem::exists(rawArg) ? Json::parse(std::ifstream(rawArg)) : Json::parse(rawArg);
+            montaduo::application::ShotAnalysisStartRequest sreq;
+            sreq.requestId = j.value("requestId", "");
+            if (j.contains("items") && j["items"].is_array()) {
+                for (const auto& it : j["items"]) {
+                    montaduo::application::ShotAnalysisItemInput item;
+                    item.itemId = it.value("itemId", "");
+                    item.assetVersionId = it.value("assetVersionId", "");
+                    item.threshold = it.value("threshold", 0.35);
+                    item.includeAudio = it.value("includeAudio", true);
+                    sreq.items.push_back(std::move(item));
+                }
+            }
+            const auto out = montaduo::application::startShotAnalysis(store, sreq);
+            std::cout << out.dump() << "\n";
+            return out.value("ok", false) ? 0 : 3;
+        }
+        if (cmd == "shot-analysis-read") {
+            require(4, "shot-analysis-read <dir> <analysisRef> [revision] [view] [cursor] [limit]");
+            montaduo::application::ShotAnalysisReadRequest rreq;
+            rreq.analysisRef = argv[3];
+            rreq.revision = argc > 4 ? std::stoll(argv[4]) : 0;
+            rreq.view = argc > 5 ? argv[5] : "summary";
+            rreq.cursor = argc > 6 ? argv[6] : "";
+            rreq.limit = argc > 7 ? std::stoi(argv[7]) : 50;
+            const auto out = montaduo::application::readShotAnalysis(store, rreq);
+            std::cout << out.dump() << "\n";
+            return out.value("ok", false) ? 0 : 3;
+        }
+        if (cmd == "shot-analysis-revise") {
+            require(4, "shot-analysis-revise <dir> <jsonPathOrInline>");
+            std::string rawArg = argv[3];
+            Json j = std::filesystem::exists(rawArg) ? Json::parse(std::ifstream(rawArg)) : Json::parse(rawArg);
+            montaduo::application::ShotAnalysisReviseRequest vreq;
+            vreq.analysisRef = j.value("analysisRef", "");
+            vreq.baseRevision = j.value("baseRevision", int64_t{1});
+            vreq.requestId = j.value("requestId", "");
+            if (j.contains("actions")) vreq.actions = j["actions"];
+            const auto out = montaduo::application::reviseShotAnalysis(store, vreq);
+            std::cout << out.dump() << "\n";
+            return out.value("ok", false) ? 0 : 3;
+        }
+        if (cmd == "shot-frames-export") {
+            require(4, "shot-frames-export <dir> <jsonPathOrInline>");
+            std::string rawArg = argv[3];
+            Json j = std::filesystem::exists(rawArg) ? Json::parse(std::ifstream(rawArg)) : Json::parse(rawArg);
+            montaduo::application::ShotAnalysisExportFramesRequest ereq;
+            ereq.analysisRef = j.value("analysisRef", "");
+            ereq.revision = j.value("revision", int64_t{0});
+            ereq.itemId = j.value("itemId", "");
+            ereq.format = j.value("format", "png");
+            ereq.maxWidth = j.value("maxWidth", 1280);
+            if (j.contains("shotIds") && j["shotIds"].is_array()) for (const auto& s : j["shotIds"]) ereq.shotIds.push_back(s.get<std::string>());
+            if (j.contains("roles") && j["roles"].is_array()) for (const auto& r : j["roles"]) ereq.roles.push_back(r.get<std::string>());
+            if (j.contains("explicitFrames") && j["explicitFrames"].is_array()) for (const auto& f : j["explicitFrames"]) ereq.explicitFrames.push_back(f.get<int64_t>());
+            if (j.contains("explicitTimesMs") && j["explicitTimesMs"].is_array()) for (const auto& t : j["explicitTimesMs"]) ereq.explicitTimesMs.push_back(t.get<double>());
+            const auto out = montaduo::application::exportShotAnalysisFrames(store, ereq);
             std::cout << out.dump() << "\n";
             return out.value("ok", false) ? 0 : 3;
         }

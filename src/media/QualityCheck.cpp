@@ -211,6 +211,14 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                             q.confidence = 0.95;
                             q.evidence = {{"sampledBlackFrames", blackRun}};
                             if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
+                            if (q.category == "freeze_frame") for (const auto& st : opts.intentionalStills) {
+                                if (st.end > st.begin && q.range.begin < st.end && st.begin < q.range.end) {
+                                    q.disposition = "intentional";
+                                    q.evidence["intentionalStill"] = true;
+                                    if (!st.reason.empty()) q.evidence["intentionalStillReason"] = st.reason;
+                                    break;
+                                }
+                            }
                             issues.push_back(std::move(q));
                         }
                     }
@@ -229,6 +237,14 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                             q.confidence = 0.85;
                             q.evidence = {{"sampledFrozenFrames", freezeRun}};
                             if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
+                            if (q.category == "freeze_frame") for (const auto& st : opts.intentionalStills) {
+                                if (st.end > st.begin && q.range.begin < st.end && st.begin < q.range.end) {
+                                    q.disposition = "intentional";
+                                    q.evidence["intentionalStill"] = true;
+                                    if (!st.reason.empty()) q.evidence["intentionalStillReason"] = st.reason;
+                                    break;
+                                }
+                            }
                             issues.push_back(std::move(q));
                         }
                     }
@@ -364,6 +380,14 @@ std::vector<QualityIssue> scanMediaQuality(const std::filesystem::path& mediaPat
                             q.confidence = 0.9;
                             q.evidence = {{"leftRmsDb", dbL}, {"rightRmsDb", dbR}, {"biasDb", bias}};
                             if (opts.intentionalIds.count(q.issueId)) q.disposition = "intentional";
+                            if (q.category == "freeze_frame") for (const auto& st : opts.intentionalStills) {
+                                if (st.end > st.begin && q.range.begin < st.end && st.begin < q.range.end) {
+                                    q.disposition = "intentional";
+                                    q.evidence["intentionalStill"] = true;
+                                    if (!st.reason.empty()) q.evidence["intentionalStillReason"] = st.reason;
+                                    break;
+                                }
+                            }
                             issues.push_back(std::move(q));
                         }
                     }
