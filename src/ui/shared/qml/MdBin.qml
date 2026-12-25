@@ -18,6 +18,7 @@ Rectangle {
     signal assetDragMoved(point scenePosition, string alias, int duration, var info)
     signal assetDragFinished(point scenePosition, string assetId, string alias, int duration, var info)
     signal assetDragCanceled()
+    signal openEpisodeContext()
 
     property int page: 0
     property bool hasNext: false
@@ -287,6 +288,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.topMargin: 8
             Layout.bottomMargin: 4
+            MdButton { text: "剧本"; implicitWidth: 44; flat: true; onClicked: root.openEpisodeContext() }
             MdButton { text: "管理"; implicitWidth: 44; flat: true; onClicked: manage.open() }
             MdButton { text: "‹"; visible: root.page>0; implicitWidth: 22; onClicked: root.refreshHits(root.page-1) }
             Text { visible: root.page>0 || root.hasNext; text: (root.page+1).toString(); color: backend.displaySkin.textMuted }

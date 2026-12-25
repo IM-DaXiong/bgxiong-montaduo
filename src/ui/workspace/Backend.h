@@ -81,6 +81,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString selectedMediaKind READ selectedMediaKind NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedAssetId READ selectedAssetId NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedClipJson READ selectedClipJson NOTIFY selectionChanged)
+    Q_PROPERTY(QString lastSelectionSource READ lastSelectionSource NOTIFY selectionChanged)
+    Q_PROPERTY(QString activeContextAssetId READ activeContextAssetId NOTIFY selectionChanged)
     Q_PROPERTY(bool framesReady READ framesReady NOTIFY framesChanged)
     Q_PROPERTY(QImage programFrame READ programFrame NOTIFY framesChanged)
     Q_PROPERTY(QImage sourceFrame READ sourceFrame NOTIFY framesChanged)
@@ -139,6 +141,13 @@ public:
     QString selectedMediaKind() const;
     QString selectedAssetId() const { return selectedAssetId_; }
     QString selectedClipJson() const;
+    QString lastSelectionSource() const { return lastSelectionSource_; }
+    QString activeContextAssetId() const;
+    Q_INVOKABLE QString episodeContextListJson() const;
+    Q_INVOKABLE QString episodeContextSectionJson(const QString& contextId, const QString& section, const QString& cursor = {}, int limit = 0) const;
+    Q_INVOKABLE QString assetDetailJson(const QString& assetVersionId, bool includeAnalysis = false) const;
+    Q_INVOKABLE QString saveAssetEditorNotes(const QString& assetVersionId, int expectedRevision, const QString& editorNotes);
+    Q_INVOKABLE bool copyPlainText(const QString& text) const;
     bool framesReady() const { return framesReady_; }
     QImage programFrame() const { return programFrame_; }
     QImage sourceFrame() const { return sourceFrame_; }
@@ -536,6 +545,7 @@ private:
         montaduo::SourceTime start,end;
     } sourceDrag_;
     QString selectedAssetId_;
+    QString lastSelectionSource_;
     bool framesReady_{false};
     bool programBlank_{false};
     QImage trimImages_[2];

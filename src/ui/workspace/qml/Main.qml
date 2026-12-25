@@ -279,6 +279,7 @@ ApplicationWindow {
 
     property real splitRatio: Number(backend.layoutValue("splitRatio", 0.5))
     property real binRatio: Number(backend.layoutValue("binRatio", 0.21))
+    property bool episodeContextOpen: false
     property bool tallMediaPool: Boolean(backend.layoutValue("tallMediaPool", false))
     property real tallBinRatio: Number(backend.layoutValue("tallBinRatio", 0.21))
     property real tallTimelineRatio: Number(backend.layoutValue("tallTimelineRatio", 0.5556))
@@ -589,11 +590,22 @@ ApplicationWindow {
 
             MdBin {
                 id: assetBin
+                onOpenEpisodeContext: root.episodeContextOpen = !root.episodeContextOpen
                 parent: root.tallMediaPool ? tallBinSlot : standardBinSlot
                 anchors.fill: parent
                 onAssetDragMoved: (position, alias, duration, info) => timelineSurface.queueAssetDrag(position, alias, duration,info)
                 onAssetDragFinished: (position, assetId, alias, duration,info) => timelineSurface.finishAssetDrag(position, assetId, alias, duration,info)
                 onAssetDragCanceled: timelineSurface.cancelAssetDrag()
+            }
+            MdEpisodeContext {
+                id: episodeContextDrawer
+                visible: root.episodeContextOpen
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: Math.min(Math.max(320, workArea.width * 0.30), workArea.width - 24)
+                z: 40
+                onCloseRequested: root.episodeContextOpen = false
             }
             Rectangle {
                 parent: root.tallMediaPool ? monitorTop : monitorStandard

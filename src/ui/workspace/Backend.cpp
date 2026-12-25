@@ -231,6 +231,53 @@ QString Backend::sequenceJson() const {
     return viewJson_;
 }
 
+QString Backend::activeContextAssetId() const {
+    if (lastSelectionSource_ == QStringLiteral("clip") && !selectedClipId_.isEmpty() && session_) {
+        const auto seq = viewSequence();
+        if (const auto* clip = montaduo::findClip(seq, selectedClipId_.toStdString())) {
+            return QString::fromStdString(clip->assetVersionId);
+        }
+    }
+    return selectedAssetId_;
+}
+
+QString Backend::episodeContextListJson() const {
+    if (!session_) return QString::fromStdString(nlohmann::json({{"ok", true}, {"items", nlohmann::json::array()}}).dump());
+    return QString::fromStdString(session_->store().listEpisodeContexts().dump());
+}
+
+QString Backend::episodeContextSectionJson(const QString& contextId, const QString& section, const QString& cursor, int limit) const {
+    if (!session_) return QString::fromStdString(nlohmann::json({{"ok", false}, {"error", {{"code", "no_project"}}}}).dump());
+    return QString::fromStdString(session_->store().readEpisodeContextSection(
+        contextId.toStdString(), section.toStdString(), cursor.toStdString(), limit).dump());
+}
+
+QString Backend::assetDetailJson(const QString& assetVersionId, bool includeAnalysis) const {
+    if (!session_) return QString::fromStdString(nlohmann::json({{"ok", false}, {"error", {{"code", "no_project"}}}}).dump());
+    return QString::fromStdString(session_->store().getAssetDetail(assetVersionId.toStdString(), includeAnalysis).dump());
+}
+
+QString Backend::saveAssetEditorNotes(const QString& assetVersionId, int expectedRevision, const QString& editorNotes) {
+    if (!session_) return QString::fromStdString(nlohmann::json({{"ok", false}, {"errorCode", "no_project"}, {"message", "未打开工程"}}).dump());
+    const auto r = session_->store().updateAssetEditorNotes(
+        assetVersionId.toStdString(), expectedRevision, editorNotes.toStdString(), "user");
+    nlohmann::json out = {{"ok", r.ok}, {"conflict", r.conflict}, {"changed", r.changed},
+                          {"revision", r.revision}, {"editorNotes", r.editorNotes}};
+    if (!r.errorCode.empty()) out["errorCode"] = r.errorCode;
+    if (!r.message.empty()) out["message"] = r.message;
+    if (r.ok && r.changed) emit projectChanged();
+    return QString::fromStdString(out.dump());
+}
+
+bool Backend::copyPlainText(const QString& text) const {
+    if (text.isEmpty()) return false;
+    if (auto* cb = QGuiApplication::clipboard()) {
+        cb->setText(text);
+        return true;
+    }
+    return false;
+}
+
 QString Backend::selectedClipJson() const {
     if (!session_ || selectedClipId_.isEmpty()) return QStringLiteral("{}");
     const auto ids = session_->store().sequenceIds();
@@ -1111,7 +1158,10 @@ void Backend::activateMonitor(const QString& which) {
 void Backend::selectClip(const QString& clipId) {
     selectedClipId_=clipId;
     selectedClips_.clear();
-    if (!clipId.isEmpty()) selectedClips_<<clipId;
+    if (!clipId.isEmpty()) {
+        selectedClips_<<clipId;
+        lastSelectionSource_ = QStringLiteral("clip");
+    }
     emit selectionChanged();
 }
 
@@ -1362,6 +1412,7 @@ void Backend::selectAsset(const QString& assetVersionId) {
         emit sourcePlayheadChanged();
     }
     selectedAssetId_ = assetVersionId;
+    if (!assetVersionId.isEmpty()) lastSelectionSource_ = QStringLiteral("asset");
 #ifdef MONTADUO_HAS_MEDIA
     sourceMedia_.clear();
     if (session_) {
@@ -4748,6 +4799,12 @@ QString Backend::binJson(const QString& scope, const QString& text,int limit,int
         o.insert("favorite",item.favorite);
         o.insert("folder",QString::fromStdString(item.folder));
         o.insert("references",item.refs);
+        o.insert("hasPrompt", rec->hasPrompt);
+        o.insert("hasDialogue", rec->hasDialogue);
+        if (!rec->promptPreview.empty()) o.insert("promptPreview", QString::fromStdString(rec->promptPreview));
+        if (!rec->sceneSummary.empty()) o.insert("sceneSummary", QString::fromStdString(rec->sceneSummary));
+        if (!rec->roleSummary.empty()) o.insert("roleSummary", QString::fromStdString(rec->roleSummary));
+        if (!rec->moodSummary.empty()) o.insert("moodSummary", QString::fromStdString(rec->moodSummary));
         if (rec->shotIndex) o.insert("shotIndex",*rec->shotIndex);
         {
             o.insert("isCurrent", rec->isCurrent);

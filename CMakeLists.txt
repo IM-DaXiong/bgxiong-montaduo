@@ -214,6 +214,7 @@ if(MONTADUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/mai
       src/ui/shared/qml/MdDragGhost.qml
       src/ui/shared/qml/MdBin.qml
       src/ui/shared/qml/MdInspector.qml
+      src/ui/shared/qml/MdEpisodeContext.qml
       src/ui/shared/qml/MdDialog.qml
       src/ui/shared/qml/MdCaptions.qml
       src/ui/shared/qml/MdMenu.qml
