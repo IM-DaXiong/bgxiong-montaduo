@@ -183,12 +183,14 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         enc.hwAccel = out.hwAccelRequested;
         const int64_t totalFrames = std::max<int64_t>(1, snap.endFrame - snap.startFrame);
         if (cancelFlag || req.progressCallback) {
-            enc.progress = [cancelFlag, &req, totalFrames](int pos) {
+            enc.progress = [cancelFlag, &req, totalFrames](int percent) {
                 if (cancelFlag && cancelFlag->load()) throw std::runtime_error("__export_cancelled__");
                 if (req.progressCallback) {
-                    const int64_t clamped = std::clamp<int64_t>(pos, 0, totalFrames);
-                    const double pct = std::min(100.0, 100.0 * static_cast<double>(clamped) / static_cast<double>(totalFrames));
-                    req.progressCallback(clamped, totalFrames, pct);
+                    const double pct = std::clamp(static_cast<double>(percent), 0.0, 100.0);
+                    const int64_t approxFrame = std::clamp<int64_t>(
+                        static_cast<int64_t>(std::llround(pct * static_cast<double>(totalFrames) / 100.0)),
+                        0, totalFrames);
+                    req.progressCallback(approxFrame, totalFrames, pct);
                 }
             };
         }

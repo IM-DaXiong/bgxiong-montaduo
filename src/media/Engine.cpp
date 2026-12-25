@@ -62,6 +62,7 @@ extern "C" {
 #ifdef MONTADUO_STILL_IMAGE
 #include <QImageReader>
 #include <QGuiApplication>
+#include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QPainter>
 #endif
@@ -215,7 +216,29 @@ int paintCaptions(mlt_frame frame,uint8_t** data,mlt_image_format* format,int* w
     for (const auto& c:*list) {
         if (!c.visible || pos<c.begin || pos>=c.end) continue;
         QFont font;
-        if (!c.font.empty()) font.setFamily(QString::fromStdString(c.font));
+        if (!c.font.empty()) {
+            font.setFamily(QString::fromStdString(c.font));
+        } else {
+            static const QString kDefaultCaptionFont = []() -> QString {
+                const QStringList preferred = {"Microsoft YaHei", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "SimHei", "SimSun"};
+                const QStringList avail = QFontDatabase::families();
+                for (const auto& name : preferred) {
+                    if (avail.contains(name, Qt::CaseInsensitive)) return name;
+                }
+#ifdef _WIN32
+                const char* winFonts[] = {"C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/simhei.ttf", "C:/Windows/Fonts/simsun.ttc"};
+                for (const char* fp : winFonts) {
+                    const int fid = QFontDatabase::addApplicationFont(QString::fromUtf8(fp));
+                    if (fid >= 0) {
+                        const auto fams = QFontDatabase::applicationFontFamilies(fid);
+                        if (!fams.isEmpty()) return fams.first();
+                    }
+                }
+#endif
+                return {};
+            }();
+            if (!kDefaultCaptionFont.isEmpty()) font.setFamily(kDefaultCaptionFont);
+        }
         font.setPixelSize(std::max(1,qRound(std::clamp(c.size,8,360)*unit)));
         font.setLetterSpacing(QFont::AbsoluteSpacing,std::clamp(c.spacing,0,60)*unit);
         font.setBold(c.title);

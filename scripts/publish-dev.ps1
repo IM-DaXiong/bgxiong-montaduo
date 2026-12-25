@@ -112,7 +112,19 @@ try {
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if (-not $vs) { throw 'Visual Studio C++ Build Tools are required.' }
     $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
-    $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
+    $cmakeCmd = Get-Command cmake.exe -ErrorAction SilentlyContinue
+    if ($cmakeCmd) {
+        $cmake = $cmakeCmd.Source
+    } else {
+        $vsCmake = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
+        if (Test-Path -LiteralPath $vsCmake) {
+            $cmake = $vsCmake
+        } else {
+            $cached = $cache | Where-Object { $_ -match '^CMAKE_COMMAND:[^=]+=' } | Select-Object -First 1
+            if ($cached) { $cmake = $cached.Split('=', 2)[1].Trim() }
+        }
+    }
+    if (-not $cmake -or -not (Test-Path -LiteralPath $cmake)) { throw 'cmake.exe is required.' }
     $buildCommand = 'call "{0}" && "{1}" --build "{2}" --target montaduo-app montaduo-cli montaduo-mcp' -f $vcvars, $cmake, $Build
     & $env:ComSpec /d /c $buildCommand
     if ($LASTEXITCODE) { throw "MontaDuo build failed ($LASTEXITCODE)." }

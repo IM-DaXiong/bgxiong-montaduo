@@ -1,8 +1,8 @@
 #pragma once
-inline constexpr char editBatchSchemaText[] = R"SCHEMA(@edit_batch_schema@)SCHEMA";
-inline constexpr char observationSchemaText[] = R"SCHEMA(@observation_schema@)SCHEMA";
-inline constexpr char canvasSnapshotSchemaText[] = R"SCHEMA(@canvas_snapshot_schema@)SCHEMA";
-inline constexpr char mediaReadSchemaText[] = R"SCHEMA(@media_read_schema@)SCHEMA";
-inline constexpr char jobSchemaText[] = R"SCHEMA(@job_schema@)SCHEMA";
-inline constexpr char decisionsSchemaText[] = R"SCHEMA(@decisions_schema@)SCHEMA";
-inline constexpr char episodeReviewSchemaText[] = R"SCHEMA(@episode_review_schema@)SCHEMA";
+inline constexpr char editBatchSchemaText[] = { @edit_batch_schema_bytes@ };
+inline constexpr char observationSchemaText[] = { @observation_schema_bytes@ };
+inline constexpr char canvasSnapshotSchemaText[] = { @canvas_snapshot_schema_bytes@ };
+inline constexpr char mediaReadSchemaText[] = { @media_read_schema_bytes@ };
+inline constexpr char jobSchemaText[] = { @job_schema_bytes@ };
+inline constexpr char decisionsSchemaText[] = { @decisions_schema_bytes@ };
+inline constexpr char episodeReviewSchemaText[] = { @episode_review_schema_bytes@ };
