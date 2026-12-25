@@ -82,6 +82,7 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
     nlohmann::json skipped = nlohmann::json::array();
     std::vector<std::string> seenIds;
     int64_t timeline = 0;
+    Rational accumSeconds{0, 1};
     int clipSeq = 0;
 
     for (const auto& e : sorted) {
@@ -128,29 +129,24 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
             continue;
         }
         const int64_t deltaPts = outPts - inPts;
-        const int64_t g1 = std::gcd(tbNum, sequenceFps.den);
-        const int64_t g2 = std::gcd(tbDen, sequenceFps.num);
-        const int64_t a = tbNum / g1;
-        const int64_t b = sequenceFps.num / g2;
-        const int64_t c = tbDen / g2;
-        const int64_t d2 = sequenceFps.den / g1;
-        if (a > 0 && b > (std::numeric_limits<int64_t>::max() / a)) {
+        int64_t nextBoundary = 0;
+        Rational nextAccum = accumSeconds;
+        try {
+            const int64_t g = std::gcd(deltaPts, tbDen);
+            const int64_t secNum = mulDivRound(deltaPts / g, tbNum, 1);
+            const int64_t secDen = tbDen / g;
+            nextAccum = addRationals(accumSeconds, Rational{secNum, secDen});
+            nextBoundary = secondsToProjectFrameHalfUp(nextAccum, sequenceFps);
+        } catch (const std::exception&) {
             return {{"ok", false}, {"error", {{"code", "duration_overflow"}, {"decisionId", decisionId}, {"message", "rational frame conversion overflow"}}}};
         }
-        if (c > 0 && d2 > (std::numeric_limits<int64_t>::max() / c)) {
-            return {{"ok", false}, {"error", {{"code", "duration_overflow"}, {"decisionId", decisionId}, {"message", "rational denominator overflow"}}}};
-        }
-        const int64_t num = a * b;
-        const int64_t den = c * d2;
-        if (num > 0 && deltaPts > (std::numeric_limits<int64_t>::max() / num)) {
-            return {{"ok", false}, {"error", {{"code", "duration_overflow"}, {"decisionId", decisionId}, {"message", "deltaPts * num overflow"}}}};
-        }
-        const int64_t frames = std::max<int64_t>(1, mulDivRound(deltaPts, num, den));
-        if (timeline > std::numeric_limits<int64_t>::max() - frames) {
-            return {{"ok", false}, {"error", {{"code", "timeline_overflow"}, {"decisionId", decisionId}, {"message", "timeline frame sum overflow"}}}};
+        const int64_t frames = nextBoundary - timeline;
+        if (frames <= 0) {
+            return {{"ok", false}, {"error", {{"code", "zero_frame_duration"}, {"decisionId", decisionId}, {"message", "decision quantized to zero timeline frames"}}}};
         }
         const int64_t begin = timeline;
-        const int64_t end = timeline + frames;
+        const int64_t end = nextBoundary;
+        accumSeconds = nextAccum;
         const std::string clipId = "dec-" + std::to_string(++clipSeq) + "-" + decisionId;
 
         ops.push_back({

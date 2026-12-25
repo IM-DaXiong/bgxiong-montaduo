@@ -92,12 +92,378 @@
               "string",
               "null"
             ]
+          },
+          "playOrder": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceFrameRate": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "num",
+              "den"
+            ],
+            "properties": {
+              "num": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "den": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "rateMode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "cfr",
+              "vfr",
+              "unknown",
+              null
+            ]
+          },
+          "intentContext": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "planArtifactId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sourceRevision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sourceDigest": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "episode": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "scene": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "shot": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "synopsis": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "characters": {
+                "type": [
+                  "array",
+                  "string",
+                  "null"
+                ]
+              },
+              "location": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cameraMove": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "keywords": {
+                "type": [
+                  "array",
+                  "string",
+                  "null"
+                ]
+              },
+              "mood": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rhythmNotes": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dialogueNotes": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "redacted": {
+                "type": "boolean"
+              }
+            }
+          },
+          "generationRecord": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "taskId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflowVersion": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "seed": {
+                "type": [
+                  "string",
+                  "integer",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "negativePrompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "promptChannels": {
+                "type": [
+                  "array",
+                  "object",
+                  "null"
+                ]
+              },
+              "referenceIds": {
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "disclosedParams": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "createdAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "evidenceSource": {
+                "type": "string",
+                "enum": [
+                  "verified_task",
+                  "version_record",
+                  "legacy_snapshot",
+                  "unverified"
+                ]
+              },
+              "redacted": {
+                "type": "boolean"
+              }
+            }
+          },
+          "draft": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "negativePrompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "promptChannels": {
+                "type": [
+                  "array",
+                  "object",
+                  "null"
+                ]
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "redacted": {
+                "type": "boolean"
+              }
+            }
           }
         }
       }
     },
     "unavailable": {
       "type": "array"
+    },
+    "contextSchemaVersion": {
+      "const": 1
+    },
+    "metadataDigest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "episodeContext": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "storyId",
+        "episodeId"
+      ],
+      "properties": {
+        "storyId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "storyName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "storyDescription": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "episodeId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "episodeTitle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "episodeOrder": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "episodeSummary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "episodeScript": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scriptSourceDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scenes": {
+          "type": "array"
+        },
+        "characters": {
+          "type": "array"
+        },
+        "dialogue": {
+          "type": "array"
+        },
+        "episodeSlots": {
+          "type": "array"
+        },
+        "redacted": {
+          "type": "boolean"
+        }
+      }
     }
   },
   "allOf": [

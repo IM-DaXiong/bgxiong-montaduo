@@ -3,7 +3,7 @@
 
 namespace montaduo::project {
 
-inline constexpr int kSchemaVersion = 5;
+inline constexpr int kSchemaVersion = 6;
 
 // Single authority for the on-disk SQLite schema. Statements are applied inside an exclusive
 // transaction by ProjectStore::openOrCreate.
@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS asset_version (
   sample_rate INTEGER,
   media_object_id TEXT,
   created_at TEXT NOT NULL,
+  context_id TEXT,
+  play_order INTEGER,
+  stage TEXT,
+  draft_json TEXT,
+  intent_source_json TEXT,
   FOREIGN KEY(source_node_id) REFERENCES source_node(source_node_id)
 );
 CREATE TABLE IF NOT EXISTS asset_media_info (
@@ -97,6 +102,11 @@ CREATE TABLE IF NOT EXISTS intent (
   rhythm_notes TEXT,
   dialogue_notes TEXT,
   editor_notes TEXT,
+  plan_artifact_id TEXT,
+  source_revision TEXT,
+  source_digest TEXT,
+  redacted INTEGER NOT NULL DEFAULT 0,
+  legacy_revision INTEGER,
   FOREIGN KEY(asset_version_id) REFERENCES asset_version(asset_version_id)
 );
 CREATE TABLE IF NOT EXISTS generation (
@@ -113,6 +123,10 @@ CREATE TABLE IF NOT EXISTS generation (
   negative_prompt TEXT,
   reference_ids TEXT,
   created_at TEXT,
+  prompt_channels_json TEXT,
+  evidence_source TEXT NOT NULL DEFAULT 'legacy_snapshot',
+  redacted INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
   FOREIGN KEY(asset_version_id) REFERENCES asset_version(asset_version_id)
 );
 CREATE TABLE IF NOT EXISTS analysis (
@@ -256,6 +270,39 @@ CREATE TABLE IF NOT EXISTS roughcut_event (
   created_at TEXT NOT NULL,
   PRIMARY KEY(run_id, event_seq),
   FOREIGN KEY(run_id) REFERENCES roughcut_run(run_id)
+);
+CREATE TABLE IF NOT EXISTS episode_context (
+  context_id TEXT PRIMARY KEY,
+  source_project_id TEXT NOT NULL,
+  canvas_kind TEXT NOT NULL,
+  canvas_id TEXT NOT NULL,
+  episode_id TEXT NOT NULL,
+  story_id TEXT NOT NULL,
+  story_name TEXT,
+  story_description TEXT,
+  episode_title TEXT,
+  episode_order INTEGER,
+  episode_summary TEXT,
+  episode_script TEXT,
+  script_source_digest TEXT,
+  scenes_json TEXT,
+  characters_json TEXT,
+  dialogue_json TEXT,
+  episode_slots_json TEXT,
+  redacted INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  metadata_digest TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(source_project_id, canvas_kind, canvas_id, episode_id)
+);
+CREATE TABLE IF NOT EXISTS clip_intent_ref (
+  sequence_id TEXT NOT NULL,
+  project_revision INTEGER NOT NULL,
+  clip_id TEXT NOT NULL,
+  asset_version_id TEXT NOT NULL,
+  import_intent_revision INTEGER,
+  editor_intent_revision INTEGER,
+  PRIMARY KEY(sequence_id, project_revision, clip_id)
 );
 )SQL";
 

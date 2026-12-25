@@ -40,7 +40,7 @@ if(MSVC)
   target_compile_options(montaduo_domain PRIVATE /utf-8 /W4 /wd4324)
 endif()
 
-add_library(montaduo_project STATIC src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutRules.cpp src/application/RoughCutPlanner.cpp src/application/ReceiptView.cpp src/application/MusicAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp src/application/MotionMediaCatalog.cpp src/application/MotionReferences.cpp src/application/MotionProjectClient.cpp)
+add_library(montaduo_project STATIC src/project/JsonCodec.cpp src/project/ProjectStore.cpp src/project/EpisodeContextStore.cpp src/project/ProjectOps.cpp src/application/RoughCutRun.cpp src/application/RoughCutRules.cpp src/application/RoughCutPlanner.cpp src/application/ReceiptView.cpp src/application/MusicAttach.cpp src/application/ProgramUpdate.cpp src/application/RulePackUpdate.cpp src/application/MotionMediaCatalog.cpp src/application/MotionReferences.cpp src/application/MotionProjectClient.cpp)
 target_include_directories(montaduo_project PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(montaduo_project PUBLIC montaduo_domain montaduo_sqlite nlohmann_json::nlohmann_json)
 if(MSVC)

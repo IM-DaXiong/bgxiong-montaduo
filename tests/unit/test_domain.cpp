@@ -3,6 +3,7 @@
 #include <cmath>
 #include "domain/PlayheadRipple.h"
 #include "project/ProjectStore.h"
+#include "application/RoughCutPlanner.h"
 #include "project/SearchNormalize.h"
 #include "application/MusicBudget.h"
 #include <algorithm>
@@ -612,7 +613,7 @@ int main() {
                 auto migrated = project::ProjectStore::open(k1Dir);
                 bool foundBackup = false;
                 for (const auto& entry : std::filesystem::directory_iterator(k1Dir)) {
-                    if (entry.path().filename().string().rfind("pre-v5-", 0) == 0) foundBackup = true;
+                    if (entry.path().filename().string().rfind("pre-v6-", 0) == 0) foundBackup = true;
                 }
                 CHECK(foundBackup);
             }
@@ -620,7 +621,7 @@ int main() {
             {
                 sqlite3* raw = nullptr;
                 CHECK(sqlite3_open((k1Dir / "project.montaduo").string().c_str(), &raw) == SQLITE_OK);
-                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=6; UPDATE schema_version SET version=6;", nullptr, nullptr, nullptr) == SQLITE_OK);
+                CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=7; UPDATE schema_version SET version=7;", nullptr, nullptr, nullptr) == SQLITE_OK);
                 sqlite3_close(raw);
 
                 bool refusedFuture = false;
@@ -760,7 +761,137 @@ int main() {
             std::filesystem::remove_all(d4Dir, d4Ec);
         }
 
-        std::cout << "PASS: domain split fixture, collision, lock, ripple, 23.976, idempotent commit, reopen, music budget gate, add-track, unlink, alias undo\n";
+    
+    // PLAN-20261225 P1: §3.1 cumulative boundary, canonical metadataDigest, layered intent/editorNotes, episode_context pagination
+    {
+        // 1. 24 x 0.5s (12 ticks @ 1/24) at 25 fps -> 300 frames (alternating 13/12), at 30 fps -> 360 frames
+        std::vector<std::pair<int64_t, Rational>> segs(24, {12, Rational{1, 24}});
+        const auto len25 = cumulativeSegmentFrames(segs, Rational{25, 1});
+        CHECK(len25.size() == 24);
+        int64_t sum25 = 0;
+        for (size_t i = 0; i < len25.size(); ++i) {
+            CHECK(len25[i] == (i % 2 == 0 ? 13 : 12));
+            sum25 += len25[i];
+        }
+        CHECK(sum25 == 300);
+        const auto len30 = cumulativeSegmentFrames(segs, Rational{30, 1});
+        int64_t sum30 = 0;
+        for (auto v : len30) sum30 += v;
+        CHECK(sum30 == 360);
+
+        bool threwZero = false;
+        try {
+            cumulativeSegmentFrames({{1, Rational{1, 1000}}}, Rational{25, 1});
+        } catch (const std::invalid_argument&) {
+            threwZero = true;
+        }
+        CHECK(threwZero);
+
+        // 2. RoughCutPlanner::planDecisions cumulative 24 x 0.5s @ 25 fps == 300
+        nlohmann::json decs = nlohmann::json::array();
+        for (int i = 0; i < 24; ++i) {
+            decs.push_back({
+                {"decisionId", "d-" + std::to_string(i)},
+                {"order", i},
+                {"assetVersionId", "av-1"},
+                {"sourceInPts", 0},
+                {"sourceOutPts", 12},
+                {"timeBase", {{"num", 1}, {"den", 24}}}
+            });
+        }
+        const auto planned = application::RoughCutPlanner::planDecisions(
+            {{"decisions", decs}}, "p-rc", "seq-1", 0, "req-rc", "v1", Rational{25, 1}, {}, true);
+        CHECK(planned.value("ok", false));
+        CHECK(planned.value("timelineEnd", int64_t{0}) == 300);
+
+        // 3. Default ProjectStore::create rate is 25/1; layered intent, editor notes lock, episode_context pagination
+        const auto p1Dir = std::filesystem::temp_directory_path() / "montaduo-p1-metadata-test";
+        std::filesystem::remove_all(p1Dir);
+        {
+        auto st = project::ProjectStore::create(p1Dir, "p1-meta", "P1 Meta");
+        CHECK(st.frameRateNum() == 25 && st.frameRateDen() == 1);
+
+        project::EpisodeContextRecord ctx;
+        ctx.sourceProjectId = "p1-meta";
+        ctx.canvasKind = "segment";
+        ctx.canvasId = "ws-1";
+        ctx.episodeId = "ep-1";
+        ctx.storyId = "story-1";
+        ctx.storyName = "寻迹渔阳";
+        ctx.episodeTitle = "第一集";
+        ctx.episodeOrder = 1;
+        ctx.episodeScript = "第一行：渡船靠岸。\n第二行：那是父亲的笔迹。\n";
+        ctx.metadataDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const auto cid = st.upsertEpisodeContext(ctx);
+        CHECK(!cid.empty());
+
+        const auto pList = st.readEpisodeContextSection("-", "list");
+        CHECK(pList.value("ok", false) && pList["items"].size() == 1);
+        const auto pSum = st.readEpisodeContextSection(cid, "summary");
+        CHECK(pSum.value("ok", false) && pSum["summary"]["storyName"] == "寻迹渔阳");
+
+        std::string reassembled;
+        std::string cursor;
+        int pages = 0;
+        do {
+            const auto pg = st.readEpisodeContextSection(cid, "script", cursor, 256);
+            CHECK(pg.value("ok", false));
+            reassembled += pg["text"].get<std::string>();
+            cursor = pg["nextCursor"].is_string() ? pg["nextCursor"].get<std::string>() : "";
+            ++pages;
+        } while (!cursor.empty() && pages < 20);
+        CHECK(reassembled == *ctx.episodeScript);
+
+        project::AssetVersionRecord av;
+        av.assetVersionId = "av-v1";
+        av.alias = "渡船靠岸";
+        av.isCurrent = true;
+        av.contextId = cid;
+        av.kind = project::MediaKind::Video;
+        av.durationTicks = 24;
+        av.timeBase = Rational{1, 24};
+        av.intentContextJson = nlohmann::json{{"scene", "渡口"}, {"synopsis", "主角登岸"}, {"dialogueNotes", "那是父亲的笔迹。"}};
+        av.generationRecordJson = nlohmann::json{{"taskId", "t-1"}, {"prompt", "晨雾渡口，电影感"}, {"evidenceSource", "verified_task"}};
+        st.upsertAsset(av);
+
+        const auto ed1 = st.updateAssetEditorNotes("av-v1", 0, "剪辑备注：保留 2 秒停顿", "editor-a");
+        CHECK(ed1.ok && ed1.changed && ed1.revision == 1);
+        const auto edConflict = st.updateAssetEditorNotes("av-v1", 0, "冲突写入", "editor-b");
+        CHECK(!edConflict.ok && edConflict.conflict && edConflict.revision == 1);
+
+        av.intentContextJson = nlohmann::json{{"scene", "渡口"}, {"synopsis", "主角登岸并拾起信件"}, {"dialogueNotes", "那是父亲的笔迹。"}};
+        st.upsertAsset(av);
+        const auto detail = st.getAssetDetail("av-v1", false);
+        CHECK(detail.value("ok", false));
+        CHECK(detail["intentContext"]["revision"] == 2);
+        CHECK(detail["intentContext"]["synopsis"] == "主角登岸并拾起信件");
+        CHECK(detail["editor"]["revision"] == 1);
+        CHECK(detail["editor"]["editorNotes"] == "剪辑备注：保留 2 秒停顿");
+        CHECK(detail["generationRecord"]["evidenceSource"] == "verified_task");
+
+        bool threwConflict = false;
+        try {
+            av.generationRecordJson = nlohmann::json{{"taskId", "t-other"}, {"prompt", "完全不同"}, {"evidenceSource", "verified_task"}};
+            st.upsertAsset(av);
+        } catch (const std::exception& e) {
+            threwConflict = std::string(e.what()).find("generation_conflict") != std::string::npos;
+        }
+        CHECK(threwConflict);
+
+        const auto vecPath = std::filesystem::path("D:/00Dev/bgxiong-montaduo/tests/fixtures/canvas/metadata-digest-vectors.json");
+        if (std::filesystem::exists(vecPath)) {
+            std::ifstream vf(vecPath);
+            const auto vdoc = nlohmann::json::parse(vf);
+            for (const auto& v : vdoc["vectors"]) {
+                CHECK(project::canonicalJsonString(v["payload"]) == v["canonicalJson"].get<std::string>());
+                CHECK(project::computeMetadataDigest(v["payload"]) == v["sha256"].get<std::string>());
+            }
+        }
+        }
+        std::filesystem::remove_all(p1Dir);
+    }
+
+    std::cout << "PASS: domain split fixture, collision, lock, ripple, 23.976, idempotent commit, reopen, music budget gate, add-track, unlink, alias undo\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "EXCEPTION: " << ex.what() << "\n";

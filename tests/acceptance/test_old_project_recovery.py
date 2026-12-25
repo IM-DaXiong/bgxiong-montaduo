@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as temp:
     db=root/"project.montaduo"
     with closing(sqlite3.connect(db)) as d:
         version=d.execute("select schema_version from project").fetchone()[0]
-        assert version<4
+        assert version<6
         d.executescript("CREATE TRIGGER stop_upgrade BEFORE UPDATE OF schema_version ON project BEGIN SELECT RAISE(ABORT,'migration-interrupted');END;")
         original=d.execute("select type,name,sql from sqlite_master order by type,name").fetchall()
     assert b"migration-interrupted" in call(new,"open",root,fail=True)
@@ -26,13 +26,13 @@ with tempfile.TemporaryDirectory() as temp:
         d.commit()
     call(old,"open",root)
     call(new,"open",root)
-    assert b"unsupported schema_version 4" in call(old,"open",root,fail=True)
+    assert b"unsupported schema_version 6" in call(old,"open",root,fail=True)
     call(new,"open",root)
-    copies=list(root.glob("pre-v4-*.montaduo"))
+    copies=list(root.glob("pre-v6-*.montaduo"))
     assert len(copies)==2
     for i,backup in enumerate(copies):
         dest=base/str(i)
         dest.mkdir()
         shutil.copyfile(backup,dest/"project.montaduo")
         call(old,"open",dest)
-    print("PASS v%d -> interrupted rollback -> v4, old rejection, two old backups reopened"%version)
+    print("PASS v%d -> interrupted rollback -> v6, old rejection, two old backups reopened"%version)

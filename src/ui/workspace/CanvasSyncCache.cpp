@@ -270,21 +270,31 @@ SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool compu
     document.append(signature.canvasId);
     document.append(nullIfEmpty(signature.episodeId));
     // Invalidate seeds created before distinct canvas titles were persisted.
-    document.append(QStringLiteral("canvas-title-v1"));
+    document.append(QStringLiteral("canvas-context-v2"));
+    document.append(snapshot.value(QStringLiteral("metadataDigest")));
+    document.append(snapshot.value(QStringLiteral("name")));
     document.append(versionRows);
 
     const auto bytes = QJsonDocument(document).toJson(QJsonDocument::Compact);
     signature.contentFingerprint = sha256HexBytes(bytes);
-    // Reuse source identities already sampled above. Only the display alias
-    // may differ when retaining the active graph after a host rename.
+    // §5.5: graphFingerprint & mediaFingerprint exclude text-only fields (alias, keywords, mood, characters, intent, prompt, metadataDigest, name).
     QJsonArray graphRows;
     for (const auto& row:rows) {
         auto payload=row.payload;
-        payload.replace(2,QJsonValue::Null);
+        payload.replace(2, QJsonValue::Null);   // alias
+        payload.replace(8, QJsonValue::Null);   // keywords
+        payload.replace(9, QJsonValue::Null);   // mood
+        payload.replace(10, QJsonValue::Null);  // characters
+        payload.replace(11, QJsonValue::Null);  // intent
+        payload.replace(12, QJsonValue::Null);  // prompt
         graphRows.append(payload);
     }
-    document.replace(document.size()-1,graphRows);
-    signature.graphFingerprint=sha256HexBytes(QJsonDocument(document).toJson(QJsonDocument::Compact));
+    QJsonArray graphDoc = document;
+    graphDoc.replace(graphDoc.size()-3, QJsonValue::Null); // metadataDigest
+    graphDoc.replace(graphDoc.size()-2, QJsonValue::Null); // name
+    graphDoc.replace(graphDoc.size()-1, graphRows);
+    signature.graphFingerprint = sha256HexBytes(QJsonDocument(graphDoc).toJson(QJsonDocument::Compact));
+    signature.mediaFingerprint = signature.graphFingerprint;
     return signature;
 }
 

@@ -440,7 +440,7 @@ Json handle(const Json& request, ServerState& state) {
             true);
         add("montaduo_search", "Search the project media index.",
             {{"type", "object"},
-             {"properties", {{"text", {{"type", "string"}}}, {"scope", {{"type", "string"}}}, {"limit", {{"type", "integer"}}}}},
+             {"properties", {{"text", {{"type", "string"}}}, {"scope", {{"type", "string"}}}, {"limit", {{"type", "integer"}}}, {"includeSnippets", {{"type", "boolean"}}}}},
              {"required", Json::array({"text"})},
              {"additionalProperties", false}},
             true);
@@ -472,9 +472,9 @@ Json handle(const Json& request, ServerState& state) {
              {"required", Json::array({"items"})},
              {"additionalProperties", true}},
             false);
-        add("montaduo_import_canvas", "Import a canvas snapshot. Partial pages cannot refresh the current set. Set bindProjectMedia=true when files are already frozen inside <project>/media/.",
+        add("montaduo_import_canvas", "Import a canvas snapshot. Partial pages cannot refresh the current set. Set bindProjectMedia=true when files are already frozen inside <project>/media/. Supports contextSchemaVersion=1.",
             {{"type", "object"},
-             {"properties", {{"snapshot", canvasSchema}, {"refreshCurrent", {{"type", "boolean"}}}, {"bindProjectMedia", {{"type", "boolean"}}}}},
+             {"properties", {{"snapshot", canvasSchema}, {"refreshCurrent", {{"type", "boolean"}}}, {"bindProjectMedia", {{"type", "boolean"}}}, {"contextSchemaVersion", {{"type", "integer"}, {"const", 1}}}}},
              {"required", Json::array({"snapshot"})},
              {"additionalProperties", true}},
             false);
@@ -593,11 +593,33 @@ Json handle(const Json& request, ServerState& state) {
                {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 200}}},
                {"cursor", {{"type", "string"}}}}}},
             true);
-        add("montaduo_asset_detail", "Read full metadata, online status and audio stream table for an asset.",
+        add("montaduo_asset_detail", "Read full layered metadata (intentContext, generationRecord, draft, editor notes, provenance), online status and audio stream table for an asset.",
             {{"type", "object"},
-             {"properties", {{"assetVersionId", {{"type", "string"}}}}},
-             {"required", Json::array({"assetVersionId"})}},
+             {"properties", {{"assetVersionId", {{"type", "string"}}}, {"includeAnalysis", {{"type", "boolean"}}}}},
+             {"required", Json::array({"assetVersionId"})},
+             {"additionalProperties", false}},
             true);
+        add("montaduo_get_episode_context", "Read paginated episode context (summary, script, scenes, characters, slots) or list all contexts (contextId='-', section='list').",
+            {{"type", "object"},
+             {"properties", {
+                 {"contextId", {{"type", "string"}}},
+                 {"section", {{"type", "string"}, {"enum", Json::array({"list", "summary", "script", "scenes", "characters", "slots"})}}},
+                 {"cursor", {{"type", "string"}}},
+                 {"limit", {{"type", "integer"}, {"minimum", 1}}}
+             }},
+             {"required", Json::array({"contextId", "section"})},
+             {"additionalProperties", false}},
+            true);
+        add("montaduo_set_asset_intent", "Update editor notes for an asset version with optimistic revision check. Does not overwrite imported intent or observation evidence.",
+            {{"type", "object"},
+             {"properties", {
+                 {"assetVersionId", {{"type", "string"}}},
+                 {"expectedRevision", {{"type", "integer"}, {"minimum", 0}}},
+                 {"editorNotes", {{"type", "string"}}}
+             }},
+             {"required", Json::array({"assetVersionId", "expectedRevision", "editorNotes"})},
+             {"additionalProperties", false}},
+            false);
         add("montaduo_list_folder", "List importable media files in a local folder with pagination and extension filtering.",
             {{"type", "object"},
              {"properties",
@@ -1199,9 +1221,21 @@ Json handle(const Json& request, ServerState& state) {
                 q.text = arguments.at("text").get<std::string>();
                 if (arguments.contains("scope")) q.scope = arguments["scope"].get<std::string>();
                 if (arguments.contains("limit")) q.limit = arguments["limit"].get<int>();
+                const bool includeSnippets = arguments.value("includeSnippets", false);
                 Json hits = Json::array();
-                for (const auto& hit : store.search(q))
-                    hits.push_back({{"assetVersionId", hit.assetVersionId}, {"alias", hit.alias}, {"fields", hit.fields}});
+                for (const auto& hit : store.search(q)) {
+                    Json row = {{"assetVersionId", hit.assetVersionId}, {"alias", hit.alias}, {"fields", hit.fields}};
+                    if (includeSnippets) {
+                        if (const auto rec = store.getAsset(hit.assetVersionId)) {
+                            if (!rec->promptPreview.empty()) row["snippet"] = rec->promptPreview;
+                            else if (rec->editorNotes && !rec->editorNotes->empty())
+                                row["snippet"] = montaduo::project::utf8PreviewCodePoints(*rec->editorNotes, 80);
+                            else if (rec->intent && !rec->intent->empty())
+                                row["snippet"] = montaduo::project::utf8PreviewCodePoints(*rec->intent, 80);
+                        }
+                    }
+                    hits.push_back(std::move(row));
+                }
                 result = okCall({{"ok", true}, {"hits", hits}});
             } else if (name == "montaduo_import_asset") {
                 auto& session = requireSession(state);
@@ -1360,7 +1394,10 @@ Json handle(const Json& request, ServerState& state) {
                                          (snapshot.contains("nextPageToken") && snapshot["nextPageToken"].is_string() &&
                                           !snapshot["nextPageToken"].get<std::string>().empty()) ||
                                          (snapshot.contains("page") && snapshot["page"].is_number_integer() && snapshot["page"].get<int>() > 0);
-                    if (refresh && partial) {
+                    if (arguments.contains("contextSchemaVersion") &&
+                        (!arguments["contextSchemaVersion"].is_number_integer() || arguments["contextSchemaVersion"].get<int>() != 1)) {
+                        result = okCall(withNext({{"ok", false}, {"code", "unsupported_context_schema_version"}, {"message", "Only contextSchemaVersion=1 is supported"}}));
+                    } else if (refresh && partial) {
                         result = okCall(withNext({{"ok", false},
                                                   {"code", "partial_snapshot_cannot_refresh"},
                                                   {"message", "a partial story page cannot refresh the whole current set"}}));
@@ -1399,7 +1436,21 @@ Json handle(const Json& request, ServerState& state) {
                                                           {"code", "invalid_project_media_binding"},
                                                           {"message", badReason.empty() ? "invalid versions array" : badReason}}));
                             } else {
-                                auto report = session->store().importCanvasReport(snapshot, false);
+                                std::unordered_map<std::string, montaduo::project::LiveMediaBinding> bindings;
+                                for (const auto& v : snapshot["versions"]) {
+                                    const std::string vid = v.value("assetVersionId", v.value("id", std::string{}));
+                                    const std::string rel = v.value("relativeMediaPath", std::string{});
+                                    if (vid.empty() || rel.empty()) continue;
+                                    const auto resolved = std::filesystem::weakly_canonical(projectRoot / rel, ec);
+                                    montaduo::project::LiveMediaBinding b;
+                                    b.relativePath = rel;
+                                    b.originalPath = montaduo::pathToUtf8(resolved);
+                                    b.byteSize = static_cast<int64_t>(std::filesystem::file_size(resolved, ec));
+                                    b.sha256 = montaduo::project::sha256File(resolved);
+                                    b.available = true;
+                                    bindings.emplace(vid, std::move(b));
+                                }
+                                auto report = session->store().importCanvasReport(snapshot, false, &bindings);
                                 report["boundProjectMedia"] = true;
                                 result = okCall(report);
                             }
@@ -1630,6 +1681,15 @@ Json handle(const Json& request, ServerState& state) {
                         if (a.height) item["height"] = *a.height;
                         if (a.intent) item["intent"] = *a.intent;
                         if (a.keywords) item["keywords"] = *a.keywords;
+                        if (a.contextId) item["contextId"] = *a.contextId;
+                        if (a.playOrder) item["playOrder"] = *a.playOrder;
+                        if (a.stage) item["stage"] = *a.stage;
+                        if (!a.sceneSummary.empty()) item["sceneSummary"] = a.sceneSummary;
+                        if (!a.roleSummary.empty()) item["roleSummary"] = a.roleSummary;
+                        if (!a.moodSummary.empty()) item["moodSummary"] = a.moodSummary;
+                        item["hasPrompt"] = a.hasPrompt;
+                        item["hasDialogue"] = a.hasDialogue;
+                        if (!a.promptPreview.empty()) item["promptPreview"] = a.promptPreview;
                         if (!p.empty()) item["resolvedPath"] = montaduo::pathToUtf8(p);
                         items.push_back(std::move(item));
                     }
@@ -1645,24 +1705,19 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "montaduo_asset_detail") {
                 auto& store = requireSession(state)->store();
                 const auto id = arguments.at("assetVersionId").get<std::string>();
+                const bool includeAnalysis = arguments.value("includeAnalysis", false);
                 const auto rec = store.getAsset(id);
                 if (!rec) {
                     result = okCall(withNext({{"ok", false}, {"code", "asset_not_found"}, {"message", "assetVersionId not found"}}));
                 } else {
                     const auto p = resolveAssetPath(store, *rec);
                     const bool online = !p.empty() && std::filesystem::is_regular_file(p);
-                    Json out = {
-                        {"ok", true},
-                        {"assetVersionId", rec->assetVersionId},
-                        {"alias", rec->alias},
-                        {"isCurrent", rec->isCurrent},
-                        {"kind", rec->kindName()},
-                        {"online", online},
-                        {"status", online ? "online" : "offline"},
-                        {"resolvedPath", p.empty() ? "" : montaduo::pathToUtf8(p)},
-                        {"durationTicks", rec->durationTicks},
-                        {"timeBase", montaduo::toJson(rec->timeBase)}
-                    };
+                    Json out = store.getAssetDetail(id, includeAnalysis);
+                    out["online"] = online;
+                    out["status"] = online ? "online" : "offline";
+                    out["resolvedPath"] = p.empty() ? "" : montaduo::pathToUtf8(p);
+                    out["durationTicks"] = rec->durationTicks;
+                    out["timeBase"] = montaduo::toJson(rec->timeBase);
                     if (rec->intent) out["intent"] = *rec->intent;
                     if (rec->keywords) out["keywords"] = *rec->keywords;
 #ifdef MONTADUO_HAS_MEDIA
@@ -1685,6 +1740,28 @@ Json handle(const Json& request, ServerState& state) {
                         out["audioStreams"] = streams;
                     }
 #endif
+                    result = okCall(out);
+                }
+            } else if (name == "montaduo_get_episode_context") {
+                auto& store = requireSession(state)->store();
+                const auto contextId = arguments.at("contextId").get<std::string>();
+                const auto section = arguments.at("section").get<std::string>();
+                const auto cursor = arguments.value("cursor", std::string{});
+                const int limit = arguments.value("limit", 0);
+                result = okCall(store.readEpisodeContextSection(contextId, section, cursor, limit));
+            } else if (name == "montaduo_set_asset_intent") {
+                auto& session = requireSession(state);
+                if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {
+                    result = blocked;
+                } else {
+                    const auto id = arguments.at("assetVersionId").get<std::string>();
+                    const int expectedRev = arguments.at("expectedRevision").get<int>();
+                    const auto editorNotes = arguments.at("editorNotes").get<std::string>();
+                    const auto r = session->store().updateAssetEditorNotes(id, expectedRev, editorNotes, "agent");
+                    Json out = {{"ok", r.ok}, {"conflict", r.conflict}, {"changed", r.changed},
+                                {"revision", r.revision}, {"editorNotes", r.editorNotes}};
+                    if (!r.errorCode.empty()) out["errorCode"] = r.errorCode;
+                    if (!r.message.empty()) out["message"] = r.message;
                     result = okCall(out);
                 }
             } else if (name == "montaduo_list_folder") {

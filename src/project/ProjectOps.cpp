@@ -301,7 +301,134 @@ int ProjectStore::relinkByHash(const std::filesystem::path& searchRoot) {
     return count;
 }
 
+namespace {
+
+bool isHex64Lower(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool containsSensitiveSecret(const std::string& s) {
+    if (s.empty()) return false;
+    static const char* kPatterns[] = {
+        "Bearer ", "Authorization:", "-----BEGIN ", "sk-proj-", "ghp_", "xoxb-", "AKIA"
+    };
+    for (const char* pat : kPatterns) {
+        if (s.find(pat) != std::string::npos) return true;
+    }
+    // Reject Windows/POSIX raw absolute disk paths inside metadata strings
+    if (s.size() >= 3 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':' && (s[2] == '\\' || s[2] == '/'))
+        return true;
+    if (s.find("C:\\Users\\") != std::string::npos || s.find("D:\\00Dev\\") != std::string::npos ||
+        s.find("/Users/") != std::string::npos || s.find("/home/") != std::string::npos)
+        return true;
+    return false;
+}
+
+void rejectSensitiveJson(const nlohmann::json& v, const std::string& path) {
+    if (v.is_string()) {
+        if (containsSensitiveSecret(v.get_ref<const std::string&>())) {
+            throw std::runtime_error("metadata_disclosure_violation at " + path);
+        }
+    } else if (v.is_array()) {
+        for (size_t i = 0; i < v.size(); ++i) rejectSensitiveJson(v[i], path + "[" + std::to_string(i) + "]");
+    } else if (v.is_object()) {
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            rejectSensitiveJson(it.value(), path + "." + it.key());
+        }
+    }
+}
+
+void checkClosedKeys(const nlohmann::json& obj, const std::unordered_set<std::string>& allowed, const std::string& name) {
+    if (!obj.is_object()) throw std::runtime_error(name + " must be an object");
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+        if (!allowed.count(it.key())) {
+            throw std::runtime_error("unknown field '" + it.key() + "' in " + name);
+        }
+    }
+}
+
+void validateContextBlocks(const nlohmann::json& s) {
+    bool hasNewBlock = s.contains("episodeContext") && !s["episodeContext"].is_null();
+    if (s.contains("versions") && s["versions"].is_array()) {
+        for (const auto& v : s["versions"]) {
+            if (!v.is_object()) continue;
+            if ((v.contains("intentContext") && !v["intentContext"].is_null()) ||
+                (v.contains("generationRecord") && !v["generationRecord"].is_null()) ||
+                (v.contains("draft") && !v["draft"].is_null())) {
+                hasNewBlock = true;
+                break;
+            }
+        }
+    }
+    const bool hasCtxVer = s.contains("contextSchemaVersion") && !s["contextSchemaVersion"].is_null();
+    if (!hasNewBlock && !hasCtxVer) return;
+    if (!hasCtxVer || !s["contextSchemaVersion"].is_number_integer() || s["contextSchemaVersion"].get<int>() != 1) {
+        throw std::runtime_error("invalid_context_schema_version: contextSchemaVersion must be 1");
+    }
+    if (!s.contains("metadataDigest") || !s["metadataDigest"].is_string() ||
+        !isHex64Lower(s["metadataDigest"].get<std::string>())) {
+        throw std::runtime_error("invalid_metadata_digest: 64-char lowercase hex metadataDigest required");
+    }
+    if (s.contains("episodeContext") && !s["episodeContext"].is_null()) {
+        static const std::unordered_set<std::string> kEpKeys = {
+            "storyId","storyName","storyDescription","episodeId","episodeTitle","episodeOrder",
+            "episodeSummary","episodeScript","scriptSourceDigest","scenes","characters","dialogue",
+            "episodeSlots","redacted"
+        };
+        const auto& ep = s["episodeContext"];
+        checkClosedKeys(ep, kEpKeys, "episodeContext");
+        if (!ep.contains("storyId") || !ep["storyId"].is_string() || ep["storyId"].get<std::string>().empty() ||
+            !ep.contains("episodeId") || !ep["episodeId"].is_string() || ep["episodeId"].get<std::string>().empty()) {
+            throw std::runtime_error("episodeContext requires non-empty storyId and episodeId");
+        }
+        if (s.contains("episodeId") && s["episodeId"].is_string() && !s["episodeId"].get<std::string>().empty() &&
+            s["episodeId"].get<std::string>() != ep["episodeId"].get<std::string>()) {
+            throw std::runtime_error("episodeContext.episodeId does not match snapshot episodeId");
+        }
+        rejectSensitiveJson(ep, "episodeContext");
+    }
+    static const std::unordered_set<std::string> kIntentKeys = {
+        "planArtifactId","sourceRevision","sourceDigest","episode","scene","shot","synopsis",
+        "characters","location","cameraMove","keywords","mood","role","rhythmNotes","dialogueNotes","redacted"
+    };
+    static const std::unordered_set<std::string> kGenKeys = {
+        "taskId","provider","model","workflow","workflowVersion","seed","prompt","negativePrompt",
+        "promptChannels","referenceIds","disclosedParams","createdAt","evidenceSource","redacted"
+    };
+    static const std::unordered_set<std::string> kDraftKeys = {
+        "prompt","negativePrompt","promptChannels","source","redacted"
+    };
+    if (s.contains("versions") && s["versions"].is_array()) {
+        for (const auto& v : s["versions"]) {
+            if (!v.is_object()) continue;
+            if (v.contains("intentContext") && !v["intentContext"].is_null()) {
+                checkClosedKeys(v["intentContext"], kIntentKeys, "intentContext");
+                rejectSensitiveJson(v["intentContext"], "versions.intentContext");
+            }
+            if (v.contains("generationRecord") && !v["generationRecord"].is_null()) {
+                checkClosedKeys(v["generationRecord"], kGenKeys, "generationRecord");
+                rejectSensitiveJson(v["generationRecord"], "versions.generationRecord");
+            }
+            if (v.contains("draft") && !v["draft"].is_null()) {
+                checkClosedKeys(v["draft"], kDraftKeys, "draft");
+                rejectSensitiveJson(v["draft"], "versions.draft");
+            }
+        }
+    }
+    const auto expected = computeMetadataDigest(s);
+    if (expected != s["metadataDigest"].get<std::string>()) {
+        throw std::runtime_error("metadata_digest_mismatch");
+    }
+}
+
+}  // namespace
+
 void validateCanvas(const nlohmann::json& s, bool live) {
+    validateContextBlocks(s);
     using Json = nlohmann::json;
     auto require=[](bool ok){ if (!ok) throw std::runtime_error("invalid_canvas_snapshot"); };
     auto text=[&](const Json& v){
@@ -401,6 +528,11 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         if (rec.assetVersionId.empty()) continue;
         if (item.contains("sourceNodeId")) rec.sourceNodeId = item["sourceNodeId"].get<std::string>();
         rec.alias = item.value("alias", rec.assetVersionId);
+        if (item.contains("playOrder") && item["playOrder"].is_number_integer()) rec.playOrder = item["playOrder"].get<int>();
+        if (item.contains("stage") && item["stage"].is_string()) rec.stage = item["stage"].get<std::string>();
+        if (item.contains("intentContext") && item["intentContext"].is_object()) rec.intentContextJson = item["intentContext"];
+        if (item.contains("generationRecord") && item["generationRecord"].is_object()) rec.generationRecordJson = item["generationRecord"];
+        if (item.contains("draft") && item["draft"].is_object()) rec.draftJson = item["draft"].dump();
         if (rec.sourceNodeId) {
             // The V1 contract only carries videos. Never expose a version key as a title.
             const auto begin=rec.alias.find_first_not_of(" \t\r\n");
@@ -446,7 +578,14 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 continue;
             }
             const auto path=montaduo::pathFromUtf8(*rec.originalPath);
-            rec.sha256=sha256File(path);
+            const auto knownPre = getAsset(rec.assetVersionId);
+            if (liveMedia && knownPre && knownPre->sha256 && !liveMedia->at(rec.assetVersionId).sha256.empty() &&
+                *knownPre->sha256 == liveMedia->at(rec.assetVersionId).sha256 &&
+                knownPre->byteSize && *knownPre->byteSize == liveMedia->at(rec.assetVersionId).byteSize) {
+                rec.sha256 = liveMedia->at(rec.assetVersionId).sha256;
+            } else {
+                rec.sha256 = sha256File(path);
+            }
             if (rec.sha256->empty() || (liveMedia && *rec.sha256!=liveMedia->at(rec.assetVersionId).sha256)) {
                 stats.issue(rec.assetVersionId,type,"source_changed");
                 if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
@@ -496,6 +635,40 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         records.push_back(std::move(rec));
     }
     int accepted=0;
+    if (snapshot.contains("contextSchemaVersion") && snapshot["contextSchemaVersion"].is_number_integer()) {
+        stats.contextSchemaVersion = snapshot["contextSchemaVersion"].get<int>();
+    }
+    if (snapshot.contains("metadataDigest") && snapshot["metadataDigest"].is_string()) {
+        stats.metadataDigest = snapshot["metadataDigest"].get<std::string>();
+    }
+    if (snapshot.contains("episodeContext") && snapshot["episodeContext"].is_object()) {
+        const auto& ep = snapshot["episodeContext"];
+        EpisodeContextRecord ctx;
+        ctx.sourceProjectId = snapshot.value("projectId", projectId_);
+        ctx.canvasKind = snapshot.value("canvasKind", std::string{"segment"});
+        ctx.canvasId = snapshot.value("canvasId", std::string{"default"});
+        ctx.episodeId = ep.value("episodeId", std::string{});
+        ctx.storyId = ep.value("storyId", std::string{});
+        auto optS = [&](const char* k) -> std::optional<std::string> {
+            if (ep.contains(k) && ep[k].is_string()) return ep[k].get<std::string>();
+            return std::nullopt;
+        };
+        ctx.storyName = optS("storyName");
+        ctx.storyDescription = optS("storyDescription");
+        ctx.episodeTitle = optS("episodeTitle");
+        if (ep.contains("episodeOrder") && ep["episodeOrder"].is_number_integer()) ctx.episodeOrder = ep["episodeOrder"].get<int>();
+        ctx.episodeSummary = optS("episodeSummary");
+        ctx.episodeScript = optS("episodeScript");
+        ctx.scriptSourceDigest = optS("scriptSourceDigest");
+        if (ep.contains("scenes") && ep["scenes"].is_array()) ctx.scenes = ep["scenes"];
+        if (ep.contains("characters") && ep["characters"].is_array()) ctx.characters = ep["characters"];
+        if (ep.contains("dialogue") && ep["dialogue"].is_array()) ctx.dialogue = ep["dialogue"];
+        if (ep.contains("episodeSlots") && ep["episodeSlots"].is_array()) ctx.episodeSlots = ep["episodeSlots"];
+        ctx.redacted = ep.value("redacted", false);
+        ctx.metadataDigest = stats.metadataDigest.empty() ? computeMetadataDigest(snapshot) : stats.metadataDigest;
+        stats.contextId = upsertEpisodeContext(ctx);
+        for (auto& r : records) r.contextId = stats.contextId;
+    }
     {
         std::lock_guard lock(*mutex_);
         Transaction tx(db_.get());
@@ -545,6 +718,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 check(sqlite3_step(origin.get()),db_.get(),"remember imported alias");
             }
             ++accepted;
+            stats.acceptedVersionIds.push_back(record.assetVersionId);
             if (previous) {
                 ++stats.unchanged;
                 if (record.isCurrent!=previous->isCurrent) ++stats.availabilityChanges;
@@ -677,8 +851,13 @@ nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, 
     }
     CanvasImportResult stats;
     const int imported = importCanvas(snapshot, refreshCurrent, liveMedia,&stats);
-    return {{"ok", true}, {"imported", imported}, {"unavailable", unavailable}, {"missingMedia", missingMedia},
-        {"added",stats.added},{"unchanged",stats.unchanged},{"availabilityChanges",stats.availabilityChanges},{"issues",stats.issues}};
+    nlohmann::json out = {{"ok", true}, {"imported", imported}, {"unavailable", unavailable}, {"missingMedia", missingMedia},
+        {"added",stats.added},{"unchanged",stats.unchanged},{"availabilityChanges",stats.availabilityChanges},{"issues",stats.issues},
+        {"acceptedVersionIds", stats.acceptedVersionIds}};
+    if (stats.contextSchemaVersion > 0) out["contextSchemaVersion"] = stats.contextSchemaVersion;
+    if (!stats.metadataDigest.empty()) out["metadataDigest"] = stats.metadataDigest;
+    if (!stats.contextId.empty()) out["contextId"] = stats.contextId;
+    return out;
 }
 
 int ProjectStore::seedIndex(int count, const std::string& prefix) {

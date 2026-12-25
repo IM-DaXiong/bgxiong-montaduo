@@ -1,0 +1,80 @@
+{
+  "vectors": [
+    {
+      "name": "minimal_empty",
+      "payload": {
+        "contextSchemaVersion": 1,
+        "episodeContext": null,
+        "versions": []
+      },
+      "canonicalJson": "{\"contextSchemaVersion\":1,\"episodeContext\":null,\"versions\":[]}",
+      "sha256": "7d87f9dabcfec2f809a982f8a8d2e846c41d359ddf692aa5584560f17daec050"
+    },
+    {
+      "name": "chinese_multiline_quotes",
+      "payload": {
+        "contextSchemaVersion": 1,
+        "episodeContext": {
+          "storyId": "story-1",
+          "storyName": "寻迹渔阳",
+          "episodeId": "ep-1",
+          "episodeOrder": 1,
+          "episodeTitle": "第一集 \"渡口\"",
+          "episodeSummary": null,
+          "episodeScript": "第一行：渡船靠岸。\n第二行：\"那是父亲的笔迹。\"\n",
+          "scenes": [],
+          "characters": [],
+          "dialogue": [],
+          "episodeSlots": [
+            {
+              "playOrder": 1,
+              "sourceNodeId": "n1",
+              "title": "渡船靠岸",
+              "stage": "completed",
+              "assetVersionId": "av1",
+              "mediaStatus": "available",
+              "missingReason": null
+            },
+            {
+              "playOrder": 2,
+              "sourceNodeId": "n2",
+              "title": "岸上的信",
+              "stage": "idle",
+              "assetVersionId": null,
+              "mediaStatus": "missing",
+              "missingReason": "missing_media"
+            }
+          ]
+        },
+        "versions": [
+          {
+            "assetVersionId": "av1",
+            "playOrder": 1,
+            "stage": "completed",
+            "intentContext": {
+              "synopsis": "主角登岸"
+            },
+            "generationRecord": {
+              "prompt": "晨雾渡口，4k",
+              "evidenceSource": "verified_task"
+            },
+            "draft": null
+          },
+          {
+            "assetVersionId": "av2",
+            "playOrder": 2,
+            "stage": "failed",
+            "intentContext": null,
+            "generationRecord": null,
+            "draft": {
+              "prompt": "草稿词",
+              "source": "current_node"
+            }
+          }
+        ]
+      },
+      "canonicalJson": "{\"contextSchemaVersion\":1,\"episodeContext\":{\"characters\":[],\"dialogue\":[],\"episodeId\":\"ep-1\",\"episodeOrder\":1,\"episodeScript\":\"第一行：渡船靠岸。\\n第二行：\\\"那是父亲的笔迹。\\\"\\n\",\"episodeSlots\":[{\"assetVersionId\":\"av1\",\"mediaStatus\":\"available\",\"missingReason\":null,\"playOrder\":1,\"sourceNodeId\":\"n1\",\"stage\":\"completed\",\"title\":\"渡船靠岸\"},{\"assetVersionId\":null,\"mediaStatus\":\"missing\",\"missingReason\":\"missing_media\",\"playOrder\":2,\"sourceNodeId\":\"n2\",\"stage\":\"idle\",\"title\":\"岸上的信\"}],\"episodeSummary\":null,\"episodeTitle\":\"第一集 \\\"渡口\\\"\",\"scenes\":[],\"storyId\":\"story-1\",\"storyName\":\"寻迹渔阳\"},\"versions\":[{\"assetVersionId\":\"av1\",\"draft\":null,\"generationRecord\":{\"evidenceSource\":\"verified_task\",\"prompt\":\"晨雾渡口，4k\"},\"intentContext\":{\"synopsis\":\"主角登岸\"},\"playOrder\":1,\"stage\":\"completed\"},{\"assetVersionId\":\"av2\",\"draft\":{\"prompt\":\"草稿词\",\"source\":\"current_node\"},\"generationRecord\":null,\"intentContext\":null,\"playOrder\":2,\"stage\":\"failed\"}]}",
+      "sha256": "ff89d45668b100b0d765e2c0b361940856d7626036e478f39f0bf6ff59c6fd3e"
+    }
+  ]
+}

@@ -41,6 +41,22 @@ struct AssetVersionRecord {
     std::optional<MediaKind> kind;
     bool hasAudio{};
     std::optional<int> sampleRate, channels;
+    std::optional<std::string> contextId;
+    std::optional<int> playOrder;
+    std::optional<std::string> stage;
+    std::optional<std::string> draftJson;
+    std::optional<std::string> intentSourceJson;
+    std::optional<nlohmann::json> intentContextJson;
+    std::optional<nlohmann::json> generationRecordJson;
+    std::optional<std::string> editorNotes;
+    int importIntentRevision{0};
+    int editorIntentRevision{0};
+    bool hasPrompt{false};
+    bool hasDialogue{false};
+    std::string promptPreview;
+    std::string sceneSummary;
+    std::string roleSummary;
+    std::string moodSummary;
     int frames(const Rational& fps) const {
         if (!kind) return durationTicks>0 && durationTicks<=INT32_MAX ? static_cast<int>(durationTicks) : 0;
         try {
@@ -63,6 +79,10 @@ struct AssetVersionRecord {
 struct CanvasImportResult {
     int added{}, unchanged{}, availabilityChanges{};
     nlohmann::json issues = nlohmann::json::array();
+    int contextSchemaVersion{0};
+    std::string metadataDigest;
+    std::string contextId;
+    std::vector<std::string> acceptedVersionIds;
     void issue(const Id& id, const std::string& type, const std::string& code) {
         issues.push_back({{"assetVersionId",id},{"mediaKind",type},{"code",code}});
     }
@@ -112,10 +132,49 @@ struct UndoState {
 
 using HistoryStack = std::vector<std::shared_ptr<const UndoState>>;
 
+
+struct EpisodeContextRecord {
+    std::string contextId;
+    std::string sourceProjectId;
+    std::string canvasKind;
+    std::string canvasId;
+    std::string episodeId;
+    std::string storyId;
+    std::optional<std::string> storyName;
+    std::optional<std::string> storyDescription;
+    std::optional<std::string> episodeTitle;
+    std::optional<int> episodeOrder;
+    std::optional<std::string> episodeSummary;
+    std::optional<std::string> episodeScript;
+    std::optional<std::string> scriptSourceDigest;
+    nlohmann::json scenes = nlohmann::json::array();
+    nlohmann::json characters = nlohmann::json::array();
+    nlohmann::json dialogue = nlohmann::json::array();
+    nlohmann::json episodeSlots = nlohmann::json::array();
+    bool redacted{false};
+    int revision{1};
+    std::string metadataDigest;
+    std::string updatedAt;
+};
+
+struct EditorNotesUpdateResult {
+    bool ok{false};
+    bool conflict{false};
+    bool changed{false};
+    int revision{0};
+    std::string editorNotes;
+    std::string errorCode;
+    std::string message;
+};
+
+std::string canonicalJsonString(const nlohmann::json& value);
+std::string computeMetadataDigest(const nlohmann::json& snapshot);
+std::string utf8PreviewCodePoints(const std::string& input, size_t maxCodePoints);
+
 class ProjectStore {
 public:
     static ProjectStore create(const std::filesystem::path& directory, const std::string& projectId,
-                               const std::string& name = "Untitled", Rational frameRate = {24, 1}, int width=1920, int height=1080);
+                               const std::string& name = "Untitled", Rational frameRate = kDefaultProjectRate, int width=1920, int height=1080);
     static ProjectStore open(const std::filesystem::path& directory);
     static std::string readCanvasProjectName(const std::filesystem::path& directory);
 
@@ -159,6 +218,16 @@ public:
     std::vector<BinItem> binPage(SearchQuery query, const nlohmann::json& filters) const;
     CommitResult editBin(const std::vector<Id>& ids, const std::string& action, const std::string& value, const Id& requestId);
     void rebuildIndex();
+
+    std::string upsertEpisodeContext(const EpisodeContextRecord& ctx);
+    std::optional<EpisodeContextRecord> getEpisodeContext(const std::string& contextId) const;
+    nlohmann::json listEpisodeContexts() const;
+    nlohmann::json readEpisodeContextSection(const std::string& contextId, const std::string& section,
+                                             const std::string& cursor = {}, int limit = 0) const;
+    nlohmann::json getAssetDetail(const Id& assetVersionId, bool includeAnalysis = false) const;
+    EditorNotesUpdateResult updateAssetEditorNotes(const Id& assetVersionId, int expectedRevision,
+                                                   const std::string& editorNotes,
+                                                   const std::string& author = "user");
 
     void upsertAnalysis(const AnalysisRecord& record);
     std::optional<AnalysisRecord> getAnalysis(const Id& analysisId) const;

@@ -5089,11 +5089,66 @@ struct LiveImportResult {
     QString error;
 };
 
-LiveImportResult importLiveCanvasCached(const CanvasSession& session, const QJsonObject& snapshot) {
+LiveImportResult importLiveCanvasCached(const CanvasSession& session, const QJsonObject& snapshot,
+                                        bool mediaUnchangedHint = false,
+                                        const montaduo::canvas_sync::SnapshotSignature* precomputed = nullptr) {
     LiveImportResult out;
     const auto project = QString::fromStdString(montaduo::pathToUtf8(session->root()));
-    const auto signature = montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
+    const auto signature = precomputed ? *precomputed : montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
     out.fingerprint = signature.contentFingerprint;
+
+    if (mediaUnchangedHint) {
+        // §5.6: verify existing project media matches the already-computed source SHA-256 before skipping copy/re-hash.
+        bool allVerified = true;
+        std::unordered_map<std::string, montaduo::project::LiveMediaBinding> live;
+        QJsonObject updatedSnapshot = snapshot;
+        QJsonArray updatedVersions;
+        int reusedCount = 0;
+        const auto versions = snapshot.value(QStringLiteral("versions")).toArray();
+        for (const auto& itemVal : versions) {
+            auto item = itemVal.toObject();
+            auto id = item.value(QStringLiteral("assetVersionId")).toString();
+            if (id.isEmpty()) id = item.value(QStringLiteral("id")).toString();
+            const auto mediaPath = item.value(QStringLiteral("mediaPath")).toString();
+            if (!id.isEmpty() && !mediaPath.isEmpty()) {
+                const auto sid = id.toStdString();
+                const auto asset = session->store().getAsset(sid);
+                const auto itSig = signature.byVersion.find(sid);
+                if (!asset || itSig == signature.byVersion.end() || itSig->second.missing || !itSig->second.readable
+                    || itSig->second.sha256.isEmpty() || !asset->sha256 || !asset->originalPath
+                    || asset->sha256->empty() || QString::fromStdString(*asset->sha256) != itSig->second.sha256) {
+                    allVerified = false;
+                    break;
+                }
+                const QString existingPath = QString::fromStdString(*asset->originalPath);
+                if (!QFileInfo(existingPath).isFile()) {
+                    allVerified = false;
+                    break;
+                }
+                montaduo::project::LiveMediaBinding binding;
+                if (asset->relativePath) binding.relativePath = *asset->relativePath;
+                binding.sha256 = *asset->sha256;
+                binding.byteSize = itSig->second.byteSize;
+                binding.originalPath = *asset->originalPath;
+                binding.available = true;
+                live.emplace(sid, std::move(binding));
+                item.insert(QStringLiteral("mediaPath"), existingPath);
+                ++reusedCount;
+            }
+            updatedVersions.append(item);
+        }
+        if (allVerified) {
+            updatedSnapshot.insert(QStringLiteral("versions"), updatedVersions);
+            out.stats.copiedFiles = 0;
+            out.stats.copiedBytes = 0;
+            out.stats.reusedFiles = reusedCount;
+            const auto bytes = QJsonDocument(updatedSnapshot).toJson(QJsonDocument::Compact);
+            out.count = session->store().importCanvas(
+                nlohmann::json::parse(bytes.constBegin(), bytes.constEnd()), true, &live, &out.report);
+            return out;
+        }
+    }
+
     auto retained = montaduo::canvas_sync::retainLiveMediaContentAddressed(snapshot, project);
     if (!retained.error.isEmpty()) {
         out.error = retained.error;
@@ -5556,7 +5611,8 @@ void Backend::switchToPendingCanvas() {
                 result.activatedNew = true;
             }
 
-            auto imported = importLiveCanvasCached(next, snapshot);
+            const bool mediaUnchangedHint = same && current && !graph.isEmpty() && graph == signature.graphFingerprint;
+            auto imported = importLiveCanvasCached(next, snapshot, mediaUnchangedHint, &signature);
             if (!imported.error.isEmpty()) throw std::runtime_error(imported.error.toStdString());
             result.session = next;
             result.count = imported.count;

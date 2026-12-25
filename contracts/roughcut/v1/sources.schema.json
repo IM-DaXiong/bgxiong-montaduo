@@ -4,40 +4,181 @@
   "title": "RoughCutSourcesPage",
   "type": "object",
   "additionalProperties": true,
-  "required": ["snapshotId", "items"],
+  "required": [
+    "snapshotId",
+    "items"
+  ],
   "properties": {
-    "snapshotId": { "type": "string", "description": "Hash of the ordered full result, not a page index or story id." },
-    "nextPageToken": { "type": ["string", "null"] },
-    "page": { "type": "integer" },
-    "pageSize": { "type": "integer" },
-    "nextPage": { "type": ["integer", "null"] },
-    "partial": { "type": "boolean" },
-    "storyId": { "type": "string" },
-    "versions": { "type": "array" },
-    "unavailable": { "type": "array" },
+    "snapshotId": {
+      "type": "string",
+      "description": "Hash of the ordered full result, not a page index or story id."
+    },
+    "nextPageToken": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "page": {
+      "type": "integer"
+    },
+    "pageSize": {
+      "type": "integer"
+    },
+    "nextPage": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "partial": {
+      "type": "boolean"
+    },
+    "storyId": {
+      "type": "string"
+    },
+    "versions": {
+      "type": "array"
+    },
+    "unavailable": {
+      "type": "array"
+    },
     "items": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": true,
-        "required": ["storyId", "nodeId", "assetVersionId", "isCurrent", "mediaRef"],
+        "required": [
+          "storyId",
+          "nodeId",
+          "assetVersionId",
+          "isCurrent",
+          "mediaRef"
+        ],
         "properties": {
-          "storyId": { "type": "string" },
-          "workspaceId": { "type": ["string", "null"] },
-          "chapterId": { "type": ["string", "null"] },
-          "nodeId": { "type": "string" },
-          "sourceNodeId": { "type": "string" },
-          "sourceVersionId": { "type": ["string", "null"] },
-          "assetVersionId": { "type": "string" },
-          "isCurrent": { "type": "boolean" },
-          "mediaRef": { "type": "string" },
-          "mediaPath": { "type": ["string", "null"] },
-          "fingerprint": { "type": ["string", "null"] },
-          "durationPts": { "type": ["integer", "null"] },
-          "timeBase": { "type": ["object", "null"] },
-          "dimensions": { "type": ["object", "null"] },
-          "hasAudio": { "type": ["boolean", "null"] },
-          "unavailableReason": { "type": ["string", "null"] }
+          "storyId": {
+            "type": "string"
+          },
+          "workspaceId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chapterId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nodeId": {
+            "type": "string"
+          },
+          "sourceNodeId": {
+            "type": "string"
+          },
+          "sourceVersionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assetVersionId": {
+            "type": "string"
+          },
+          "isCurrent": {
+            "type": "boolean"
+          },
+          "mediaRef": {
+            "type": "string"
+          },
+          "mediaPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "durationPts": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "timeBase": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "dimensions": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "hasAudio": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "unavailableReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "contextSummary": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "episodeId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "episodeTitle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "episodeOrder": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "scriptSourceDigest": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "hasPrompt": {
+                "type": "boolean"
+              },
+              "hasDialogue": {
+                "type": "boolean"
+              }
+            }
+          }
         }
       }
     }

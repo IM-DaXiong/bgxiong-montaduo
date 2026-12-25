@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
 
     try {
         if (argc < 2) {
-            std::cerr << "montaduo-cli create|open|status|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|package|collect|relink|import-canvas|seed-index|detect-cuts|apply-cuts|list-analysis\n";
+            std::cerr << "montaduo-cli create|open|status|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|package|collect|relink|import-canvas|episode-context|asset-detail|set-asset-intent|seed-index|detect-cuts|apply-cuts|list-analysis\n";
             return 1;
         }
         const std::string cmd = argv[1];
@@ -323,6 +323,41 @@ int main(int argc, char** argv) {
             require(4, "import-canvas <dir> <snapshot.json>");
             std::cout << store.importCanvasReport(Json::parse(slurp(argv[3]))).dump() << "\n";
             return 0;
+        }
+        if (cmd == "episode-context") {
+            require(5, "episode-context <dir> <contextId> <section> [cursor] [limit]");
+            const std::string contextId = argv[3];
+            const std::string section = argv[4];
+            const std::string cursor = argc > 5 ? argv[5] : "";
+            const int limit = argc > 6 ? std::stoi(argv[6]) : 0;
+            const auto out = store.readEpisodeContextSection(contextId, section, cursor, limit);
+            std::cout << out.dump() << "\n";
+            return out.value("ok", false) ? 0 : 3;
+        }
+        if (cmd == "asset-detail") {
+            require(4, "asset-detail <dir> <assetVersionId> [--analysis]");
+            const std::string id = argv[3];
+            bool includeAnalysis = false;
+            for (int i = 4; i < argc; ++i) {
+                if (std::string(argv[i]) == "--analysis") includeAnalysis = true;
+            }
+            const auto out = store.getAssetDetail(id, includeAnalysis);
+            std::cout << out.dump() << "\n";
+            return out.value("ok", false) ? 0 : 3;
+        }
+        if (cmd == "set-asset-intent") {
+            require(6, "set-asset-intent <dir> <assetVersionId> <expectedRevision> <editorNotes> [author]");
+            const std::string id = argv[3];
+            const int expectedRev = std::stoi(argv[4]);
+            const std::string notes = argv[5];
+            const std::string author = argc > 6 ? argv[6] : "user";
+            const auto r = store.updateAssetEditorNotes(id, expectedRev, notes, author);
+            Json out = {{"ok", r.ok}, {"conflict", r.conflict}, {"changed", r.changed},
+                        {"revision", r.revision}, {"editorNotes", r.editorNotes}};
+            if (!r.errorCode.empty()) out["errorCode"] = r.errorCode;
+            if (!r.message.empty()) out["message"] = r.message;
+            std::cout << out.dump() << "\n";
+            return r.ok ? 0 : 3;
         }
         if (cmd == "seed-index") {
             require(4, "seed-index <dir> <count> [prefix]");

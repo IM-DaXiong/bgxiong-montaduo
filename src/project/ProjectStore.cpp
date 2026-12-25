@@ -326,14 +326,113 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         if (found == SQLITE_DONE)
             check(sqlite3_exec(store.db_.get(), "ALTER TABLE clip ADD COLUMN picture_only INTEGER NOT NULL DEFAULT 0",
                                nullptr, nullptr, nullptr), store.db_.get(), "add audio routing");
+        auto ensureCol = [&](const char* table, const char* col, const char* ddl) {
+            auto chk = prepare(store.db_.get(), std::string("SELECT 1 FROM pragma_table_info('") + table + "') WHERE name=?");
+            bindText(chk.get(), 1, col);
+            const auto st = sqlite3_step(chk.get());
+            check(st, store.db_.get(), "check column");
+            chk.reset();
+            if (st == SQLITE_DONE) {
+                check(sqlite3_exec(store.db_.get(), ddl, nullptr, nullptr, nullptr), store.db_.get(), ddl);
+            }
+        };
+        ensureCol("asset_version", "context_id", "ALTER TABLE asset_version ADD COLUMN context_id TEXT");
+        ensureCol("asset_version", "play_order", "ALTER TABLE asset_version ADD COLUMN play_order INTEGER");
+        ensureCol("asset_version", "stage", "ALTER TABLE asset_version ADD COLUMN stage TEXT");
+        ensureCol("asset_version", "draft_json", "ALTER TABLE asset_version ADD COLUMN draft_json TEXT");
+        ensureCol("asset_version", "intent_source_json", "ALTER TABLE asset_version ADD COLUMN intent_source_json TEXT");
+        ensureCol("intent", "plan_artifact_id", "ALTER TABLE intent ADD COLUMN plan_artifact_id TEXT");
+        ensureCol("intent", "source_revision", "ALTER TABLE intent ADD COLUMN source_revision TEXT");
+        ensureCol("intent", "source_digest", "ALTER TABLE intent ADD COLUMN source_digest TEXT");
+        ensureCol("intent", "redacted", "ALTER TABLE intent ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0");
+        ensureCol("intent", "legacy_revision", "ALTER TABLE intent ADD COLUMN legacy_revision INTEGER");
+        ensureCol("generation", "prompt_channels_json", "ALTER TABLE generation ADD COLUMN prompt_channels_json TEXT");
+        ensureCol("generation", "evidence_source", "ALTER TABLE generation ADD COLUMN evidence_source TEXT NOT NULL DEFAULT 'legacy_snapshot'");
+        ensureCol("generation", "redacted", "ALTER TABLE generation ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0");
+        ensureCol("generation", "revision", "ALTER TABLE generation ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+
+        if (version < 6) {
+            // §5.3: Only strip editor_notes on legacy fixed-key import rows where it is provably
+            // an exact duplicate of the sole generation.prompt for that version.
+            check(sqlite3_exec(store.db_.get(),
+                "UPDATE intent SET editor_notes = NULL "
+                "WHERE intent_id LIKE 'intent-%' AND author_kind='import' "
+                "AND (author IS NULL OR author='') AND revision=1 AND editor_notes IS NOT NULL "
+                "AND (SELECT count(*) FROM generation g WHERE g.asset_version_id=intent.asset_version_id)=1 "
+                "AND editor_notes = (SELECT g.prompt FROM generation g WHERE g.asset_version_id=intent.asset_version_id LIMIT 1);",
+                nullptr, nullptr, nullptr), store.db_.get(), "clean legacy duplicate prompt in editor_notes");
+
+            // Resolve any duplicate (asset_version_id, author_kind, revision) losslessly before creating unique index.
+            {
+                auto dups = prepare(store.db_.get(),
+                    "SELECT asset_version_id, author_kind FROM intent GROUP BY asset_version_id, author_kind, revision HAVING count(*) > 1");
+                std::vector<std::pair<std::string, std::string>> pairs;
+                while (sqlite3_step(dups.get()) == SQLITE_ROW) {
+                    pairs.emplace_back(columnText(dups.get(), 0), columnText(dups.get(), 1));
+                }
+                dups.reset();
+                for (const auto& [av, ak] : pairs) {
+                    auto rows = prepare(store.db_.get(),
+                        "SELECT intent_id, revision FROM intent WHERE asset_version_id=? AND author_kind=? ORDER BY created_at ASC, intent_id ASC");
+                    bindText(rows.get(), 1, av);
+                    bindText(rows.get(), 2, ak);
+                    std::vector<std::pair<std::string, int>> items;
+                    while (sqlite3_step(rows.get()) == SQLITE_ROW) {
+                        items.emplace_back(columnText(rows.get(), 0), sqlite3_column_int(rows.get(), 1));
+                    }
+                    rows.reset();
+                    // First shift to negative temporary revisions to avoid collisions, then assign 1..N
+                    int seq = 0;
+                    for (const auto& [iid, oldRev] : items) {
+                        ++seq;
+                        auto u = prepare(store.db_.get(), "UPDATE intent SET legacy_revision=COALESCE(legacy_revision, ?), revision=? WHERE intent_id=?");
+                        bindInt64(u.get(), 1, oldRev);
+                        bindInt64(u.get(), 2, -seq);
+                        bindText(u.get(), 3, iid);
+                        check(sqlite3_step(u.get()), store.db_.get(), "temp shift intent rev");
+                    }
+                    seq = 0;
+                    for (const auto& [iid, _] : items) {
+                        ++seq;
+                        auto u = prepare(store.db_.get(), "UPDATE intent SET revision=? WHERE intent_id=?");
+                        bindInt64(u.get(), 1, seq);
+                        bindText(u.get(), 2, iid);
+                        check(sqlite3_step(u.get()), store.db_.get(), "normalize intent rev");
+                    }
+                }
+            }
+            check(sqlite3_exec(store.db_.get(),
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_intent_version_layer_rev ON intent(asset_version_id, author_kind, revision);",
+                nullptr, nullptr, nullptr), store.db_.get(), "create intent unique index");
+        }
+
         montaduo::application::ensureRoughCutSchema(store.db_.get());
+        ensureBin(store.db_.get());
+        // Rebuild FTS index using layered projection inside migration transaction
+        check(sqlite3_exec(store.db_.get(), "DELETE FROM asset_fts; DELETE FROM short_token;", nullptr, nullptr, nullptr),
+              store.db_.get(), "clear index on migrate");
+        {
+            auto ids = prepare(store.db_.get(), "SELECT asset_version_id FROM asset_version");
+            std::vector<std::string> avIds;
+            while (sqlite3_step(ids.get()) == SQLITE_ROW) avIds.push_back(columnText(ids.get(), 0));
+            ids.reset();
+            for (const auto& avId : avIds) {
+                if (auto rec = store.getAssetUnlocked(avId)) store.indexAssetLocked(store.db_.get(), *rec, false);
+            }
+        }
+        // Verify foreign keys before committing migration
+        {
+            auto fk = prepare(store.db_.get(), "PRAGMA foreign_key_check");
+            if (sqlite3_step(fk.get()) == SQLITE_ROW) {
+                throw std::runtime_error("schema migration foreign_key_check failed");
+            }
+        }
         auto bump = prepare(store.db_.get(), "UPDATE project SET schema_version=?");
         bindInt64(bump.get(), 1, kSchemaVersion);
         check(sqlite3_step(bump.get()), store.db_.get(), "bump project schema");
         auto bump2 = prepare(store.db_.get(), "UPDATE schema_version SET version=?");
         bindInt64(bump2.get(), 1, kSchemaVersion);
         check(sqlite3_step(bump2.get()), store.db_.get(), "bump schema_version");
-        ensureBin(store.db_.get());
         loadHistory(store.db_.get(), store.undo_, store.redo_);
         migrateTx.commit();
     } else {
@@ -618,8 +717,17 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
                         const auto expected = SpeedMap(clip.speed, uStart, uEnd).roundedDuration();
                         if (std::abs(span - expected) <= 1) continue;
                     } else {
-                        const auto duration = ticksToProjectFrame(last.pts-first.pts, first.timeBase, after.frameRate);
-                        if (start>=0 && end<=limit && span<=limit-start && span>=duration && span-duration<=1)
+                        const int64_t deltaTicks = last.pts - first.pts;
+                        const auto g1 = std::gcd(first.timeBase.num, after.frameRate.den);
+                        const auto g2 = std::gcd(first.timeBase.den, after.frameRate.num);
+                        const auto num = mulDivRound(first.timeBase.num / g1, after.frameRate.num / g2, 1);
+                        const auto den = mulDivRound(first.timeBase.den / g2, after.frameRate.den / g1, 1);
+                        const auto floorFrames = mulDivChecked(deltaTicks, num, den, false);
+                        const bool hasRem = (den > 0) && ((deltaTicks % (den / std::gcd(num, den))) != 0);
+                        const auto ceilFrames = hasRem ? (floorFrames + 1) : floorFrames;
+                        const bool withinSource = (asset->timeBase == first.timeBase) ? (last.pts <= asset->durationTicks) : (end <= limit);
+                        if (start >= 0 && end <= limit && withinSource && span >= 1 && span <= limit - start &&
+                            span >= std::max<int64_t>(1, floorFrames) && span <= ceilFrames + 1)
                             continue;
                     }
                 }
@@ -961,6 +1069,35 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         bindInt64(cursor.get(), 1, eventSeq);
         bindText(cursor.get(), 2, *batch.runId);
         check(sqlite3_step(cursor.get()), db_.get(), "update event cursor");
+    }
+    // §5.2: Record clip_intent_ref for newly added or version-swapped clips in this commit transaction.
+    {
+        std::unordered_map<Id, Id> prevAssetByClip;
+        for (const auto* tracks : {&before.videoTracks, &before.audioTracks})
+            for (const auto& tr : *tracks)
+                for (const auto& c : tr.clips) prevAssetByClip.emplace(c.clipId, c.assetVersionId);
+        auto refIns = prepare(db_.get(),
+            "INSERT OR REPLACE INTO clip_intent_ref(sequence_id,project_revision,clip_id,asset_version_id,import_intent_revision,editor_intent_revision) "
+            "VALUES(?,?,?,?,(SELECT MAX(revision) FROM intent WHERE asset_version_id=? AND author_kind='import'),"
+            "(SELECT MAX(revision) FROM intent WHERE asset_version_id=? AND author_kind='editor'))");
+        for (const auto* tracks : {&seq.videoTracks, &seq.audioTracks}) {
+            for (const auto& tr : *tracks) {
+                for (const auto& c : tr.clips) {
+                    auto it = prevAssetByClip.find(c.clipId);
+                    if (it == prevAssetByClip.end() || it->second != c.assetVersionId) {
+                        sqlite3_reset(refIns.get());
+                        sqlite3_clear_bindings(refIns.get());
+                        bindText(refIns.get(), 1, seq.sequenceId);
+                        bindInt64(refIns.get(), 2, seq.revision);
+                        bindText(refIns.get(), 3, c.clipId);
+                        bindText(refIns.get(), 4, c.assetVersionId);
+                        bindText(refIns.get(), 5, c.assetVersionId);
+                        bindText(refIns.get(), 6, c.assetVersionId);
+                        check(sqlite3_step(refIns.get()), db_.get(), "clip_intent_ref");
+                    }
+                }
+            }
+        }
     }
     auto pending = undo_;
     stageUndo(pending, before.revision, before, batch.requestId);
@@ -1330,9 +1467,16 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
     }
     auto stmt = prepare(db,
                         "INSERT INTO asset_version(asset_version_id,source_node_id,alias,is_current,duration_ticks,time_base_num,"
-                        "time_base_den,width,height,media_object_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                        "time_base_den,width,height,media_object_id,created_at,context_id,play_order,stage,draft_json,intent_source_json) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(asset_version_id) DO UPDATE SET alias=excluded.alias, is_current=excluded.is_current, "
-                        "duration_ticks=excluded.duration_ticks, time_base_num=excluded.time_base_num, time_base_den=excluded.time_base_den, width=excluded.width, height=excluded.height, media_object_id=excluded.media_object_id");
+                        "duration_ticks=excluded.duration_ticks, time_base_num=excluded.time_base_num, time_base_den=excluded.time_base_den, "
+                        "width=excluded.width, height=excluded.height, media_object_id=excluded.media_object_id, "
+                        "context_id=COALESCE(excluded.context_id, asset_version.context_id), "
+                        "play_order=COALESCE(excluded.play_order, asset_version.play_order), "
+                        "stage=COALESCE(excluded.stage, asset_version.stage), "
+                        "draft_json=CASE WHEN excluded.draft_json IS NOT NULL THEN excluded.draft_json ELSE asset_version.draft_json END, "
+                        "intent_source_json=COALESCE(excluded.intent_source_json, asset_version.intent_source_json)");
     bindText(stmt.get(), 1, record.assetVersionId);
     bindTextOrNull(stmt.get(), 2, record.sourceNodeId);
     bindText(stmt.get(), 3, record.alias);
@@ -1340,9 +1484,9 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
     if (record.kind == MediaKind::Image) {
         for (int i=5; i<=7; ++i) sqlite3_bind_null(stmt.get(), i);
     } else {
-    bindInt64(stmt.get(), 5, record.durationTicks);
-    bindInt64(stmt.get(), 6, record.timeBase.num);
-    bindInt64(stmt.get(), 7, record.timeBase.den);
+        bindInt64(stmt.get(), 5, record.durationTicks);
+        bindInt64(stmt.get(), 6, record.timeBase.num);
+        bindInt64(stmt.get(), 7, record.timeBase.den);
     }
     if (record.width) bindInt64(stmt.get(), 8, *record.width);
     else sqlite3_bind_null(stmt.get(), 8);
@@ -1350,6 +1494,12 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
     else sqlite3_bind_null(stmt.get(), 9);
     bindTextOrNull(stmt.get(), 10, record.mediaObjectId);
     bindText(stmt.get(), 11, nowIso());
+    bindTextOrNull(stmt.get(), 12, record.contextId);
+    if (record.playOrder) bindInt64(stmt.get(), 13, *record.playOrder);
+    else sqlite3_bind_null(stmt.get(), 13);
+    bindTextOrNull(stmt.get(), 14, record.stage);
+    bindTextOrNull(stmt.get(), 15, record.draftJson);
+    bindTextOrNull(stmt.get(), 16, record.intentSourceJson);
     check(sqlite3_step(stmt.get()), db, "asset_version");
     if (record.kind) {
         auto info = prepare(db, "INSERT OR REPLACE INTO asset_media_info VALUES(?,?,?,?,?)");
@@ -1360,30 +1510,181 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
         if (record.channels) bindInt64(info.get(), 5, *record.channels);
         check(sqlite3_step(info.get()), db, "asset_media_info");
     }
-    if (record.keywords || record.mood || record.characters || record.intent || record.prompt) {
-        auto intent = prepare(db,
-                              "INSERT OR REPLACE INTO intent(intent_id,asset_version_id,revision,author_kind,author,created_at,keywords,mood,"
-                              "characters,synopsis,editor_notes) VALUES(?,?,1,'import',NULL,?,?,?,?,?,?)");
-        bindText(intent.get(), 1, "intent-" + record.assetVersionId);
-        bindText(intent.get(), 2, record.assetVersionId);
-        bindText(intent.get(), 3, nowIso());
-        bindTextOrNull(intent.get(), 4, record.keywords);
-        bindTextOrNull(intent.get(), 5, record.mood);
-        bindTextOrNull(intent.get(), 6, record.characters);
-        bindTextOrNull(intent.get(), 7, record.intent);
-        bindTextOrNull(intent.get(), 8, record.prompt);
-        check(sqlite3_step(intent.get()), db, "intent");
+
+    // Layered import intent: never touch author_kind='editor', never copy prompt to editor_notes, no-op on identical replay.
+    const bool hasStructuredIntent = record.intentContextJson && record.intentContextJson->is_object();
+    const bool hasFlatIntent = record.keywords || record.mood || record.characters || record.intent;
+    if (hasStructuredIntent || hasFlatIntent) {
+        auto optStr = [](const nlohmann::json& j, const char* k) -> std::optional<std::string> {
+            if (!j.is_object() || !j.contains(k) || j[k].is_null()) return std::nullopt;
+            if (j[k].is_string()) return j[k].get<std::string>();
+            if (j[k].is_array()) {
+                std::string joined;
+                for (size_t i = 0; i < j[k].size(); ++i) {
+                    if (i > 0) joined += ", ";
+                    joined += j[k][i].is_string() ? j[k][i].get<std::string>() : j[k][i].dump();
+                }
+                return joined;
+            }
+            return j[k].dump();
+        };
+        const nlohmann::json ij = hasStructuredIntent ? *record.intentContextJson : nlohmann::json::object();
+        const auto episode = optStr(ij, "episode");
+        const auto scene = optStr(ij, "scene");
+        const auto shot = optStr(ij, "shot");
+        const auto synopsis = hasStructuredIntent ? optStr(ij, "synopsis") : record.intent;
+        const auto characters = hasStructuredIntent ? optStr(ij, "characters") : record.characters;
+        const auto location = optStr(ij, "location");
+        const auto cameraMove = optStr(ij, "cameraMove");
+        const auto keywords = hasStructuredIntent ? optStr(ij, "keywords") : record.keywords;
+        const auto mood = hasStructuredIntent ? optStr(ij, "mood") : record.mood;
+        const auto role = optStr(ij, "role");
+        const auto rhythmNotes = optStr(ij, "rhythmNotes");
+        const auto dialogueNotes = optStr(ij, "dialogueNotes");
+        const auto planArtifactId = optStr(ij, "planArtifactId");
+        const auto sourceRevision = optStr(ij, "sourceRevision");
+        const auto sourceDigest = optStr(ij, "sourceDigest");
+        const int redacted = ij.value("redacted", false) ? 1 : 0;
+
+        int latestRev = 0;
+        bool sameAsLatest = false;
+        {
+            auto q = prepare(db,
+                "SELECT revision,episode,scene,shot,synopsis,characters,location,camera_move,keywords,mood,role,"
+                "rhythm_notes,dialogue_notes,plan_artifact_id,source_revision,source_digest,redacted "
+                "FROM intent WHERE asset_version_id=? AND author_kind='import' ORDER BY revision DESC, rowid DESC LIMIT 1");
+            bindText(q.get(), 1, record.assetVersionId);
+            if (sqlite3_step(q.get()) == SQLITE_ROW) {
+                latestRev = sqlite3_column_int(q.get(), 0);
+                auto eqCol = [&](int idx, const std::optional<std::string>& val) {
+                    const bool isNull = sqlite3_column_type(q.get(), idx) == SQLITE_NULL;
+                    if (!val) return isNull;
+                    return !isNull && columnText(q.get(), idx) == *val;
+                };
+                sameAsLatest = eqCol(1, episode) && eqCol(2, scene) && eqCol(3, shot) && eqCol(4, synopsis) &&
+                               eqCol(5, characters) && eqCol(6, location) && eqCol(7, cameraMove) &&
+                               eqCol(8, keywords) && eqCol(9, mood) && eqCol(10, role) &&
+                               eqCol(11, rhythmNotes) && eqCol(12, dialogueNotes) &&
+                               eqCol(13, planArtifactId) && eqCol(14, sourceRevision) &&
+                               eqCol(15, sourceDigest) && (sqlite3_column_int(q.get(), 16) == redacted);
+            }
+        }
+        if (!sameAsLatest) {
+            const int nextRev = latestRev + 1;
+            auto intent = prepare(db,
+                "INSERT INTO intent(intent_id,asset_version_id,revision,author_kind,author,created_at,episode,scene,shot,"
+                "synopsis,characters,location,camera_move,keywords,mood,role,rhythm_notes,dialogue_notes,"
+                "plan_artifact_id,source_revision,source_digest,redacted) "
+                "VALUES(?,?,?,'import','host',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            bindText(intent.get(), 1, "intent-import-" + record.assetVersionId + "-r" + std::to_string(nextRev));
+            bindText(intent.get(), 2, record.assetVersionId);
+            bindInt64(intent.get(), 3, nextRev);
+            bindText(intent.get(), 4, nowIso());
+            bindTextOrNull(intent.get(), 5, episode);
+            bindTextOrNull(intent.get(), 6, scene);
+            bindTextOrNull(intent.get(), 7, shot);
+            bindTextOrNull(intent.get(), 8, synopsis);
+            bindTextOrNull(intent.get(), 9, characters);
+            bindTextOrNull(intent.get(), 10, location);
+            bindTextOrNull(intent.get(), 11, cameraMove);
+            bindTextOrNull(intent.get(), 12, keywords);
+            bindTextOrNull(intent.get(), 13, mood);
+            bindTextOrNull(intent.get(), 14, role);
+            bindTextOrNull(intent.get(), 15, rhythmNotes);
+            bindTextOrNull(intent.get(), 16, dialogueNotes);
+            bindTextOrNull(intent.get(), 17, planArtifactId);
+            bindTextOrNull(intent.get(), 18, sourceRevision);
+            bindTextOrNull(intent.get(), 19, sourceDigest);
+            bindInt64(intent.get(), 20, redacted);
+            check(sqlite3_step(intent.get()), db, "intent import");
+        }
     }
-    if (record.prompt) {
-        auto gen = prepare(db,
-                           "INSERT OR REPLACE INTO generation(generation_id,asset_version_id,prompt,created_at) VALUES(?,?,?,?)");
-        bindText(gen.get(), 1, "gen-" + record.assetVersionId);
-        bindText(gen.get(), 2, record.assetVersionId);
-        bindText(gen.get(), 3, *record.prompt);
-        bindText(gen.get(), 4, nowIso());
-        check(sqlite3_step(gen.get()), db, "generation");
+
+    // Layered generation record: preserve verified_task evidence; reject conflicting verified_task; no-op on replay.
+    const bool hasStructuredGen = record.generationRecordJson && record.generationRecordJson->is_object();
+    if (hasStructuredGen || record.prompt) {
+        const nlohmann::json gj = hasStructuredGen ? *record.generationRecordJson : nlohmann::json::object();
+        auto optGStr = [&](const char* k) -> std::optional<std::string> {
+            if (!gj.is_object() || !gj.contains(k) || gj[k].is_null()) return std::nullopt;
+            if (gj[k].is_string()) return gj[k].get<std::string>();
+            return gj[k].dump();
+        };
+        const auto taskId = optGStr("taskId");
+        const auto provider = optGStr("provider");
+        const auto model = optGStr("model");
+        const auto workflow = optGStr("workflow");
+        const auto workflowVersion = optGStr("workflowVersion");
+        const auto seed = optGStr("seed");
+        const auto disclosedParams = (gj.contains("disclosedParams") && !gj["disclosedParams"].is_null()) ? std::optional<std::string>(gj["disclosedParams"].dump()) : std::nullopt;
+        const auto prompt = hasStructuredGen ? optGStr("prompt") : record.prompt;
+        const auto negativePrompt = optGStr("negativePrompt");
+        const auto referenceIds = (gj.contains("referenceIds") && !gj["referenceIds"].is_null()) ? std::optional<std::string>(gj["referenceIds"].dump()) : std::nullopt;
+        const auto createdAt = optGStr("createdAt");
+        const auto promptChannels = (gj.contains("promptChannels") && !gj["promptChannels"].is_null()) ? std::optional<std::string>(gj["promptChannels"].dump()) : std::nullopt;
+        const std::string evidenceSource = hasStructuredGen ? gj.value("evidenceSource", std::string{"version_record"}) : std::string{"legacy_snapshot"};
+        const int redacted = gj.value("redacted", false) ? 1 : 0;
+
+        int latestRev = 0;
+        bool skipWrite = false;
+        {
+            auto q = prepare(db,
+                "SELECT revision,task_id,prompt,negative_prompt,prompt_channels_json,evidence_source,provider,model,seed,disclosed_params "
+                "FROM generation WHERE asset_version_id=? ORDER BY revision DESC, rowid DESC LIMIT 1");
+            bindText(q.get(), 1, record.assetVersionId);
+            if (sqlite3_step(q.get()) == SQLITE_ROW) {
+                latestRev = sqlite3_column_int(q.get(), 0);
+                auto eqCol = [&](int idx, const std::optional<std::string>& val) {
+                    const bool isNull = sqlite3_column_type(q.get(), idx) == SQLITE_NULL;
+                    if (!val) return isNull;
+                    return !isNull && columnText(q.get(), idx) == *val;
+                };
+                const std::string prevEv = columnText(q.get(), 5);
+                const bool exactSame = eqCol(1, taskId) && eqCol(2, prompt) && eqCol(3, negativePrompt) &&
+                                       eqCol(4, promptChannels) && (prevEv == evidenceSource) &&
+                                       eqCol(6, provider) && eqCol(7, model) && eqCol(8, seed) && eqCol(9, disclosedParams);
+                if (exactSame) {
+                    skipWrite = true;
+                } else if (prevEv == "verified_task") {
+                    if (evidenceSource == "verified_task") {
+                        // Contradictory verified_task submission for same assetVersionId -> reject!
+                        throw std::runtime_error("generation_conflict: contradictory verified_task for " + record.assetVersionId);
+                    }
+                    // §4.2: Verified historical evidence is never overwritten/downgraded by upstream task cleanup.
+                    skipWrite = true;
+                }
+            }
+        }
+        if (!skipWrite) {
+            const int nextRev = latestRev + 1;
+            auto gen = prepare(db,
+                "INSERT INTO generation(generation_id,asset_version_id,task_id,provider,model,workflow,workflow_version,"
+                "seed,disclosed_params,prompt,negative_prompt,reference_ids,created_at,prompt_channels_json,evidence_source,redacted,revision) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            bindText(gen.get(), 1, "gen-" + record.assetVersionId + "-r" + std::to_string(nextRev));
+            bindText(gen.get(), 2, record.assetVersionId);
+            bindTextOrNull(gen.get(), 3, taskId);
+            bindTextOrNull(gen.get(), 4, provider);
+            bindTextOrNull(gen.get(), 5, model);
+            bindTextOrNull(gen.get(), 6, workflow);
+            bindTextOrNull(gen.get(), 7, workflowVersion);
+            bindTextOrNull(gen.get(), 8, seed);
+            bindTextOrNull(gen.get(), 9, disclosedParams);
+            bindTextOrNull(gen.get(), 10, prompt);
+            bindTextOrNull(gen.get(), 11, negativePrompt);
+            bindTextOrNull(gen.get(), 12, referenceIds);
+            bindTextOrNull(gen.get(), 13, createdAt);
+            bindTextOrNull(gen.get(), 14, promptChannels);
+            bindText(gen.get(), 15, evidenceSource);
+            bindInt64(gen.get(), 16, redacted);
+            bindInt64(gen.get(), 17, nextRev);
+            check(sqlite3_step(gen.get()), db, "generation");
+        }
     }
-    indexAssetLocked(db,record,state==SQLITE_ROW);
+    if (auto refreshed = getAssetUnlocked(record.assetVersionId)) {
+        indexAssetLocked(db, *refreshed, state == SQLITE_ROW);
+    } else {
+        indexAssetLocked(db, record, state == SQLITE_ROW);
+    }
 }
 
 // Include unplaced, disabled and historical versions. Do not resolve every
@@ -1436,6 +1737,26 @@ static AssetVersionRecord readBinAsset(const StmtPtr& stmt, const std::filesyste
         if (sqlite3_column_type(stmt.get(),20)!=SQLITE_NULL) r.intent=columnText(stmt.get(),20);
         if (sqlite3_column_type(stmt.get(),21)!=SQLITE_NULL) r.shotIndex=sqlite3_column_int(stmt.get(),21);
     }
+    if (sqlite3_column_count(stmt.get())>27) {
+        if (sqlite3_column_type(stmt.get(),27)!=SQLITE_NULL) r.contextId=columnText(stmt.get(),27);
+        if (sqlite3_column_type(stmt.get(),28)!=SQLITE_NULL) r.playOrder=sqlite3_column_int(stmt.get(),28);
+        if (sqlite3_column_type(stmt.get(),29)!=SQLITE_NULL) r.stage=columnText(stmt.get(),29);
+        if (sqlite3_column_type(stmt.get(),30)!=SQLITE_NULL) r.draftJson=columnText(stmt.get(),30);
+        if (sqlite3_column_type(stmt.get(),31)!=SQLITE_NULL) r.characters=columnText(stmt.get(),31);
+        if (sqlite3_column_type(stmt.get(),32)!=SQLITE_NULL) r.prompt=columnText(stmt.get(),32);
+        if (sqlite3_column_type(stmt.get(),33)!=SQLITE_NULL) r.editorNotes=columnText(stmt.get(),33);
+        if (sqlite3_column_type(stmt.get(),34)!=SQLITE_NULL) r.sceneSummary=columnText(stmt.get(),34);
+        if (sqlite3_column_type(stmt.get(),35)!=SQLITE_NULL) r.roleSummary=columnText(stmt.get(),35);
+        const bool hasDial = sqlite3_column_type(stmt.get(),36)!=SQLITE_NULL && !columnText(stmt.get(),36).empty();
+        r.hasDialogue = hasDial;
+        r.hasPrompt = r.prompt && !r.prompt->empty();
+        if (r.hasPrompt) r.promptPreview = utf8PreviewCodePoints(*r.prompt, 80);
+        r.moodSummary = r.mood.value_or("");
+        if (sqlite3_column_count(stmt.get())>38) {
+            r.importIntentRevision = sqlite3_column_int(stmt.get(), 37);
+            r.editorIntentRevision = sqlite3_column_int(stmt.get(), 38);
+        }
+    }
     if (r.relativePath) {
         const auto retained = root_ / montaduo::pathFromUtf8(*r.relativePath);
         std::error_code ec;
@@ -1448,12 +1769,17 @@ static AssetVersionRecord readBinAsset(const StmtPtr& stmt, const std::filesyste
 std::optional<AssetVersionRecord> ProjectStore::getAssetUnlocked(const Id& assetVersionId) const {
     auto stmt = prepare(db_.get(),
                         "SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,"
-                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,i.kind,i.has_audio,i.sample_rate,i.channels,t.keywords,t.mood,t.synopsis,s.shot_index "
+                        "a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,"
+                        "i.kind,i.has_audio,i.sample_rate,i.channels,ti.keywords,ti.mood,ti.synopsis,s.shot_index,"
+                        "NULL,NULL,0,NULL,NULL,"
+                        "a.context_id,a.play_order,a.stage,a.draft_json,ti.characters,g.prompt,te.editor_notes,"
+                        "ti.scene,ti.role,ti.dialogue_notes,COALESCE(ti.revision,0),COALESCE(te.revision,0) "
                         "FROM asset_version a LEFT JOIN media_object m ON m.media_object_id=a.media_object_id "
                         "LEFT JOIN asset_media_info i ON i.asset_version_id=a.asset_version_id "
                         "LEFT JOIN source_node s ON s.source_node_id=a.source_node_id "
-                        "LEFT JOIN intent t ON t.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id "
-                        "ORDER BY x.revision DESC,x.rowid DESC LIMIT 1) "
+                        "LEFT JOIN intent ti ON ti.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id AND x.author_kind='import' ORDER BY x.revision DESC,x.rowid DESC LIMIT 1) "
+                        "LEFT JOIN intent te ON te.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id AND x.author_kind='editor' ORDER BY x.revision DESC,x.rowid DESC LIMIT 1) "
+                        "LEFT JOIN generation g ON g.rowid=(SELECT rowid FROM generation x WHERE x.asset_version_id=a.asset_version_id ORDER BY x.revision DESC,x.rowid DESC LIMIT 1) "
                         "WHERE a.asset_version_id=?");
     bindText(stmt.get(), 1, assetVersionId);
     if (sqlite3_step(stmt.get()) != SQLITE_ROW) return std::nullopt;
@@ -1486,9 +1812,11 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
     std::string sql=R"SQL(
         SELECT a.asset_version_id,a.source_node_id,a.alias,a.is_current,a.media_object_id,a.duration_ticks,
           a.time_base_num,a.time_base_den,a.width,a.height,m.sha256,m.byte_size,m.relative_path,m.original_path,
-          i.kind,i.has_audio,i.sample_rate,i.channels,t.keywords,t.mood,t.synopsis,s.shot_index,
+          i.kind,i.has_audio,i.sample_rate,i.channels,ti.keywords,ti.mood,ti.synopsis,s.shot_index,
           b.folder,b.favorite,(SELECT count(*) FROM clip c WHERE c.asset_version_id=a.asset_version_id) AS refs,
-          n.title,CASE WHEN local.version_id IS NULL THEN orig.original END
+          n.title,CASE WHEN local.version_id IS NULL THEN orig.original END,
+          a.context_id,a.play_order,a.stage,a.draft_json,ti.characters,g.prompt,te.editor_notes,
+          ti.scene,ti.role,ti.dialogue_notes,COALESCE(ti.revision,0),COALESCE(te.revision,0)
         FROM asset_version a
         LEFT JOIN canvas_title n ON n.node_id=a.source_node_id
         LEFT JOIN canvas_import_alias orig ON orig.version_id=a.asset_version_id
@@ -1497,8 +1825,12 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
         LEFT JOIN asset_media_info i USING(asset_version_id)
         LEFT JOIN source_node s USING(source_node_id)
         LEFT JOIN bin_state b ON b.id=a.asset_version_id
-        LEFT JOIN intent t ON t.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id
-                                      ORDER BY x.revision DESC,x.rowid DESC LIMIT 1)
+        LEFT JOIN intent ti ON ti.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id
+                                        AND x.author_kind='import' ORDER BY x.revision DESC,x.rowid DESC LIMIT 1)
+        LEFT JOIN intent te ON te.rowid=(SELECT rowid FROM intent x WHERE x.asset_version_id=a.asset_version_id
+                                        AND x.author_kind='editor' ORDER BY x.revision DESC,x.rowid DESC LIMIT 1)
+        LEFT JOIN generation g ON g.rowid=(SELECT rowid FROM generation x WHERE x.asset_version_id=a.asset_version_id
+                                          ORDER BY x.revision DESC,x.rowid DESC LIMIT 1)
     )SQL";
     if (ranked) sql+=" JOIN json_each(?1) r ON r.value=a.asset_version_id ";
     sql+=" WHERE COALESCE(b.removed,0)=?2 ";
@@ -1512,7 +1844,7 @@ std::vector<ProjectStore::BinItem> ProjectStore::binPage(SearchQuery query,const
         AND (?3='' OR i.kind=?3)
         AND (?4='' OR b.folder=?4)
         AND (?5='' OR s.shot_index=CAST(?5 AS INTEGER))
-        AND (?6='' OR instr(t.keywords,?6)>0)
+        AND (?6='' OR instr(COALESCE(ti.keywords,''),?6)>0)
         AND (?7='' OR a.duration_ticks*1.0*a.time_base_num/a.time_base_den>=CAST(?7 AS REAL))
         AND (?8='' OR a.duration_ticks*1.0*a.time_base_num/a.time_base_den<=CAST(?8 AS REAL))
     )SQL";
@@ -1562,7 +1894,12 @@ void ProjectStore::indexAssetLocked(sqlite3* db, const AssetVersionRecord& recor
     bindText(ins.get(), 3, normalizeText(record.keywords.value_or("")));
     bindText(ins.get(), 4, normalizeText(record.mood.value_or("")));
     bindText(ins.get(), 5, normalizeText(record.characters.value_or("")));
-    bindText(ins.get(), 6, normalizeText(record.intent.value_or("")));
+    std::string intentCombined = record.intent.value_or("");
+    if (record.editorNotes && !record.editorNotes->empty()) {
+        if (!intentCombined.empty()) intentCombined += " ";
+        intentCombined += *record.editorNotes;
+    }
+    bindText(ins.get(), 6, normalizeText(intentCombined));
     bindText(ins.get(), 7, normalizeText(record.prompt.value_or("")));
     check(sqlite3_step(ins.get()), db, "fts insert");
     auto tok = prepare(db, "INSERT OR IGNORE INTO short_token(token,asset_version_id,field) VALUES(?,?,?)");
@@ -1583,7 +1920,7 @@ void ProjectStore::indexAssetLocked(sqlite3* db, const AssetVersionRecord& recor
     if (record.keywords) addField("keywords", *record.keywords);
     if (record.mood) addField("mood", *record.mood);
     if (record.characters) addField("characters", *record.characters);
-    if (record.intent) addField("intent", *record.intent);
+    if (!intentCombined.empty()) addField("intent", intentCombined);
     if (record.prompt) addField("prompt", *record.prompt);
 }
 
@@ -1592,20 +1929,12 @@ void ProjectStore::rebuildIndex() {
     Transaction tx(db_.get());
     check(sqlite3_exec(db_.get(), "DELETE FROM asset_fts; DELETE FROM short_token;", nullptr, nullptr, nullptr), db_.get(),
           "clear index");
-    auto stmt = prepare(db_.get(),
-                        "SELECT a.asset_version_id,a.alias,i.keywords,i.mood,i.characters,i.synopsis,g.prompt "
-                        "FROM asset_version a LEFT JOIN intent i ON i.asset_version_id=a.asset_version_id "
-                        "LEFT JOIN generation g ON g.asset_version_id=a.asset_version_id");
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
-        AssetVersionRecord r;
-        r.assetVersionId = columnText(stmt.get(), 0);
-        r.alias = columnText(stmt.get(), 1);
-        if (sqlite3_column_type(stmt.get(), 2) != SQLITE_NULL) r.keywords = columnText(stmt.get(), 2);
-        if (sqlite3_column_type(stmt.get(), 3) != SQLITE_NULL) r.mood = columnText(stmt.get(), 3);
-        if (sqlite3_column_type(stmt.get(), 4) != SQLITE_NULL) r.characters = columnText(stmt.get(), 4);
-        if (sqlite3_column_type(stmt.get(), 5) != SQLITE_NULL) r.intent = columnText(stmt.get(), 5);
-        if (sqlite3_column_type(stmt.get(), 6) != SQLITE_NULL) r.prompt = columnText(stmt.get(), 6);
-        indexAssetLocked(db_.get(), r);
+    auto stmt = prepare(db_.get(), "SELECT asset_version_id FROM asset_version ORDER BY asset_version_id");
+    std::vector<std::string> ids;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) ids.push_back(columnText(stmt.get(), 0));
+    stmt.reset();
+    for (const auto& id : ids) {
+        if (auto r = getAssetUnlocked(id)) indexAssetLocked(db_.get(), *r, false);
     }
     tx.commit();
 }
