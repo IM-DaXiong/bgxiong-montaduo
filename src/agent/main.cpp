@@ -1362,6 +1362,8 @@ Json handle(const Json& request, ServerState& state) {
                 auto& session = requireSession(state);
                 if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {
                     result = blocked;
+                } else if (arguments.value("undoToken", std::string{}).empty()) {
+                    result = okCall({{"ok", false}, {"code", "invalid_arguments"}, {"message", "undoToken is required"}});
                 } else {
                     const auto token = arguments.at("undoToken").get<std::string>();
                     const auto requestId = arguments.at("requestId").get<std::string>();

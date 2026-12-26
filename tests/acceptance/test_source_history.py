@@ -44,3 +44,21 @@ with tempfile.TemporaryDirectory() as tmp:
     for i in range(1,51):
         assert run(["redo",str(project),tokens[i],f"redo-{i}"])[1]["ok"]
     print("PASS last 50 edits undo and redo across process restarts")
+
+    # Save-as keeps the projectId. Match even the requestId and revision:
+    # neither receipt may be used in the other directory.
+    duplicate = root / "copy"
+    run(["save-as", str(project), str(duplicate)])
+    rev = run(["open", str(project)])[1]["revision"]
+    edit = write_json(root / "same-edit.json", batch("same", "history", rev, [lock_op("V2", True)]))
+    left, right = [run(["commit", str(p), str(edit)])[1]["undoToken"] for p in (project, duplicate)]
+    assert left != right
+    assert all(t.startswith("undo-v2-") for t in (left, right))
+    for token in (left, f"undo-{rev+1}", ""):
+        assert not run(["undo", str(duplicate), token, "wrong-undo"], check=False)[1]["ok"]
+    assert run(["undo", str(duplicate), right, "right-undo"])[1]["revision"] == rev + 2
+    for token in (left, tokens[1], f"redo-{rev+2}", f"undo-{rev+1}", ""):
+        assert not run(["redo", str(duplicate), token, "wrong-redo"], check=False)[1]["ok"]
+    assert run(["redo", str(duplicate), right, "right-redo"])[1]["revision"] == rev + 3
+    assert run(["open", str(project)])[1]["revision"] == rev + 1
+    print("PASS matching projectId, requestId and revision isolated across save-as")

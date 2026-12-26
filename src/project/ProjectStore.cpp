@@ -121,6 +121,16 @@ static void ensureBin(sqlite3* db) {
     )SQL", nullptr,nullptr,nullptr),db,"bin metadata");
 }
 
+// Save-as preserves the project ID, revision and edit receipts. Include the
+// open database path so that copied receipts cannot edit a different instance.
+Id historyToken(const ProjectStore& store, const char* action, int64_t revision, const Id& requestId) {
+    const auto key = nlohmann::json::array({
+        sqlite3_db_filename(store.raw(), "main"), store.projectId(), action, revision, requestId
+    });
+    // Old redo readers parse a decimal prefix after "undo-" with stoll.
+    return std::string(action) + "-v2-" + sha256Bytes(key.dump());
+}
+
 void ensureHistory(sqlite3* db) {
     check(sqlite3_exec(db,
                        "CREATE TABLE IF NOT EXISTS history_stack ("
@@ -1036,7 +1046,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
     result.ok = true;
     result.newRevision = next;
     result.receiptId = "rcpt-" + batch.requestId;
-    result.undoToken = "undo-" + std::to_string(next);
+    result.undoToken = historyToken(*this, "undo", next, batch.requestId);
     result.newClipIds = applied.newClipIds;
     result.changes = applied.changes;
     const auto receipt = receiptJson(result, batch);
@@ -1238,8 +1248,7 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
         return sqlite3_column_int64(stmt.get(), 0);
     }();
     const auto& state = *undo_.back();
-    if (!undoToken.empty() && undoToken != "undo-" + std::to_string(state.revision + 1) &&
-        undoToken != "undo-" + std::to_string(current)) {
+    if (!undoToken.empty() && undoToken != historyToken(*this, "undo", state.revision + 1, state.requestId)) {
         result.conflictCode = "undo_conflict";
         result.error = OperationError{-1, "undo_conflict", "undo target was superseded by a later edit"};
         return result;
@@ -1258,6 +1267,9 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     bindText(rev.get(), 4, "undo");
     check(sqlite3_step(rev.get()), db_.get(), "undo revision");
     auto liveSnap = toJson(live);
+    // The CLI can redo with the original commit token, even after several
+    // consecutive undos and restarts. Preserve the exact edit, not a range.
+    liveSnap["_undoSource"] = {{"revision", state.revision + 1}, {"requestId", state.requestId}};
     auto redoExtras = currentAliasExtras(db_.get(), before);
     if (!redoExtras.empty()) liveSnap["_extras"] = redoExtras;
     auto pending = redo_;
@@ -1272,7 +1284,7 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
-    result.undoToken = "redo-" + std::to_string(restored.revision);
+    result.undoToken = historyToken(*this, "redo", restored.revision, requestId);
     return result;
 }
 
@@ -1305,14 +1317,11 @@ CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
         }
     }
     if (!undoToken.empty()) {
-        bool validToken = (undoToken == "redo-" + std::to_string(current) ||
-                           undoToken == "undo-" + std::to_string(top.revision) ||
-                           undoToken == "undo-" + std::to_string(restored.revision));
-        if (!validToken && undoToken.rfind("undo-", 0) == 0) {
-            try {
-                const auto tokRev = std::stoll(undoToken.substr(5));
-                if (tokRev > 0 && tokRev <= top.revision) validToken = true;
-            } catch (...) {}
+        bool validToken = undoToken == historyToken(*this, "redo", top.revision + 1, top.requestId);
+        if (!validToken && snap.contains("_undoSource")) {
+            const auto& source = snap.at("_undoSource");
+            validToken = undoToken == historyToken(*this, "undo", source.at("revision").get<int64_t>(),
+                                                   source.at("requestId").get<Id>());
         }
         if (!validToken) {
             result.conflictCode = "redo_conflict";
@@ -1345,7 +1354,7 @@ CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     result.ok = true;
     result.newRevision = restored.revision;
     result.receiptId = "rcpt-" + requestId;
-    result.undoToken = "undo-" + std::to_string(restored.revision);
+    result.undoToken = historyToken(*this, "undo", restored.revision, requestId);
     result.error = std::nullopt;
     return result;
 }
@@ -1420,7 +1429,7 @@ CommitResult ProjectStore::editBin(const std::vector<Id>& selected,const std::st
     result.ok = true;
     result.newRevision = next;
     result.receiptId = "rcpt-" + requestId;
-    result.undoToken = "undo-" + std::to_string(next);
+    result.undoToken = historyToken(*this, "undo", next, requestId);
     return result;
 }
 

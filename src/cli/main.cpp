@@ -257,6 +257,7 @@ int main(int argc, char** argv) {
         }
         if (cmd == "undo" || cmd == "redo") {
             require(5, cmd + " <dir> <token> <requestId>");
+            if (!argv[3][0]) return fail("invalid_arguments", "undoToken is required");
             const auto result = cmd == "undo" ? store.undo(argv[3], argv[4]) : store.redo(argv[3], argv[4]);
             Json out = {{"ok", result.ok}, {"revision", result.newRevision}, {"receiptId", result.receiptId}};
             if (result.error)
