@@ -6,6 +6,7 @@ import MontaDuo
 
 Rectangle {
     id: root
+    required property int actionBarHeight
     readonly property bool draggingAsset: ghost.shown
     objectName: "mediaBin"
     color: backend.displaySkin.bgRaised
@@ -204,7 +205,7 @@ Rectangle {
         anchors.leftMargin: 16
         anchors.rightMargin: 16
         anchors.topMargin: 8
-        anchors.bottomMargin: 0
+        anchors.bottomMargin: root.actionBarHeight
         spacing: 0
 
         RowLayout {
@@ -515,29 +516,29 @@ Rectangle {
             }
         }
 
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 36
-            Layout.leftMargin: -16
-            Layout.rightMargin: -16
-            color: backend.displaySkin.bgRaised
-            Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; height: 1; color: backend.displaySkin.border }
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 13
-                anchors.rightMargin: 13
-                spacing: 8
-                Item { Layout.fillWidth: true }
-                MdButton { objectName: "mdButton"; actionId: "media.import"; text: backend.importing ? "取消导入" : "导入"; pixelSize: 12; implicitHeight: 22; onClicked: backend.importing ? backend.cancelImport() : backend.invokeAction("media.import") }
-                MdButton { objectName: "mdButton"; actionId: "media.syncCanvas"; text: "同步画布"; pixelSize: 12; implicitHeight: 22; enabled: backend.canvasLinked && !backend.canvasBusy; onClicked: backend.syncCanvas() }
-                MdButton { objectName: "arrangeByShotBtn"; actionId: "edit.arrangeByShot"; text: "按分镜铺轨"; pixelSize: 12; implicitHeight: 22; onClicked: backend.arrangeByShot() }
-            }
+    Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: root.actionBarHeight
+        color: backend.displaySkin.bgRaised
+        Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; height: 1; color: backend.displaySkin.border }
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 13
+            anchors.rightMargin: 13
+            spacing: 8
+            Item { Layout.fillWidth: true }
+            MdButton { objectName: "mdButton"; actionId: "media.import"; text: backend.importing ? "取消导入" : "导入"; pixelSize: 12; implicitHeight: 22; onClicked: backend.importing ? backend.cancelImport() : backend.invokeAction("media.import") }
+            MdButton { objectName: "mdButton"; actionId: "media.syncCanvas"; text: "同步画布"; pixelSize: 12; implicitHeight: 22; enabled: backend.canvasLinked && !backend.canvasBusy; onClicked: backend.syncCanvas() }
+            MdButton { objectName: "arrangeByShotBtn"; actionId: "edit.arrangeByShot"; text: "按分镜铺轨"; pixelSize: 12; implicitHeight: 22; onClicked: backend.arrangeByShot() }
         }
     }
 
     Component.onCompleted: {
         const s = backend.layoutValue("binScope", "current")
         const v = backend.layoutValue("binView", "list")
+    }
         if (s) root.scope = "" + s
         if (v) root.viewMode = ("" + v === "card" || "" + v === "cards") ? "card" : "list"
         refreshHits()

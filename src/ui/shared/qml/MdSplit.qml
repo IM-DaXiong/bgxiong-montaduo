@@ -62,6 +62,14 @@ Item {
             visible: root.emphasized
             color: grip.containsMouse || grip.pressed ? backend.displaySkin.accentInk : backend.displaySkin.splitLine
         }
+        Rectangle {
+            anchors.centerIn: parent
+            visible: root.emphasized && !root.vertical
+            width: 3
+            height: Math.min(32, parent.height)
+            radius: 1.5
+            color: grip.containsMouse || grip.pressed ? backend.displaySkin.accentInk : backend.displaySkin.textMuted
+        }
         MouseArea {
             id: grip
             anchors.fill: parent

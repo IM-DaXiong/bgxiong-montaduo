@@ -518,12 +518,14 @@ ApplicationWindow {
 
         Item {
             id: workArea
+            readonly property int actionBarHeight: 40
             Layout.fillWidth: true
             Layout.fillHeight: true
 
             MdSplit {
                 anchors.fill: parent
                 visible: root.tallMediaPool
+                emphasized: true
                 defaultRatio: 0.21
                 minRatio: 0.12
                 maxRatio: 0.45
@@ -572,6 +574,7 @@ ApplicationWindow {
                         objectName: "binSplit"
                         anchors.fill: parent
                         visible: !root.tallMediaPool
+                        emphasized: true
                         defaultRatio: 0.21
                         minRatio: 0.12
                         maxRatio: 0.45
@@ -591,6 +594,7 @@ ApplicationWindow {
 
             MdBin {
                 id: assetBin
+                actionBarHeight: workArea.actionBarHeight
                 onOpenEpisodeContext: root.episodeContextOpen = !root.episodeContextOpen
                 parent: root.tallMediaPool ? tallBinSlot : standardBinSlot
                 anchors.fill: parent
@@ -669,7 +673,7 @@ ApplicationWindow {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
-                    height: 40
+                    height: workArea.actionBarHeight
                     color: backend.displaySkin.bgScreens
                     Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; height: 1; color: backend.displaySkin.border }
                     RowLayout {
