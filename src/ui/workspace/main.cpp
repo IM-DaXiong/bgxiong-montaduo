@@ -3425,6 +3425,17 @@ int main(int argc, char* argv[]) {
                 return 422;
             }
         }
+        if (arguments.contains("--self-test-motion-language")) {
+            auto* language=dialog->findChild<QObject*>("motionLanguage");
+            const auto previous=dialog->property("status");
+            const auto token=dialog->property("token");
+            const auto originalTitle=title->property("text");
+            if (!language || !QMetaObject::invokeMethod(language,"click")) return 423;
+            app.processEvents();
+            if (!dialog->property("english").toBool() || previous==dialog->property("status")
+                || dialog->property("token")!=token || title->property("text")!=originalTitle
+                || save->property("text").toString()!=QStringLiteral("Save")) return 424;
+        }
         std::cout << nlohmann::json({{"status",dialog->property("status").toString().toStdString()},
             {"title",title->property("text").toString().toStdString()},
             {"revision",dialog->property("draftRevision").toInt()},
