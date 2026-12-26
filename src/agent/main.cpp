@@ -1556,7 +1556,7 @@ Json handle(const Json& request, ServerState& state) {
                 if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {
                     result = blocked;
                 } else {
-                    const auto snapshot = arguments.at("snapshot");
+                    auto snapshot = arguments.at("snapshot");
                     const bool refresh = arguments.value("refreshCurrent", false);
                     const bool bindProjectMedia = arguments.value("bindProjectMedia", false);
                     const bool partial = snapshot.value("partial", false) ||
@@ -1580,46 +1580,45 @@ Json handle(const Json& request, ServerState& state) {
                             std::error_code ec;
                             const auto projectRoot = std::filesystem::weakly_canonical(session->store().root(), ec);
                             const auto mediaRoot = std::filesystem::weakly_canonical(projectRoot / "media", ec);
-                            bool valid = snapshot.contains("versions") && snapshot["versions"].is_array();
-                            std::string badReason;
+                            bool valid = !ec && mediaRoot == projectRoot / "media" &&
+                                         snapshot.contains("versions") && snapshot["versions"].is_array();
+                            std::unordered_map<std::string, manduo::project::LiveMediaBinding> bindings;
                             if (valid) {
-                                for (const auto& v : snapshot["versions"]) {
+                                for (auto& v : snapshot["versions"]) {
+                                    const std::string vid = v.value("assetVersionId", v.value("id", std::string{}));
                                     const std::string rel = v.value("relativeMediaPath", std::string{});
-                                    if (rel.empty() || rel.find("..") != std::string::npos) {
+                                    const auto path = manduo::pathFromUtf8(rel);
+                                    if (vid.empty() || rel.empty() || path.has_root_path() ||
+                                        rel.find("..") != std::string::npos || rel.find(':') != std::string::npos ||
+                                        rel.find('\0') != std::string::npos) {
                                         valid = false;
-                                        badReason = "relativeMediaPath missing or contains traversal";
                                         break;
                                     }
-                                    const auto resolved = std::filesystem::weakly_canonical(projectRoot / rel, ec);
-                                    const auto rStr = resolved.generic_string();
-                                    const auto mStr = mediaRoot.generic_string();
-                                    if (ec || rStr.rfind(mStr + "/", 0) != 0 || !std::filesystem::is_regular_file(resolved, ec)) {
+                                    const auto resolved = std::filesystem::weakly_canonical(projectRoot / path, ec);
+                                    const auto under = resolved.lexically_relative(mediaRoot);
+                                    if (ec || under.empty() || *under.begin() == ".." ||
+                                        !std::filesystem::is_regular_file(resolved, ec)) {
                                         valid = false;
-                                        badReason = "relativeMediaPath outside project media/ or missing: " + rel;
                                         break;
                                     }
+                                    manduo::project::LiveMediaBinding b;
+                                    b.relativePath = rel;
+                                    b.originalPath = manduo::pathToUtf8(resolved);
+                                    // Only read the checked local file, never an external mediaPath hint.
+                                    v["mediaPath"] = b.originalPath;
+                                    b.byteSize = static_cast<int64_t>(std::filesystem::file_size(resolved, ec));
+                                    if (ec) { valid = false; break; }
+                                    b.sha256 = manduo::project::sha256File(resolved);
+                                    b.available = true;
+                                    if (!bindings.emplace(vid, std::move(b)).second) { valid = false; break; }
                                 }
                             }
                             if (!valid) {
                                 result = okCall(withNext({{"ok", false},
                                                           {"code", "invalid_project_media_binding"},
-                                                          {"message", badReason.empty() ? "invalid versions array" : badReason}}));
+                                                          {"message", "expected unique assets and regular files under project media/"}}));
                             } else {
-                                std::unordered_map<std::string, manduo::project::LiveMediaBinding> bindings;
-                                for (const auto& v : snapshot["versions"]) {
-                                    const std::string vid = v.value("assetVersionId", v.value("id", std::string{}));
-                                    const std::string rel = v.value("relativeMediaPath", std::string{});
-                                    if (vid.empty() || rel.empty()) continue;
-                                    const auto resolved = std::filesystem::weakly_canonical(projectRoot / rel, ec);
-                                    manduo::project::LiveMediaBinding b;
-                                    b.relativePath = rel;
-                                    b.originalPath = manduo::pathToUtf8(resolved);
-                                    b.byteSize = static_cast<int64_t>(std::filesystem::file_size(resolved, ec));
-                                    b.sha256 = manduo::project::sha256File(resolved);
-                                    b.available = true;
-                                    bindings.emplace(vid, std::move(b));
-                                }
-                                auto report = session->store().importCanvasReport(snapshot, false, &bindings);
+                                auto report = session->store().importCanvasReport(snapshot, false, &bindings, true);
                                 report["boundProjectMedia"] = true;
                                 result = okCall(report);
                             }

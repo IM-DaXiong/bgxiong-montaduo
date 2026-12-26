@@ -259,8 +259,14 @@ public:
     int relinkByHash(const std::filesystem::path& searchRoot);
     int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent = false,
                      const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr, CanvasImportResult* result = nullptr);
+    int importCanvas(const nlohmann::json& snapshot, bool refreshCurrent,
+                     const std::unordered_map<std::string, LiveMediaBinding>* liveMedia,
+                     CanvasImportResult* result, bool boundProjectMedia);
     nlohmann::json importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent = false,
                                       const std::unordered_map<std::string, LiveMediaBinding>* liveMedia = nullptr);
+    nlohmann::json importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent,
+                                      const std::unordered_map<std::string, LiveMediaBinding>* liveMedia,
+                                      bool boundProjectMedia);
     int seedIndex(int count, const std::string& prefix = "av-");
     void checkpoint();
 

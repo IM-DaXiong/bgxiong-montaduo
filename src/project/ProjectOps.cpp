@@ -512,8 +512,21 @@ void validateCanvas(const nlohmann::json& s, bool live) {
 }
 
 int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurrent,
-                                 const std::unordered_map<std::string, LiveMediaBinding>* liveMedia, CanvasImportResult* result) {
-    validateCanvas(snapshot, liveMedia != nullptr);
+        const std::unordered_map<std::string, LiveMediaBinding>* liveMedia, CanvasImportResult* result) {
+    return importCanvas(snapshot, refreshCurrent, liveMedia, result, false);
+}
+
+nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent,
+        const std::unordered_map<std::string, LiveMediaBinding>* liveMedia) {
+    return importCanvasReport(snapshot, refreshCurrent, liveMedia, false);
+}
+
+int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurrent,
+                                 const std::unordered_map<std::string, LiveMediaBinding>* liveMedia, CanvasImportResult* result,
+                                 bool boundProjectMedia) {
+    if (boundProjectMedia && (!liveMedia || refreshCurrent || !snapshot.contains("schemaVersion")))
+        throw std::runtime_error("invalid_project_media_binding");
+    validateCanvas(snapshot, liveMedia != nullptr && !boundProjectMedia);
     const bool mixed=snapshot.value("schemaVersion",1)==2;
     const auto hostProject=snapshot.value("projectId",std::string{});
     CanvasImportResult stats;
@@ -840,8 +853,11 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
 
 
 nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, bool refreshCurrent,
-                                          const std::unordered_map<std::string, LiveMediaBinding>* liveMedia) {
-    validateCanvas(snapshot,liveMedia!=nullptr);
+                                          const std::unordered_map<std::string, LiveMediaBinding>* liveMedia,
+                                          bool boundProjectMedia) {
+    if (boundProjectMedia && (!liveMedia || refreshCurrent || !snapshot.contains("schemaVersion")))
+        throw std::runtime_error("invalid_project_media_binding");
+    validateCanvas(snapshot, liveMedia != nullptr && !boundProjectMedia);
     nlohmann::json unavailable = nlohmann::json::array();
     int missingMedia = 0;
     if (snapshot.contains("versions") && snapshot["versions"].is_array()) {
@@ -868,7 +884,7 @@ nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, 
         for (const auto& u : snapshot["unavailable"]) unavailable.push_back(u);
     }
     CanvasImportResult stats;
-    const int imported = importCanvas(snapshot, refreshCurrent, liveMedia,&stats);
+    const int imported = importCanvas(snapshot, refreshCurrent, liveMedia, &stats, boundProjectMedia);
     nlohmann::json out = {{"ok", true}, {"imported", imported}, {"unavailable", unavailable}, {"missingMedia", missingMedia},
         {"added",stats.added},{"unchanged",stats.unchanged},{"availabilityChanges",stats.availabilityChanges},{"issues",stats.issues},
         {"acceptedVersionIds", stats.acceptedVersionIds}};
