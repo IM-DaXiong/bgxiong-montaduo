@@ -13,9 +13,9 @@ bgxiong-manduo 是面向剪辑师与 AI 智能体的独立非线性剪辑台。�
 
 ## 启动工作台
 
-在本仓根目录或开发包目录双击 `bgxiong-manduo-启动.cmd`。若开发包还不完整，启动文件会自动打包；若缺少 Visual C++ 运行库，会自动弹出官方安装程序（可能出现用户账户控制提示），安装成功后自动打开工作台。请不要直接运行构建目录里的 `manduo-app.exe`（缺少随包 DLL）。
+在本仓根目录或开发包目录双击「bgxiong-manduo-启动.cmd」。开发版从同级交付目录 `../bgxiong-00-release/dev-bgxiong-manduo/current.txt` 读取批次，核验应用、CLI、MCP 及运行依赖。缺失或不完整时，先在已配置好 Qt 与 MLT 的开发机上执行 `scripts/publish-dev.ps1`。使用 `--probe` 可只核对路径、源码提交和程序摘要。
 
-开发包位置：`../bgxiong-00-release/dev-bgxiong-manduo/`
+Manduo 使用独立工程文件 `project.manduo`，请为新工程选择新目录。首次从比格熊画布打开时确认同步，再次打开会复用未变素材。保存过的工程以已保存的编辑为准。
 
 ## 运行交互样机
 
@@ -23,19 +23,11 @@ bgxiong-manduo 是面向剪辑师与 AI 智能体的独立非线性剪辑台。�
 
 ## 本机 MCP 接入
 
-Windows 已提供独立的 C++ stdio 接入组件。开发归集目录 `../bgxiong-00-release/dev-bgxiong-manduo/mcp/` 内双击「复制给智能体.cmd」，再将剪贴板内容交给智能体即可。原型顶部的同名按钮使用相同指引。比格熊 Creator 的复制入口也能指向该目录的本机登记说明。目录位置和授权范围详见[连接指南](src/agent/接入说明.md)。
+Windows 开发版发布和安装版安装时，会先探测当前批次的工具，再将接入说明和 `mcp.json` 登记到 `%LOCALAPPDATA%\BGXiong\Manduo\mcp-connect`。在剪辑台使用「复制给智能体」，或按[接入说明](src/agent/接入说明.md)读取本机登记。连接后执行 `python tests/acceptance/mcp_connection.py` 核验服务身份、工具清单和说明资源。
 
-从仓库根重建及登记（PowerShell，CMake 和 MSVC x64）：
+## 安装与分发
 
-```powershell
-cmake -S . -B build/mcp -A x64
-cmake --build build/mcp --config Release
-cmake --install build/mcp --config Release --prefix ../bgxiong-00-release/dev-bgxiong-manduo/mcp
-& ../bgxiong-00-release/dev-bgxiong-manduo/mcp/register-mcp.ps1
-python tests/acceptance/mcp_connection.py
-```
-
-当前 MCP 开放只读连接状态与接入说明；原生剪辑窗口、工程编辑工具、成片编码与客户端业务回写按分阶段计划交付。
+新产品使用 `%LOCALAPPDATA%\Programs\BGXiong\Manduo`，旧工具和历史工程独立保留。开发人员在修改 [分发配置](contracts/manduo-distribution.json) 后运行 `python scripts/sync-distribution.py` 生成主程序和发布器副本，跨仓交付前执行 `python scripts/sync-distribution.py --check`。构建与验签流程见[更名与安装计划](docs/dev/plans/20261226-PLAN-Manduo更名与新工具安装.md)。
 
 ## 关于比格熊
 
