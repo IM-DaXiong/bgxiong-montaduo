@@ -304,6 +304,34 @@ def main():
             }
             snapshot["metadataDigest"] = compute_metadata_digest(snapshot)
 
+            # Frozen project media is a partial, non-refreshing import. It
+            # must never read a stale external hint or enable live refresh.
+            bound = json.loads(json.dumps(snapshot))
+            isolated = base / "bound"
+            agent = McpClient(mcp_exe)
+            try:
+                assert agent.call("manduo_create_project", {"path": str(isolated), "projectId": bound["projectId"], "name": "整集"})["ok"]
+                (isolated / "media").mkdir(exist_ok=True)
+                for i, row in enumerate(bound["versions"]):
+                    rel = f"media/{i}.mp4"
+                    (isolated / rel).write_bytes(pathlib.Path(row["mediaPath"]).read_bytes())
+                    row.update(relativeMediaPath=rel, mediaPath=str(base / "offline.mp4"))
+                upload = dict(snapshot=bound, bindProjectMedia=True, contextSchemaVersion=1)
+                assert not agent.call("manduo_import_canvas", dict(upload, refreshCurrent=True))["ok"]
+                version = bound.pop("schemaVersion")
+                assert not agent.call("manduo_import_canvas", upload)["ok"]
+                bound["schemaVersion"] = version
+                first = bound["versions"][0]
+                for bad in ("../outside.mp4", str(isolated / "media/0.mp4"), "media/missing.mp4"):
+                    first["relativeMediaPath"] = bad
+                    assert not agent.call("manduo_import_canvas", upload)["ok"]
+                first["relativeMediaPath"] = "media/0.mp4"
+                ok = agent.call("manduo_import_canvas", upload)
+                assert ok["ok"] and ok["boundProjectMedia"] and ok["imported"] == len(bound["versions"]), ok
+                print("PASS partial project binding and scoped media")
+            finally:
+                agent.close()
+
             # Reject unsupported contextSchemaVersion
             bad_ver = mcp.call("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 99})
             assert bad_ver["ok"] is False and bad_ver["code"] == "unsupported_context_schema_version"
