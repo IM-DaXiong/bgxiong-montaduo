@@ -1,0 +1,171 @@
+"""Run with the CLI/MCP build directory and optionally a separate MLT runtime directory."""
+from pathlib import Path
+import os,sys,time,json,subprocess,tempfile,hashlib,sqlite3,wave,array,uuid
+
+
+def main(build, runtime):
+    from test_agent_review import McpClient
+    env=os.environ.copy()
+    root=Path(tempfile.mkdtemp(prefix='sfx-acceptance-')).resolve()
+    print('root',root,flush=True)
+    env['LOCALAPPDATA']=str(root)
+    env['PATH']=str(runtime)+os.pathsep+env['PATH']
+    env['MLT_PREFIX']=str(runtime)
+    reg=root/'BGXiong/sound-orders'
+    reg.mkdir(parents=True)
+    def sha(b):return hashlib.sha256(b).hexdigest()
+    def dump(p,obj):p.write_text(json.dumps(obj,separators=(',',':')),encoding='utf8')
+    def cli(*args,data=None):
+     p=subprocess.run([str(build/'manduo-cli.exe'),*map(str,args)],input=json.dumps(data),capture_output=True,text=True,encoding='utf-8',timeout=20,env=env)
+     if not p.stdout:raise RuntimeError((p.returncode,p.stderr[:500]))
+     return json.loads(p.stdout)
+    def ticket(folder,grant,run=''):
+     grantpath=folder.parent/(folder.name+'.grant')
+     dump(grantpath,grant)
+     m=dict(grant=grantpath.as_posix(),actor=grant['actor'],account=grant['account'],project=grant['project'],task=grant['task'],nonce=uuid.uuid4().hex,orderRef='fixture-order',sha256=h,bytes=len(audio),runId=run)
+     data=json.dumps(m).encode()
+     ref='asset_'+sha(data)
+     (reg/(ref+'.json')).write_bytes(data)
+     return ref
+    wav=root/'impulse.wav'
+    with wave.open(str(wav),'wb') as w:
+     w.setparams((2,2,48000,0,'NONE',''))
+     samples=array.array('h',[0])*144000
+     for i in range(9600,9695):samples[i*2]=samples[i*2+1]=20000
+     w.writeframes(samples.tobytes())
+    audio=wav.read_bytes();h=sha(audio)
+    for n,d in [(24,1),(25,1),(30000,1001)]:
+     folder=root/f'project-{n}'
+     assert cli('create',folder,'pid','test',n,d,320,180)['ok']
+     (folder/'.sfx-staging').mkdir()
+     src=folder/'.sfx-staging'/(h+'.wav')
+     src.write_bytes(audio)
+     grant=dict(account='fixture',actor='actor',stopped=False,expiresAt=int(time.time()*1000+600000),task={'taskRef':'task','projectRef':'scope'},project={'projectId':'pid','sequenceId':'seq-1','projectRef':'scope','root':str(folder),'revision':0})
+     ref=ticket(folder,grant)
+     args=dict(mode='preview',projectId='pid',projectRef='scope',sequenceId='seq-1',requestId='door',assetRef=ref,cueFrame=120,expectedRevision=0,sourceAnchorMs=200,sourceInMs=0,sourceOutMs=1200,gainDb=-6,fadeOutFrames=2)
+     def attach(**kw):return cli('attach-sfx',folder,'-',data={**args,**kw})
+     result=attach()
+     print('preview',n,result,flush=True)
+     assert result['ok']
+     if n==24:
+      assert (result['begin'],result['sourceInSample'])==(116,1600)
+      locked=attach(lockSourceIn=True)
+      assert locked['begin']==115 and abs(locked['anchorErrorFrames']+.2)<.001,locked
+     assert not attach(cueFrame=2.9)['ok']
+     assert not attach(sourceAnchorSample=9600)['ok']
+     assert not attach(sourceInMs=199,sourceOutMs=201)['ok']
+     if n==24:
+      db=sqlite3.connect(folder/'project.manduo')
+      db.executescript("CREATE TRIGGER fault BEFORE INSERT ON revision BEGIN SELECT RAISE(ABORT, 'rollback'); END;")
+      assert not attach(mode='commit',previewRef=result['previewRef'])['ok']
+      assert not list((folder/'media').glob('sfx-a-*'))
+      assert db.execute('SELECT MAX(revision) FROM revision').fetchone()[0]==0
+      db.executescript("DROP TRIGGER fault;")
+      db.close()
+      print("failed transaction left no media or revision")
+     assert not attach(assetRef='preview_fake')['ok']
+     assert not attach(sourceOutMs=10)['ok']
+     assert not attach(trackId='A1')['ok']
+     assert attach(cueFrame=0)['begin']==0
+     c=McpClient(build/'manduo-mcp.exe',env)
+     try:
+      assert c.call('manduo_open_project',{'path':str(folder)})['ok']
+      check=c.call('manduo_attach_sfx',args)
+      assert check['previewRef']==result['previewRef'],check
+      commit=dict(args,mode='commit',previewRef=result['previewRef'])
+      r=c.call('manduo_attach_sfx',commit)
+      print('commit',r,flush=True)
+      assert r['ok'] and r['revision']==1
+      assert attach(**commit)['reused']
+      assert not attach(**dict(commit,cueFrame=119))['ok']
+      rev=c.call('manduo_review_program_range',dict(sequenceId='seq-1',beginFrame=0,endFrame=r['end']))
+      print('review',str(rev)[:310],flush=True)
+      assert rev['ok']
+      clip=Path(rev['artifacts'][0]['path'])
+      b=subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(clip),'-vn','-ac','1','-ar','48000','-f','s16le','-'],timeout=22)
+      a=array.array('h',b);peak=max(map(abs,a))
+      assert peak>500
+      hit=next(i for i,v in enumerate(a) if abs(v)>peak*.4)
+      err=hit*n/(48000*d)-120
+      print('peak',peak,'sample',hit,'error_frames',err,flush=True)
+      assert abs(err)<=1
+      nxt=dict(args,requestId='second',expectedRevision=1)
+      p=c.call('manduo_attach_sfx',nxt)
+      assert p['trackId']=='A_sfx_2',p
+      rr=c.call('manduo_attach_sfx',dict(nxt,mode='commit',previewRef=p['previewRef']))
+      assert rr['revision']==2,rr
+      stopped=dict(args,expectedRevision=2,requestId='third')
+      pp=c.call('manduo_attach_sfx',stopped)
+      grant['stopped']=True;dump(folder.parent/(folder.name+'.grant'),grant)
+      assert not c.call('manduo_attach_sfx',dict(stopped,mode='commit',previewRef=pp['previewRef']))['ok']
+      if n==24:
+       grant['stopped']=False;dump(folder.parent/(folder.name+'.grant'),grant)
+       assert not attach(expectedRevision=1,requestId='stale')['ok']
+       swap=dict(stopped,requestId='replace',trackId=r['trackId'],replaceClipId=r['clipId'],cueFrame=100)
+       sp=c.call('manduo_attach_sfx',swap)
+       assert sp['ok'],sp
+       x=c.call('manduo_attach_sfx',dict(swap,mode='commit',previewRef=sp['previewRef']))
+       assert x['ok'] and x['revision']==3,x
+       undo=c.call('manduo_undo',dict(undoToken=x['undoToken'],requestId='undo-replace'))
+       assert undo['ok'],undo
+       print('replace undo passed')
+     finally:c.close()
+    print('PASS',flush=True)
+
+
+
+    folder=root/'managed'
+    assert cli('create',folder,'pid','test',24,1,320,180)['ok']
+    (folder/'.sfx-staging').mkdir()
+    src=folder/'.sfx-staging'/(h+'.wav')
+    src.write_bytes(audio)
+    grant=dict(account='fixture',actor='actor',stopped=False,expiresAt=int(time.time()*1000+600000),task={'taskRef':'task','projectRef':'scope'},project={'projectId':'pid','sequenceId':'seq-1','projectRef':'scope','root':str(folder),'revision':0})
+    ref=ticket(folder,grant)
+    args=dict(mode='preview',projectId='pid',projectRef='scope',sequenceId='seq-1',requestId='door',assetRef=ref,cueFrame=120,expectedRevision=0,sourceAnchorMs=200,sourceInMs=0,sourceOutMs=1200,gainDb=-6,fadeOutFrames=2)
+    c=McpClient(build/'manduo-mcp.exe',env)
+    def attach(**kw):return cli('attach-sfx',folder,'-',data={**args,**kw})
+    try:
+     assert c.call('manduo_open_project',{'path':str(folder)})['ok']
+     begin=c.call('manduo_run_start',dict(sequenceId='seq-1',skillId='test-sfx',skillVersion='1',skillDigest='7'*64))
+     run=begin['run']['runId']
+     assert not attach()['ok']
+     scoped=ticket(folder,grant,run)
+     managed=dict(args,assetRef=scoped,runId=run)
+     assert not attach(**managed)['ok']
+     p=c.call('manduo_attach_sfx',managed)
+     print('managed preview',str(p)[:125],flush=True)
+     assert p['ok']
+     r=c.call('manduo_attach_sfx',dict(managed,mode='commit',previewRef=p['previewRef']))
+     assert r['ok'],r
+     nxt=dict(managed,requestId='nxt',expectedRevision=1)
+     pre=c.call('manduo_attach_sfx',nxt)
+     assert pre['ok'],pre
+     assert c.call('manduo_run_stop',dict(runId=run))['ok']
+     stopped=c.call('manduo_attach_sfx',dict(nxt,mode='commit',previewRef=pre['previewRef']))
+     assert not stopped['ok'],stopped
+     print('bound accepted, unbound refused, stop refused',flush=True)
+    finally:c.close()
+    copy=root/'saved'
+    result=cli('save-as',folder,copy)
+    assert result['ok'],result
+    assert not cli('attach-sfx',copy,'-',data=dict(args,expectedRevision=1))['ok']
+    assert sha((copy/'media'/('sfx-a-'+h+'.wav')).read_bytes())==h
+    c=McpClient(build/'manduo-mcp.exe',env)
+    try:
+     assert c.call('manduo_open_project',{'path':str(copy)})['ok']
+     export=c.call('manduo_export_job',dict(sequenceId='seq-1',outputPath=str(root/'copy.mp4'),hwAccel='off'))
+     print('save-as offline export',str(export)[:228],flush=True)
+     assert export['ok'],export
+     buf=subprocess.check_output(['ffmpeg','-loglevel','error','-i',str(root/'copy.mp4'),'-vn','-ac','1','-ar','48000','-f','s16le','-'],timeout=22)
+     pcm=array.array('h',buf)
+     assert max(map(abs,pcm))>500
+     hit=next(i for i,x in enumerate(pcm) if abs(x)>4000)
+     assert abs(hit/2000-120)<=1,hit
+     print('offline hit',hit,flush=True)
+    finally:c.close()
+    print('MANAGED PASS',flush=True)
+
+
+if __name__ == "__main__":
+    build = Path(sys.argv[1]).resolve()
+    main(build, Path(sys.argv[2]).resolve() if len(sys.argv)>2 else build)

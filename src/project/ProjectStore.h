@@ -3,6 +3,7 @@
 #include "Sqlite.h"
 #include "domain/CommandApply.h"
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -171,6 +172,14 @@ std::string canonicalJsonString(const nlohmann::json& value);
 std::string computeMetadataDigest(const nlohmann::json& snapshot);
 std::string utf8PreviewCodePoints(const std::string& input, size_t maxCodePoints);
 
+// Constructed only by the verified audio bridge. Never deserialize this from a batch.
+struct SoundInsertion {
+    AssetVersionRecord asset;
+    std::string proof;
+    std::function<void(sqlite3*)> stage;
+    std::function<void()> checkBeforeCommit;
+    std::function<void()> discardNewMedia;
+};
 class ProjectStore {
 public:
     static ProjectStore create(const std::filesystem::path& directory, const std::string& projectId,
@@ -197,7 +206,9 @@ public:
     // Preview does not write. Commit applies in a short transaction, increments revision once,
     // and records an idempotent receipt keyed by requestId.
     PreviewResult preview(const EditBatch& batch) const;
+    PreviewResult preview(const EditBatch& batch, const SoundInsertion* sound) const;
     CommitResult commit(const EditBatch& batch);
+    CommitResult commit(const EditBatch& batch, const SoundInsertion* sound);
     CommitResult undo(const Id& undoToken, const Id& requestId);
     CommitResult redo(const Id& undoToken, const Id& requestId);
     // Asset alias change participates in the same undo/redo stack as timeline edits.
@@ -258,7 +269,7 @@ public:
 
 private:
     ProjectStore() = default;
-    std::optional<OperationError> validateEdits(const Sequence&,const Sequence&) const;
+    std::optional<OperationError> validateEdits(const Sequence&,const Sequence&, const SoundInsertion* sound = nullptr) const;
     void persistSequence(sqlite3* db, const Sequence& seq);
     Sequence readSequence(sqlite3* db, const Id& sequenceId) const;
     static void stageUndo(HistoryStack& pending, int64_t revisionBefore, const Sequence& before, const Id& requestId,
