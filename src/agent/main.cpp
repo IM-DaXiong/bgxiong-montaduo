@@ -451,6 +451,7 @@ Json handle(const Json& request, ServerState& state) {
              {"properties",
               {{"sequenceId", {{"type", "string"}}},
                {"summaryOnly", {{"type", "boolean"}}},
+               {"sfxAlignment", Json::parse(R"({"type":"object","description":"Suggest non-ripple preview_edit operations for a heard impact on an existing SFX clip.","properties":{"clipId":{"type":"string"},"cueFrame":{"type":"integer"},"sourceAnchorSample":{"type":"integer"}},"required":["clipId","cueFrame","sourceAnchorSample"],"additionalProperties":false})")},
                {"trackIds", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
              {"additionalProperties", false}},
             true);
@@ -701,6 +702,10 @@ Json handle(const Json& request, ServerState& state) {
     },
     "sourceAnchorMs": {
       "type": "integer"
+    },
+    "alignImpact": {
+      "type": "boolean",
+      "description": "Center nearby strong peaks of one heard impact with sample precision. Requires a source anchor."
     },
     "sourceAnchorSample": {
       "type": "integer"
@@ -1382,7 +1387,9 @@ Json handle(const Json& request, ServerState& state) {
                     keep(seq.videoTracks);
                     keep(seq.audioTracks);
                 }
-                if (!summaryOnly) {
+                if (arguments.contains("sfxAlignment")) {
+                    result = okCall(manduo::application::sfxAlignment(store,seq,arguments.at("sfxAlignment")));
+                } else if (!summaryOnly) {
                     result = okCall({{"ok", true}, {"sequence", manduo::toJson(seq)}, {"sfxReviewRequired",review}});
                 } else {
                     int64_t endFrame = 0;

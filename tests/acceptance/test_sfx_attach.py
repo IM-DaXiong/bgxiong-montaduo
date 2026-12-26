@@ -190,6 +190,52 @@ def main(build, runtime):
      print('offline hit',hit,flush=True)
     finally:c.close()
     print('MANAGED PASS',flush=True)
+    # Two equally strong peaks spanning 72 ms. The middle is quieter but
+    # continuous. A later pair separated by silence is a different event.
+    with wave.open(str(wav),'wb') as w:
+     w.setparams((2,2,48000,0,'NONE',''))
+     samples=array.array('h',[0])*144000
+     for i in range(9600,13057):
+      samples[i*2]=samples[i*2+1]=3000 if i%40<20 else -3000
+     for i in [9600,13056,30000,33000]:
+      samples[i*2]=samples[i*2+1]=22000
+     w.writeframes(samples.tobytes())
+    audio=wav.read_bytes();h=sha(audio)
+    for n,d in [(24,1),(25,1),(30000,1001)]:
+     folder=root/f'impact-{n}'
+     assert cli('create',folder,'pid','test',n,d,320,180)['ok']
+     (folder/'.sfx-staging').mkdir()
+     (folder/'.sfx-staging'/(h+'.wav')).write_bytes(audio)
+     grant.update(stopped=False,project=dict(grant['project'],root=str(folder)))
+     args=dict(mode='preview',projectId='pid',projectRef='scope',sequenceId='seq-1',requestId='metal',assetRef=ticket(folder,grant),cueFrame=12,expectedRevision=0,sourceAnchorSample=9600,alignImpact=True)
+     assert attach(sourceAnchorSample=30000)['error']['code']=='ambiguous_impact'
+     assert attach(sourceAnchorSample=60000)['error']['code']=='impact_unconfirmed'
+     a=attach()
+     if n==30000:
+      assert a['error']['code']=='ambiguous_impact',a
+      continue
+     assert a['impact']['centerSample']==11328 and a['impact']['maxErrorFrames']<1,a
+     assert attach(sourceAnchorSample=13056)['sourceInSample']==a['sourceInSample']
+     assert not attach(mode='commit',previewRef=a['previewRef'],alignImpact=False)['ok']
+     r=attach(mode='commit',previewRef=a['previewRef'])
+     assert r['ok'] and r['impact']==a['impact']
+     assert attach(mode='commit',previewRef=a['previewRef'])['reused']
+     c=McpClient(build/'manduo-mcp.exe',env)
+     try:
+      assert c.call('manduo_open_project',{'path':str(folder)})['ok']
+      query=dict(clipId=r['clipId'],cueFrame=12,sourceAnchorSample=13056)
+      align=lambda **kw:c.call('manduo_dump_sequence',dict(sequenceId='seq-1',sfxAlignment=dict(query,**kw)))
+      suggestion=align()
+      assert suggestion['expectedRevision']==1 and suggestion['impact']['centerSample']==11328,suggestion
+      assert not align(clipId='unknown')['ok']
+      assert not align(cueFrame=0)['ok']
+      assert not align(sourceAnchorSample=-1)['ok']
+      assert c.call('manduo_dump_sequence',{})['sequence']['revision']==1
+      media=folder/'media'/('sfx-a-'+h+'.wav')
+      media.write_bytes(audio[:-1])
+      assert not align()['ok']
+     finally:c.close()
+    print('IMPACT PASS',flush=True)
 
 
 if __name__ == "__main__":

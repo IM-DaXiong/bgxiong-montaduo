@@ -41,7 +41,7 @@ bool live(const J& m) {
            grant.at("stopped")==false && grant.at("expiresAt").get<int64_t>()>nowMs();
 }
 // The host hands over a normalized 48 kHz stereo WAV. Probe the RIFF chunks, not the filename.
-int64_t samples(const fs::path& file) {
+int64_t samples(const fs::path& file,std::streamoff* offset=nullptr) {
     std::ifstream in(file,std::ios::binary);
     auto word=[&]()->uint32_t{
         unsigned char b[4]{};
@@ -56,10 +56,66 @@ int64_t samples(const fs::path& file) {
         auto next=uint64_t(in.tellg())+n;
         if(next>size)return 0;
         if(id==0x20746d66 && n>=16)fmt=word()==0x20001 && word()==48000 && word()==192000 && word()==0x100004;
-        if(id==0x61746164)return fmt && n%4==0?n/4:0;
+        if(id==0x61746164){
+            if(offset)*offset=in.tellg();
+            return fmt && n%4==0?n/4:0;
+        }
         in.seekg(static_cast<std::streamoff>(next+(n%2)));
     }
     return 0;
+}
+// Only a heard, localized impact is eligible. Work on the normalized stereo
+// source, using the mono fold-down also used to verify the exported mix.
+J measureImpact(const fs::path& file,int64_t in,int64_t out,int64_t seed) {
+    std::streamoff offset{};
+    if(seed<in || seed>=out || in<0 || out>samples(file,&offset))return fail("anchor_outside");
+    const auto start=std::max(in,seed-4800), end=std::min(out,seed+4801);
+    std::ifstream stream(file,std::ios::binary);
+    stream.seekg(offset+start*4);
+    std::vector<unsigned char> data((end-start)*4);
+    if(!stream.read(reinterpret_cast<char*>(data.data()),data.size()))return fail("invalid_audio");
+    auto pcm=[&](size_t i){
+        const int v=data[i]+256*data[i+1];
+        return v<32768?v:v-65536;
+    };
+    std::vector<int> amplitude(end-start);
+    int peak=0,local=0;
+    for(auto i=start;i<end;++i){
+        const size_t p=(i-start)*4;
+        const int v=std::abs(pcm(p)+pcm(p+2));
+        amplitude[i-start]=v;
+        peak=std::max(peak,v);
+        if(std::abs(i-seed)<=480)local=std::max(local,v);
+    }
+    if(peak<64 || local*2<peak)return fail("impact_unconfirmed");
+    int64_t first=end,last=start;
+    for(auto i=start;i<end;++i)if(amplitude[i-start]*10>=peak*9){
+        first=std::min(first,i);
+        last=i;
+    }
+    // Do not bridge separate events across a quiet interval.
+    int quiet=0;
+    for(auto i=std::min(first,seed);i<=std::max(last,seed);++i){
+        quiet=amplitude[i-start]*20<peak?quiet+1:0;
+        if(quiet>=576)return fail("ambiguous_impact");
+    }
+    return {{"ok",true},{"seedSample",seed},{"firstSample",first},{"lastSample",last},
+            {"centerSample",first+(last-first)/2}};
+}
+
+bool coversImpact(J& impact,int64_t in,int64_t out,int64_t offset,int64_t n,int64_t den){
+    const auto first=impact.at("firstSample").get<int64_t>(),last=impact.at("lastSample").get<int64_t>();
+    const auto worst=std::max(std::abs((first-in)*n-offset*den),std::abs((last-in)*n-offset*den));
+    impact["maxErrorFrames"]=double(worst)/double(den);
+    return first>=in && last<out && worst<den;
+}
+
+// A constant 1x map selects the existing sub-frame PCM reader. Plain MLT
+// playlist cuts round source-in to a whole frame. Never ripple adjacent clips.
+J sampleReader(const std::string& id){
+    J key={{"source",0.0},{"speed",1.0},{"preset","linear"},{"lastPreset","linear"}};
+    return {{"op","setSpeedCurve"},{"clipId",id},{"durationMode","keep"},
+            {"speed",{{"durationMode","keep"},{"preservePitch",false},{"keys",J::array({key})}}}};
 }
 bool hasTable(sqlite3* db) {
     auto s=prepare(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='sfx_placement'");
@@ -141,6 +197,13 @@ J place(Session& session,const J& args){
     const auto ms=args.value("sourceAnchorMs",int64_t{0});
     if(ms<0 || ms>600000)return fail("source_range");
     auto anchor=args.value("sourceAnchorSample",ms*48);
+    J impact;
+    if(args.value("alignImpact",false)){
+        if(!anchored)return fail("impact_anchor_required");
+        impact=measureImpact(src,in,out,anchor);
+        if(!impact.at("ok").get<bool>())return impact;
+        anchor=impact.at("centerSample").get<int64_t>();
+    }
     auto begin=cue;
     if(anchored){
         if(anchor<in || anchor>=out)return fail("anchor_outside");
@@ -164,6 +227,7 @@ J place(Session& session,const J& args){
     if(frames<1)return fail("short_audio");
     out=in+(frames*den+n/2)/n;
     if(anchored && anchor>=out)return fail("anchor_outside");
+    if(!impact.is_null() && !coversImpact(impact,in,out,cue-begin,n,den))return fail("ambiguous_impact");
     auto track=args.value("trackId","A_sfx");
     const auto replace=args.value("replaceClipId","");
     if(!safe(track) || track.rfind("A_sfx",0)!=0)return fail("invalid_track");
@@ -196,12 +260,14 @@ J place(Session& session,const J& args){
     ops.push_back({{"op","insertClip"},{"trackId",track},{"clipId",clip},{"assetVersionId",asset},
         {"timeline",{{"begin",begin},{"end",begin+frames}}},{"sourceStart",{{"pts",in},{"timeBase",tb}}},{"sourceEnd",{{"pts",out},{"timeBase",tb}}}});
     ops.push_back({{"op","setAudioParams"},{"clipId",clip},{"audio",{{"gainDb",gain},{"fadeInFrames",fadeIn},{"fadeOutFrames",fadeOut},{"muted",false}}}});
+    if(!impact.is_null())ops.push_back(sampleReader(clip));
     J raw={{"projectId",store.projectId()},{"sequenceId",seqId},{"requestId",rid},{"expectedRevision",seq.revision},{"operations",ops}};
     if(!run.empty())raw["runId"]=run;
     const auto batch=batchFromJson(raw);
     J details={{"ok",true},{"previewRef",preview},{"assetVersionId",asset},{"clipId",clip},{"trackId",track},
         {"begin",begin},{"end",begin+frames},{"sourceInSample",in},{"sourceOutSample",out},{"gainDb",gain},
         {"anchorErrorFrames",anchored?J(double(begin-cue)+double((anchor-in)*n)/double(den)):J(nullptr)}};
+    if(!impact.is_null())details["impact"]=impact;
     details["shotDigest"]=shotDigest(seq,begin,begin+frames);
     SoundInsertion plan;
     plan.proof=proof;
@@ -246,6 +312,43 @@ J place(Session& session,const J& args){
     details["receiptId"]=result.receiptId;details["revision"]=result.newRevision;details["undoToken"]=result.undoToken;
     return details;
 }
+}
+J sfxAlignment(ProjectStore& store,const Sequence& seq,const J& args){
+    try{
+        const auto id=args.at("clipId").get<std::string>();
+        if(!args.at("sourceAnchorSample").is_number_integer() || !args.at("cueFrame").is_number_integer())
+            return fail("invalid_alignment");
+        const auto seed=args.at("sourceAnchorSample").get<int64_t>(),cue=args.at("cueFrame").get<int64_t>();
+        const auto* clip=findClip(seq,id);
+        if(!clip || !registered(store.raw(),seq.sequenceId,clip->trackId,id,clip->assetVersionId) ||
+           !std::regex_match(clip->assetVersionId,std::regex("sfx-a-[a-f0-9]{64}")))return fail("unknown_sfx");
+        const auto* track=findTrack(seq,clip->trackId);
+        if(!track || track->locked || track->kind!=TrackKind::Audio || clip->linkGroupId ||
+           clip->sourceStart.timeBase!=Rational{1,48000} || clip->sourceEnd.timeBase!=Rational{1,48000} ||
+           cue<clip->timeline.begin || cue>=clip->timeline.end)return fail("alignment_scope");
+        if(clip->speed && (clip->speed->keys.size()!=1 || clip->speed->preservePitch ||
+           clip->speed->keys.front().speed!=1 || clip->speed->keys.front().holdFrames!=0))
+            return fail("custom_speed");
+        const auto file=fs::canonical(store.root())/"media"/(clip->assetVersionId+".wav");
+        if(!fs::is_regular_file(file) || fs::canonical(file)!=file || fs::file_size(file)>240000000 ||
+           sha256File(file)!=clip->assetVersionId.substr(6))return fail("media_changed");
+        const auto in=clip->sourceStart.pts,out=clip->sourceEnd.pts;
+        auto impact=measureImpact(file,in,out,seed);
+        if(!impact.at("ok").get<bool>())return impact;
+        const auto center=impact.at("centerSample").get<int64_t>();
+        const int64_t n=seq.frameRate.num,den=seq.frameRate.den*48000LL;
+        if(n<=0 || den<=0)return fail("invalid_rate");
+        const auto lead=std::min((center-in)*n/den,cue-clip->timeline.begin);
+        const auto begin=cue-lead,start=center-(lead*den+n/2)/n;
+        const auto frames=std::min((out-start)*n/den,clip->timeline.end-begin);
+        const auto end=start+(frames*den+n/2)/n;
+        if(frames<1 || clip->audio.fadeInFrames+clip->audio.fadeOutFrames>frames ||
+           !coversImpact(impact,start,end,lead,n,den))return fail("ambiguous_impact");
+        J trim={{"op","trimClip"},{"clipId",id},{"newTimeline",{{"begin",begin},{"end",begin+frames}}},
+                {"newSourceStart",toJson(SourceTime{start,{1,48000}})},{"newSourceEnd",toJson(SourceTime{end,{1,48000}})}};
+        return {{"ok",true},{"impact",impact},{"expectedRevision",seq.revision},
+                {"operations",J::array({trim,sampleReader(id)})}};
+    }catch(const std::exception&){return fail("invalid_alignment");}
 }
 J pendingSfxReviews(ProjectStore& store,const Sequence& seq){
     J ranges=J::array();
