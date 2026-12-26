@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as folder:
     project=moved
     media.rename(root/"offline.mp4")
     manifest=json.loads((moved/"manifest.json").read_bytes())
-    db=moved/"project.montaduo"
+    db=moved/"project.manduo"
     assert manifest["projectSha256"]==hashlib.sha256(db.read_bytes()).hexdigest()
     assert len(manifest["media"])==2
     with sqlite3.connect(db) as conn:
@@ -65,5 +65,5 @@ with tempfile.TemporaryDirectory() as folder:
         if bad=="changed":
             media.write_bytes(b"changed")
         result=subprocess.run([cli,"package",original,root/bad],capture_output=True)
-        assert result.returncode and not (root/bad).exists() and not list(root.glob(".montaduo-packing-*")), result
+        assert result.returncode and not (root/bad).exists() and not list(root.glob(".manduo-packing-*")), result
     print("PASS portable project, dedup, relocation, render, repackage, missing and changed")

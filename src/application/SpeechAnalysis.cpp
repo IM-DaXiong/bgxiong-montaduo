@@ -15,7 +15,7 @@
 #include <windows.h>
 #endif
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 double parseSrtTimestamp(const std::string& ts) {
@@ -247,7 +247,7 @@ RpcResult runAny2TextRpc(const std::string& command,
     };
 
     auto init = rpc("initialize", {{"protocolVersion", "2025-11-25"}, {"capabilities", nlohmann::json::object()},
-                                   {"clientInfo", {{"name", "MontaDuo"}, {"version", "1"}}}});
+                                   {"clientInfo", {{"name", "Manduo"}, {"version", "1"}}}});
     if (!init.contains("capabilities")) {
         bool term = shutdown(true);
         return {false, false, term, "asr_protocol_error", "ASR service did not return capabilities"};
@@ -314,7 +314,7 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     }
     std::string resolvedCommand = opts.asrCommand;
     if (resolvedCommand.empty()) {
-        if (const char* envCmd = std::getenv("MONTADUO_ANY2TEXT"); envCmd && *envCmd) {
+        if (const char* envCmd = std::getenv("MANDUO_ANY2TEXT"); envCmd && *envCmd) {
             resolvedCommand = envCmd;
         }
     }
@@ -489,4 +489,4 @@ nlohmann::json reviseSpeechSegment(project::ProjectStore& store,
     return {{"ok", true}, {"analysisId", analysisId}, {"segment", seg}, {"transcript", fullText}};
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

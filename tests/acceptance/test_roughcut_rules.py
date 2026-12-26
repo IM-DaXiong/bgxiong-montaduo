@@ -11,25 +11,25 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILL_SRC = Path(os.environ.get(
-    "MONTADUO_ROUGH CUT_SKILL",
+    "MANDUO_ROUGH CUT_SKILL",
     r"L:\00Dev\bgxiong-content-skills-wt-visual-roughcut\skills\story-trailer-roughcut",
 ).replace("ROUGH CUT", "ROUGHCUT"))
 # fix env key without space
 SKILL_SRC = Path(os.environ.get(
-    "MONTADUO_ROUGHCUT_SKILL",
+    "MANDUO_ROUGHCUT_SKILL",
     r"L:\00Dev\bgxiong-content-skills-wt-visual-roughcut\skills\story-trailer-roughcut",
 ))
-CLI = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "build" / "windows-msvc-x64-release" / "montaduo-cli.exe")
+CLI = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "build" / "windows-msvc-x64-release" / "manduo-cli.exe")
 
 
 def main():
     # Prefer in-process via a tiny helper binary if present; else exercise through a python ctypes-less
-    # subprocess that uses montaduo-mcp capabilities only as smoke, and a dedicated driver script.
-    # Here we compile-time linked rules are validated by montaduo-domain-test style executable if added.
+    # subprocess that uses manduo-mcp capabilities only as smoke, and a dedicated driver script.
+    # Here we compile-time linked rules are validated by manduo-domain-test style executable if added.
     # Fallback: spawn PowerShell? Instead call a small JSON driver embedded in cli if command exists.
     #
     # Use acceptance helper executable path passed as argv2 optional; default invoke python bridge
-    # through `montaduo-cli` is not available. Directly load via a one-off C++ is overkill.
+    # through `manduo-cli` is not available. Directly load via a one-off C++ is overkill.
     #
     # Practical gate: ensure skill files exist and SQL/defaults parse; run ranking using sqlite3 module.
     assert (SKILL_SRC / "SKILL.md").is_file(), SKILL_SRC

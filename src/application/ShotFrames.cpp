@@ -17,13 +17,13 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
 #include <QImage>
 #include <QString>
 #include <QTransform>
 #endif
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 inline uint8_t clampU8(int v) {
@@ -119,7 +119,7 @@ std::map<int64_t, DecodedRgb> decodeFramesByIndex(const std::filesystem::path& m
     std::map<int64_t, DecodedRgb> result;
     if (wantedFrames.empty()) return result;
 
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
     const auto extLower = QString::fromStdString(media.extension().string()).toLower();
     if (extLower == ".png" || extLower == ".jpg" || extLower == ".jpeg" || extLower == ".webp") {
         QImage img(QString::fromStdString(pathToUtf8(media)));
@@ -335,7 +335,7 @@ bool writeImageAtomic(const std::filesystem::path& dest, const std::vector<uint8
                       int rotation, const std::string& format, int& outW, int& outH) {
     outW = w;
     outH = h;
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
     QImage img(rgb.data(), w, h, w * 3, QImage::Format_RGB888);
     QImage copy = img.copy();
     if (rotation == 90 || rotation == 180 || rotation == 270) {
@@ -627,4 +627,4 @@ nlohmann::json exportShotFrames(project::ProjectStore& store, const ShotFrameExp
     };
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 std::filesystem::path normPath(const std::filesystem::path& p) {
@@ -323,4 +323,4 @@ nlohmann::json toJson(const ExportJobOutcome& o) {
     };
 }
 
-} // namespace montaduo::application
+} // namespace manduo::application

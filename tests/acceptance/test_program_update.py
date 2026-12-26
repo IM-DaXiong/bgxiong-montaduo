@@ -22,7 +22,7 @@ def rpc(mcp: Path, arguments: dict):
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                                      "clientInfo": {"name": "update-status", "version": "1"}}},
         {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/call", "params": {"name": "montaduo_update_status", "arguments": arguments}},
+        {"id": 2, "method": "tools/call", "params": {"name": "manduo_update_status", "arguments": arguments}},
     ]
     proc = subprocess.run(
         [str(mcp)],
@@ -36,7 +36,7 @@ def rpc(mcp: Path, arguments: dict):
     return body
 
 def mcp_cases(mcp: Path):
-    with tempfile.TemporaryDirectory(prefix="montaduo-update-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-update-") as raw:
         root = Path(raw)
         newer = root / "newer.json"
         same = root / "same.json"

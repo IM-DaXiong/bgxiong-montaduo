@@ -3,7 +3,7 @@
 #include <filesystem>
 #include <string>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 class ProgramUpdate {
 public:
@@ -13,4 +13,4 @@ public:
     static bool verifySha256File(const std::filesystem::path& file, const std::string& expectedHex);
 };
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

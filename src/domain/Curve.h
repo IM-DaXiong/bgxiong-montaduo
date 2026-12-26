@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo {
+namespace manduo {
 
 struct BezierHandle {
     double du{0.0};  // Horizontal offset relative to keyframe (project frame grid)
@@ -211,4 +211,4 @@ inline SpeedCurve makeSlowMoTemplate(double sourceStart, double sourceEnd,
     return curve;
 }
 
-}  // namespace montaduo
+}  // namespace manduo

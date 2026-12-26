@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct DeliveryExpectation {
     int expectedWidth{0};
@@ -58,4 +58,4 @@ nlohmann::json buildDeliveryManifest(const std::filesystem::path& projectDir,
 
 nlohmann::json toJson(const DeliveryCheckResult& r);
 
-} // namespace montaduo::application
+} // namespace manduo::application

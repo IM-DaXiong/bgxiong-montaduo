@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::media {
+namespace manduo::media {
 
 std::string mediaInputsDigest(const MediaInputs& inputs);
 
@@ -47,4 +47,4 @@ nlohmann::json reviewProgramRange(const Sequence& sequence,
                                   int64_t endFrame,
                                   Engine* cachedEngine = nullptr);
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

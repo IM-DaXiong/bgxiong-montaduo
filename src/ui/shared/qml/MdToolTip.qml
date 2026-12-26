@@ -10,7 +10,7 @@ Item {
     required property bool pressed
 
     readonly property Window window: anchorItem.Window.window
-    readonly property Item host: window ? window.tooltipLayer : null
+    readonly property Item host: window && window.tooltipLayer ? window.tooltipLayer : null
     readonly property bool eligible: host && window.active && anchorItem.visible && interested && text.length > 0
     property bool suppressed: false
     property bool opened: false

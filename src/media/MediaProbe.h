@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::media {
+namespace manduo::media {
 struct SourceInfo {
     Rational fps{24,1}, timeBase{1,24}, pixelAspect{1,1};
     int64_t start{}, duration{};

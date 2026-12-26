@@ -148,7 +148,7 @@ $('#agentConnect').onclick = async () => {
     const text = (await response.text()).trim();
     try {
       await navigator.clipboard.writeText(text);
-      status('已复制 MontaDuo 接入说明');
+      status('已复制 Manduo 接入说明');
     } catch {
       modal('复制给智能体','<textarea id="agentHandoff" readonly rows="7" aria-label="接入说明"></textarea>',()=>{
         const field = $('#agentHandoff');

@@ -42,7 +42,7 @@ def main():
     parser.add_argument("--stress", action="store_true")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
-    app = runtime / "montaduo-app.exe"
+    app = runtime / "manduo-app.exe"
     movie = args.fixtures.resolve() / "30.mov"
     root = args.evidence.resolve()
     root.mkdir(parents=True)
@@ -66,7 +66,7 @@ def main():
         env = dict(os.environ, QT_QPA_PLATFORM="windows", QT_QUICK_BACKEND="software",
                    TEMP=str(output), TMP=str(output), APPDATA=str(output / "roaming"),
                    LOCALAPPDATA=str(output / "local"), SDL_AUDIODRIVER="dummy",
-                   MONTADUO_REPO=str(Path(__file__).resolve().parents[2]),
+                   MANDUO_REPO=str(Path(__file__).resolve().parents[2]),
                    MLT_REPOSITORY=str(runtime / "lib/mlt"), QT_PLUGIN_PATH=str(runtime),
                    QML_IMPORT_PATH=str(runtime / "qml"))
         argv = [app, *flags, "--self-test-gestures", "--self-test-panels",

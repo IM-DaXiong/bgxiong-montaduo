@@ -1,11 +1,17 @@
 param(
     [Parameter(Mandatory)][string]$Installer,
     [Parameter(Mandatory)][string]$SigningKeyPath,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [string]$OutputDirectory
 )
 $ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot -Parent
+& python (Join-Path $PSScriptRoot 'sync-distribution.py') --validate
+if ($LASTEXITCODE) { throw 'Invalid Manduo distribution configuration.' }
+$config = Get-Content -LiteralPath (Join-Path $repo 'contracts/manduo-distribution.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if (!$OutputDirectory) { $OutputDirectory = Join-Path (Join-Path (Split-Path $repo -Parent) 'bgxiong-00-release') $config.stageDir }
 $file = Get-Item -LiteralPath $Installer
-if ($file.Name -notmatch '^bgxiong-montaduo_(\d+\.\d+\.\d+)_x64-setup\.exe$') {
+$pattern = [regex]::Escape($config.installer).Replace([regex]::Escape('{version}'), '(\d+\.\d+\.\d+)')
+if ($file.Name -cnotmatch ('^' + $pattern + '$')) {
     throw 'The installer filename does not match the release contract.'
 }
 $version = $Matches[1]
@@ -18,11 +24,11 @@ $digest = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLo
 if ($digest -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) {
     throw 'Staged installer SHA-256 differs from the release installer.'
 }
-$manifest = Join-Path $output 'latest.json'
+$manifest = Join-Path $output $config.manifest
 $payload = [ordered]@{
     schemaVersion = 1
-    product = 'bgxiong-montaduo'
-    platform = 'windows-x64'
+    product = $config.product
+    platform = $config.platform
     version = $version
     bytes = $file.Length
     sha256 = $digest
@@ -33,6 +39,9 @@ foreach ($path in @($installerPath, $manifest)) {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$path.sig" -PathType Leaf)) {
         throw "Failed to sign $(Split-Path -Leaf $path)"
     }
+    if ($config.signatureSuffix -cne '.sig') {
+        Rename-Item -LiteralPath "$path.sig" -NewName ((Split-Path $path -Leaf) + $config.signatureSuffix)
+    }
 }
-[IO.File]::WriteAllText((Join-Path $output 'SHA256SUMS.txt'), "$digest  $($file.Name)`n", [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText((Join-Path $output $config.checksums), "$digest  $($file.Name)`n", [Text.UTF8Encoding]::new($false))
 Get-ChildItem -LiteralPath $output -File | Select-Object Name, Length

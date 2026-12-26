@@ -6,7 +6,7 @@
 #include <sqlite3.h>
 #include <string>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct MusicRequest {
     std::string provider;
@@ -229,4 +229,4 @@ public:
     }
 };
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

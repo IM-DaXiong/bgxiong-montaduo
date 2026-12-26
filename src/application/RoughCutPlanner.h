@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 /** Translate validated shot picks and decisions.schema.json into real EditBatch operations. */
 class RoughCutPlanner {
@@ -28,4 +28,4 @@ public:
                                         bool strict = false);
 };
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

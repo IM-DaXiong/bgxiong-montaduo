@@ -40,13 +40,13 @@ def launch_canvas(work,project,name,sources,w,h):
         packet["versions"].append(item)
     manifest=work/"canvas.json"
     manifest.write_text(json.dumps(packet),encoding="utf8")
-    scratch=pathlib.Path(os.environ["LOCALAPPDATA"])/"BGXiong/MontaDuo/projects"/key
+    scratch=pathlib.Path(os.environ["LOCALAPPDATA"])/"BGXiong/Manduo/projects"/key
     assert not scratch.exists()
     log=(work/"launch.log").open("wb")
     child=subprocess.Popen([str(app),"--canvas-snapshot",str(manifest)],cwd=app.parent,
-          env=dict(os.environ,MONTADUO_SKIN_CACHE=str(work/"skin.json")),stdout=log,stderr=log)
+          env=dict(os.environ,MANDUO_SKIN_CACHE=str(work/"skin.json")),stdout=log,stderr=log)
     try:
-        dbfile=scratch/"project.montaduo"
+        dbfile=scratch/"project.manduo"
         for _ in range(400):
             assert child.poll() is None
             if dbfile.exists():
@@ -64,7 +64,7 @@ def launch_canvas(work,project,name,sources,w,h):
         log.close()
         if scratch.is_dir() and scratch.name==key and not scratch.is_symlink():
             shutil.rmtree(scratch)
-    with closing(sqlite3.connect((project/"project.montaduo").as_uri()+"?mode=ro",uri=True)) as db:
+    with closing(sqlite3.connect((project/"project.manduo").as_uri()+"?mode=ro",uri=True)) as db:
         paths={row[0]:project/row[1] for row in db.execute(
             "SELECT asset_version_id,relative_path FROM asset_version JOIN media_object USING(media_object_id)")}
     assert set(paths)==set(versions.values())

@@ -59,7 +59,7 @@ extern "C" {
 #include <framework/mlt.h>
 #endif
 
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
 #include <QImageReader>
 #include <QGuiApplication>
 #include <QFontDatabase>
@@ -67,7 +67,7 @@ extern "C" {
 #include <QPainter>
 #endif
 
-namespace montaduo::media {
+namespace manduo::media {
 namespace {
 // The bundled avformat consumer packs the final planar AAC samples with
 // a short stride but submits 1024 samples to the encoder. Complete that
@@ -135,7 +135,7 @@ int envelopeAudio(mlt_frame frame, void** buffer, mlt_audio_format* fmt, int* ra
     return 0;
 }
 
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
 struct VisualLayer {
     Transform t;
     double width,height,start,length,origin;
@@ -288,7 +288,7 @@ bool attachCaptions(mlt_producer producer,const std::vector<Cue>& cues) {
 // The packaged MLT modules have no qimage producer. Decode once, then hand
 // each frame an independent buffer because downstream filters modify pixels.
 QImage loadStill(const std::filesystem::path& path) {
-    QImageReader reader(QString::fromStdString(montaduo::pathToUtf8(path)));
+    QImageReader reader(QString::fromStdString(manduo::pathToUtf8(path)));
     reader.setAutoTransform(true);
     if (reader.supportsAnimation() && reader.imageCount()!=1) return {};
     return reader.read();
@@ -829,7 +829,7 @@ std::string runCommandCapture(const char* cmd) {
 }
 
 std::string posixPath(const std::filesystem::path& p) {
-    return montaduo::pathToUtf8(p.lexically_normal());
+    return manduo::pathToUtf8(p.lexically_normal());
 }
 
 mlt_profile makeProfile(int width, int height, int fpsNum, int fpsDen) {
@@ -886,7 +886,7 @@ std::string detectHardware() {
 
 std::filesystem::path defaultMltPrefix() {
 #ifdef _WIN32
-    for (const auto* name : {L"MONTADUO_MLT_PREFIX", L"MLT_PREFIX"}) {
+    for (const auto* name : {L"MANDUO_MLT_PREFIX", L"MLT_PREFIX"}) {
         if (const auto* value = _wgetenv(name); value && *value) return value;
     }
     std::wstring executable(32768, L'\0');
@@ -898,7 +898,7 @@ std::filesystem::path defaultMltPrefix() {
             || std::filesystem::is_directory(directory / "lib" / "mlt-7")) return directory;
     }
 #else
-    for (const auto* name : {"MONTADUO_MLT_PREFIX", "MLT_PREFIX"}) {
+    for (const auto* name : {"MANDUO_MLT_PREFIX", "MLT_PREFIX"}) {
         if (const auto* value = std::getenv(name); value && *value) return value;
     }
 #endif
@@ -1359,7 +1359,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             if (!hwAccel_.empty()) applyHwAccelEnvironment();
             // Normalize source dimensions, pixel formats and audio to the graph profile.
             mlt_producer prod =
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
                 it->second.kind=="image" ? stillProducer(profile,it->second.path) :
 #endif
                 mlt_factory_producer(profile, "loader-nogl", resource.c_str());
@@ -1454,7 +1454,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             }
             const bool isVideo = track.kind == TrackKind::Video;
             const auto& tr = clip.transform;
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
             if (isVideo && tr!=Transform{tr.scale,tr.rotationDeg,tr.x,tr.y}) {
                 const auto origin=ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,sequence.frameRate);
                 if (!attachVisual(prod,{tr,double(width),double(height),double(start),double(clip.timeline.duration()),double(origin),clipSpeedMap}))
@@ -1564,7 +1564,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
     }
     auto* tractorProd = mlt_tractor_producer(tractor);
     if (!sequence.captions.empty()) {
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
         if (!attachCaptions(tractorProd,sequence.captions)) ++failed;
 #else
         ++failed;
@@ -1724,7 +1724,7 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     std::filesystem::create_directories(parent);
     // A fresh directory on the destination volume keeps failed and partial
     // encodes away from existing files, including CLI exports.
-    auto stage = parent / (".montaduo-export-" + std::to_string(std::random_device{}()));
+    auto stage = parent / (".manduo-export-" + std::to_string(std::random_device{}()));
     if (!std::filesystem::create_directory(stage)) {
         report.notes = "cannot reserve temporary export directory";
         return report;
@@ -1742,7 +1742,7 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
     if (ext==".wav" || ext==".png") {
         std::error_code ec;
         if (ext==".png") {
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
             std::vector<uint8_t> pixels;
             int w{},h{};
             if (!getFrameRgb(beginFrame,w,h,pixels) || w<=0 || h<=0) { report.notes="frame unavailable";return report; }
@@ -2082,7 +2082,7 @@ bool Engine::prepareSource(int width,int height,Rational rate) {
 
 bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                               int maxW, int maxH, Rational rate, bool randomAccess) {
-#ifdef MONTADUO_STILL_IMAGE
+#ifdef MANDUO_STILL_IMAGE
     const auto suffix=QString::fromStdString(media.extension().string()).toLower();
     if (suffix==".png" || suffix==".jpeg" || suffix==".jpg") {
         auto image=loadStill(media);
@@ -2291,4 +2291,4 @@ AuditionReport Engine::auditionToSpeakers(int64_t startFrame, int milliseconds) 
     return report;
 }
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

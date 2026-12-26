@@ -17,7 +17,7 @@
 #include <windows.h>
 #endif
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 #ifdef _WIN32
@@ -335,7 +335,7 @@ nlohmann::json duckMusicUnderDialogue(project::ProjectStore& store, const AudioD
         rec.analysisId = "duck-" + batch.requestId;
         rec.assetVersionId = musTrack->clips.front().assetVersionId;
         rec.kind = "audio_duck_bypass";
-        rec.algorithmVersion = "montaduo-duck-v1";
+        rec.algorithmVersion = "manduo-duck-v1";
         rec.confidence = 1.0;
         rec.payload = nlohmann::json{{"bypassParams", bypassParams}, {"duckGainDb", req.duckGainDb}}.dump();
         store.upsertAnalysis(rec);
@@ -597,4 +597,4 @@ nlohmann::json addTransitionHeadless(project::ProjectStore& store, const Transit
             {"availableFrames", available}};
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

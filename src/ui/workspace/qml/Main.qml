@@ -3,7 +3,7 @@ import QtQuick.Window
 import QtQml
 import QtQuick.Controls
 import QtQuick.Layouts
-import MontaDuo
+import Manduo
 
 ApplicationWindow {
     id: root
@@ -331,7 +331,7 @@ ApplicationWindow {
                     }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
-                        text: "MontaDuo"
+                        text: "Manduo"
                         color: backend.displaySkin.text
                         font.pixelSize: 18
                         font.bold: true

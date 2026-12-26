@@ -48,13 +48,13 @@ def clip(track: str, key: str, asset: str, begin: int, end: int, source: int = 0
 
 def project(runtime: Path, folder: Path, name: str, media: tuple[Path, Path], operations: list[dict]) -> Path:
     dest = folder / name
-    invoke(runtime, "montaduo-cli.exe", "create", dest, name, "Timeline QA")
+    invoke(runtime, "manduo-cli.exe", "create", dest, name, "Timeline QA")
     for asset, path in zip(("video", "audio"), media):
-        invoke(runtime, "montaduo-cli.exe", "import-asset", dest, asset, path.stem, path, '{"isCurrent":true}')
+        invoke(runtime, "manduo-cli.exe", "import-asset", dest, asset, path.stem, path, '{"isCurrent":true}')
     batch = folder / f"{name}.json"
     batch.write_text(json.dumps({"requestId": name, "projectId": name, "sequenceId": "seq-1",
                                  "expectedRevision": 0, "operations": operations}), encoding="utf-8")
-    invoke(runtime, "montaduo-cli.exe", "commit", dest, batch)
+    invoke(runtime, "manduo-cli.exe", "commit", dest, batch)
     return dest
 
 
@@ -75,10 +75,10 @@ def main() -> None:
         clip("V3", "second", "video", 72, 120, 48), clip("V1", "tail", "video", 500, 548),
         clip("A1", "audio-clip", "audio", 0, 72),
     ])
-    invoke(runtime, "montaduo-app.exe", "--open", multi, "--self-test-timeline", folder)
+    invoke(runtime, "manduo-app.exe", "--open", multi, "--self-test-timeline", folder)
     audio = project(runtime, folder, "audio-only", media, [clip("A1", "audio-only", "audio", 0, 72)])
     audio_evidence = folder / "audio-only-frames"
-    invoke(runtime, "montaduo-app.exe", "--open", audio, "--self-test-monitors", audio_evidence, expected=5)
+    invoke(runtime, "manduo-app.exe", "--open", audio, "--self-test-monitors", audio_evidence, expected=5)
     for frame in ("program-0.ppm", "program-24.ppm"):
         blob = (audio_evidence / frame).read_bytes()
         header, pixels = blob.split(b"\n255\n", 1)
@@ -88,10 +88,10 @@ def main() -> None:
     if args.baseline:
         tail = project(runtime, folder, "tail", media, [clip("V1", "only-video", "video", 0, 24)])
         baseline = folder / "baseline"
-        invoke(args.baseline.resolve(), "montaduo-app.exe", "--open", tail, "--self-test-monitors", baseline, expected=5)
+        invoke(args.baseline.resolve(), "manduo-app.exe", "--open", tail, "--self-test-monitors", baseline, expected=5)
         assert (baseline / "program-0.ppm").read_bytes() == (baseline / "program-24.ppm").read_bytes()
         fixed = folder / "fixed-tail"
-        invoke(runtime, "montaduo-app.exe", "--open", tail, "--self-test-monitors", fixed, expected=6)
+        invoke(runtime, "manduo-app.exe", "--open", tail, "--self-test-monitors", fixed, expected=6)
         pixels = (fixed / "program-24.ppm").read_bytes().split(b"\n255\n", 1)[1]
         assert not any(pixels)
         print("Exclusive endpoint wrapped to frame 0 on the baseline and is black on the candidate.")

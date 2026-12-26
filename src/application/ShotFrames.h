@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct ShotFrameExportRequest {
     std::string assetVersionId;
@@ -29,4 +29,4 @@ nlohmann::json exportShotFrames(project::ProjectStore& store, const ShotFrameExp
 nlohmann::json selectShotRepresentativeFrames(const std::filesystem::path& media, const media::SourceClock& clock,
                                               int64_t inFrame, int64_t outFrame);
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

@@ -22,11 +22,11 @@
 #include <string>
 #include <vector>
 
-#ifdef MONTADUO_HAS_MEDIA
+#ifdef MANDUO_HAS_MEDIA
 #include "media/Engine.h"
 #endif
 
-namespace montaduo::canvas_sync { struct MediaLinks; }
+namespace manduo::canvas_sync { struct MediaLinks; }
 
 struct CanvasActivity {
     qint64 lastMs = 0;
@@ -403,14 +403,14 @@ signals:
 private:
     std::shared_ptr<std::atomic_bool> importCancel_;
     bool queuePaths(const QStringList& paths, int atFrame=-1, const QString& trackId={});
-    void activateProject(std::shared_ptr<montaduo::application::Session> next);
+    void activateProject(std::shared_ptr<manduo::application::Session> next);
     void refresh(const QString& status);
     void rebuildEngine(bool deferProgram = false);
     void pullFrames(bool playback = false);
     QImage blankProgramFrame();
     void publishMonitorFrame(bool program, QImage frame);
     QString thumbCacheDir() const;
-    QString cachedThumbUrl(const montaduo::project::AssetVersionRecord& rec) const;
+    QString cachedThumbUrl(const manduo::project::AssetVersionRecord& rec) const;
     QHash<QString,int> thumbUsers_;
     QStringList thumbQueue_;
     QCache<QString,QString> binInfoCache_{512};
@@ -418,29 +418,29 @@ private:
     bool binInfoRunning_{};
     void nextBinInfo();
     QSet<QString> pendingStrips_;
-    const montaduo::Sequence& viewSequence() const;
+    const manduo::Sequence& viewSequence() const;
     int labelRevision_{};
     mutable QHash<QString,QString> displayNames_;
     void invalidateNames() { displayNames_.clear(); ++labelRevision_; }
     mutable QString viewJson_;
     mutable int64_t stripRevision_{-1};
-    mutable montaduo::Sequence stripSequence_;
-    mutable std::unordered_map<std::string,const montaduo::Clip*> stripClips_;
+    mutable manduo::Sequence stripSequence_;
+    mutable std::unordered_map<std::string,const manduo::Clip*> stripClips_;
     QString audioDemand_;
     bool thumbRunning_{};
     void nextThumb();
-    bool writeAssetThumb(const montaduo::project::AssetVersionRecord& rec);
+    bool writeAssetThumb(const manduo::project::AssetVersionRecord& rec);
     void applyShuttleTimer();
-    bool commitOps(std::vector<montaduo::Command> ops, const QString& label,
-                   const montaduo::Sequence* finishingTimelineGesture = nullptr);
-    const montaduo::Clip* resolveTargetClip(const montaduo::Sequence& seq, montaduo::Track** trackOut = nullptr,
+    bool commitOps(std::vector<manduo::Command> ops, const QString& label,
+                   const manduo::Sequence* finishingTimelineGesture = nullptr);
+    const manduo::Clip* resolveTargetClip(const manduo::Sequence& seq, manduo::Track** trackOut = nullptr,
                                            bool atPlayhead = false) const;
-    montaduo::SourceTime sourceAtFrame(const montaduo::SourceTime& start, int64_t frames, const montaduo::Rational& rate) const;
-    montaduo::SourceTime sourceFromFrames(int64_t frames, const montaduo::Rational& rate) const;
+    manduo::SourceTime sourceAtFrame(const manduo::SourceTime& start, int64_t frames, const manduo::Rational& rate) const;
+    manduo::SourceTime sourceFromFrames(int64_t frames, const manduo::Rational& rate) const;
     bool placeFromMarks(bool overwrite,bool push=false,bool preview=false);
     bool extractTimeline(bool gap,bool preview=false);
-    std::vector<montaduo::Command> rangeOps_;
-    std::weak_ptr<montaduo::application::Session> rangeSession_;
+    std::vector<manduo::Command> rangeOps_;
+    std::weak_ptr<manduo::application::Session> rangeSession_;
     std::string rangeSequence_;
     int64_t rangeRevision_=-1;
     std::string newClipId(const std::string& prefix) const;
@@ -477,8 +477,8 @@ private:
     void finishCanvasChange();
     bool canvasDirty() const;
     QTemporaryDir canvasScratch_;
-    std::vector<std::shared_ptr<montaduo::canvas_sync::MediaLinks>> canvasLinks_;
-    std::shared_ptr<montaduo::application::Session> session_;
+    std::vector<std::shared_ptr<manduo::canvas_sync::MediaLinks>> canvasLinks_;
+    std::shared_ptr<manduo::application::Session> session_;
     AgentRunMonitor agentMonitor_;
     std::shared_ptr<std::atomic_bool> recognition_;
     void releaseInput();
@@ -537,11 +537,11 @@ private:
     QString indexedSource_;
     quint64 indexRequest_ = 0;
     std::vector<int64_t> pts_;
-    montaduo::Rational sourceTimeBase_{1,24};
+    manduo::Rational sourceTimeBase_{1,24};
     bool variable_ = false, largeCfr_ = false;
     int displayIndex(int frame) const;
     int frameSlot(int index) const;
-    montaduo::SourceTime sourceBoundary(int frame, bool exclusive) const;
+    manduo::SourceTime sourceBoundary(int frame, bool exclusive) const;
     bool marked_ = false;
     int programIn_{}, programOut_{};
     int markIn_{0};
@@ -550,15 +550,15 @@ private:
     QString activeMonitor_{"program"};
     bool selectionEdit(const QString& action,int begin=0,const QString& track={});
     QStringList selectedClips_;
-    std::vector<montaduo::Clip> clipboard_;
+    std::vector<manduo::Clip> clipboard_;
     QString selectedClipId_;
     struct SourceDrag {
-        std::weak_ptr<montaduo::application::Session> owner;
+        std::weak_ptr<manduo::application::Session> owner;
         QString token, asset, sequence;
         int64_t revision{};
         int length{};
         bool audio{}, linked{};
-        montaduo::SourceTime start,end;
+        manduo::SourceTime start,end;
     } sourceDrag_;
     QString selectedAssetId_;
     QString lastSelectionSource_;
@@ -590,12 +590,12 @@ private:
     std::shared_ptr<std::atomic<int>> proxyTask_;
     QString proxyFile_,proxyKey_,proxyCache_;
     int sourceLength_ = 0, programLength_ = 0;
-    montaduo::Rational sourceRate_{24,1};
+    manduo::Rational sourceRate_{24,1};
     double clockFps_ = 24.;
     void tickPlayback();
     void updateSourceLength();
-#ifdef MONTADUO_HAS_MEDIA
-    std::unique_ptr<montaduo::media::Engine> listener_;
+#ifdef MANDUO_HAS_MEDIA
+    std::unique_ptr<manduo::media::Engine> listener_;
 #endif
     QString renderTargetIssue(const QString& path, const QJsonObject& expected = {});
     struct RenderJob {
@@ -615,7 +615,7 @@ private:
     void startRender();
     void endRender(bool success);
     bool exportInProgress_{false};
-#ifdef MONTADUO_HAS_MEDIA
+#ifdef MANDUO_HAS_MEDIA
     struct ScrubGraph;
     void renderPendingScrub();
     void buildPendingProgram();
@@ -633,7 +633,7 @@ private:
     bool pendingProgramScrub_{false};
     bool pendingSourceScrub_{false};
     bool programGraphReady_{false};
-    std::unique_ptr<montaduo::media::Engine> media_;
+    std::unique_ptr<manduo::media::Engine> media_;
     std::filesystem::path sourceMedia_;
 #endif
     QString actionsJson_;

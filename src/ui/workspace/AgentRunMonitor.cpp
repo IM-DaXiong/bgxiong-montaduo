@@ -5,22 +5,22 @@
 #include <QUuid>
 
 AgentRunMonitor::AgentRunMonitor(QObject* parent) : QObject(parent), windowId_(QUuid::createUuid().toString(QUuid::WithoutBraces)) {
-    QSettings s("BGXiong", "MontaDuo");
+    QSettings s("BGXiong", "Manduo");
     followLive_ = s.value("agent/followLive", true).toBool();
 }
 
 void AgentRunMonitor::setFollowLive(bool on) {
     if (followLive_ == on) return;
     followLive_ = on;
-    QSettings s("BGXiong", "MontaDuo");
+    QSettings s("BGXiong", "Manduo");
     s.setValue("agent/followLive", followLive_);
     emit followLiveChanged();
 }
 
-void AgentRunMonitor::setSession(const std::shared_ptr<montaduo::application::Session>& session) {
+void AgentRunMonitor::setSession(const std::shared_ptr<manduo::application::Session>& session) {
     if (session_) {
         try {
-            montaduo::application::RoughCutRun run(session_->store());
+            manduo::application::RoughCutRun run(session_->store());
             run.clearSubscription(windowId_.toStdString());
         } catch (...) {
         }
@@ -43,7 +43,7 @@ void AgentRunMonitor::poll() {
         return;
     }
     try {
-        montaduo::application::RoughCutRun run(session_->store());
+        manduo::application::RoughCutRun run(session_->store());
         const auto seqIds = session_->store().sequenceIds();
         if (seqIds.empty()) {
             if (active_) { active_ = false; emit changed(); }
@@ -108,7 +108,7 @@ void AgentRunMonitor::poll() {
 bool AgentRunMonitor::stopRun() {
     if (!session_ || runId_.isEmpty()) return false;
     try {
-        montaduo::application::RoughCutRun run(session_->store());
+        manduo::application::RoughCutRun run(session_->store());
         auto out = run.stop(runId_.toStdString());
         poll();
         return out.value("ok", false);

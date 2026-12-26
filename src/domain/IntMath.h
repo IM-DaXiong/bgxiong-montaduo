@@ -6,7 +6,7 @@
 #include <intrin.h>
 #endif
 
-namespace montaduo {
+namespace manduo {
 
 inline uint64_t gcd64(uint64_t x, uint64_t y) {
     while (y) {
@@ -60,4 +60,4 @@ inline int64_t mulDivRound(int64_t a, int64_t b, int64_t den) {
     return mulDivChecked(a,b,den,true);
 }
 
-}  // namespace montaduo
+}  // namespace manduo

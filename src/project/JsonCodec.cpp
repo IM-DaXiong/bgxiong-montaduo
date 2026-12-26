@@ -1,6 +1,6 @@
 #include "JsonCodec.h"
 
-namespace montaduo {
+namespace manduo {
 
 Sequence sequenceFromJson(const nlohmann::json& document)
 {
@@ -58,9 +58,9 @@ Sequence sequenceFromJson(const nlohmann::json& document)
     return seq;
 }
 
-}  // namespace montaduo
+}  // namespace manduo
 
-namespace montaduo {
+namespace manduo {
 namespace {
 
 SourceTime st(const nlohmann::json& j, const char* key) { return sourceTimeFromJson(j.at(key)); }
@@ -253,4 +253,4 @@ EditBatch batchFromJson(const nlohmann::json& j) {
     return batch;
 }
 
-}  // namespace montaduo
+}  // namespace manduo

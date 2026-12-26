@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-mcp")
+MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-mcp")
 SKILL = {"skillId": "story-trailer-roughcut", "skillVersion": "0.0.1", "skillDigest": "sha256:live"}
 
 
@@ -40,22 +40,22 @@ def open_flow(path, extra):
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                      "clientInfo": {"name": "live", "version": "1"}}},
         {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(path)}}},
+        {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(path)}}},
         *extra,
     ]
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="montaduo-live-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-live-") as raw:
         root = Path(raw)
         proj = root / "proj"
         created = rpc([
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "live", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_create_project",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_create_project",
                                                          "arguments": {"path": str(proj), "projectId": "live-p1", "name": "Live"}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **SKILL}}},
         ])
         assert payload(created, 2)["ok"]
@@ -74,7 +74,7 @@ def main():
                 t0 = time.perf_counter()
                 replies = rpc(open_flow(proj, [
                     {"id": 3, "method": "tools/call",
-                     "params": {"name": "montaduo_run_status",
+                     "params": {"name": "manduo_run_status",
                                 "arguments": {"runId": run_id, "afterEventSeq": cursor}}},
                 ]))
                 body = payload(replies, 3)
@@ -93,7 +93,7 @@ def main():
         # Observe (waiting music-like) then stop
         t_obs = time.perf_counter()
         obs = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_observe",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_observe",
                                                          "arguments": {"runId": run_id,
                                                                        "observation": {"waiting": "music"}}}},
         ]))
@@ -108,7 +108,7 @@ def main():
         assert seen["observe"] <= obs_latency_budget_ms + 250.0, f"observe latency too high: {seen}"
 
         stop = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": run_id}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
         ]))
         assert payload(stop, 3)["run"]["status"] == "stopped"
         deadline = time.time() + 5
@@ -120,27 +120,27 @@ def main():
 
         copy = root / "copy"
         saved = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_save_as", "arguments": {"path": str(copy)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_save_as", "arguments": {"path": str(copy)}}},
         ]))
         assert payload(saved, 3)["ok"], payload(saved, 3)
         other = rpc([
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "live", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(copy)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_run_finish", "arguments": {"runId": "pending"}}},
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(copy)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_finish", "arguments": {"runId": "pending"}}},
         ])
         other_start = payload(other, 3)
         assert other_start["ok"], other_start
         finished = rpc(open_flow(copy, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_finish",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_finish",
                                                          "arguments": {"runId": other_start["run"]["runId"]}}},
         ]))
         assert payload(finished, 3)["run"]["status"] == "completed"
 
         rebound = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_status",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_status",
                                                          "arguments": {"runId": run_id, "bind": True}}},
         ]))
         assert payload(rebound, 3)["ok"] and payload(rebound, 3)["run"]["status"] == "stopped"
@@ -148,14 +148,14 @@ def main():
         assert payload(rebound, 3)["headlessOk"] is True
 
         resumed = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
         ]))
         assert payload(resumed, 3)["ok"], payload(resumed, 3)
         new_run = payload(resumed, 3)["run"]["runId"]
         media = root / "dummy.bin"
         media.write_bytes(b"dummy")
         imported = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_import_asset", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_import_asset", "arguments": {
                 "assetVersionId": "live-av", "alias": "镜头", "mediaPath": str(media)}}},
         ]))
         assert payload(imported, 3)["ok"]
@@ -169,13 +169,13 @@ def main():
             }],
         }
         first = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": first_batch}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": new_run}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": first_batch}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": new_run}}},
         ]))
         assert payload(first, 3)["ok"] and payload(first, 3)["revision"] == 1, payload(first, 3)
         assert payload(first, 4)["run"]["status"] == "stopped"
         third = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start", "arguments": {"sequenceId": "seq-1", **SKILL}}},
         ]))
         assert payload(third, 3)["ok"], payload(third, 3)
         third_run = payload(third, 3)["run"]["runId"]
@@ -183,12 +183,12 @@ def main():
         replay_batch["runId"] = third_run
         replay_batch["operations"] = [{"op": "deleteClip", "clipId": "cross-clip"}]
         replay = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": replay_batch}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_project_status", "arguments": {}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": replay_batch}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_project_status", "arguments": {}}},
         ]))
         assert payload(replay, 3)["conflictCode"] == "request_payload_conflict", payload(replay, 3)
         assert payload(replay, 4)["revision"] == 1
-        cli = MCP.with_name("montaduo-cli.exe")
+        cli = MCP.with_name("manduo-cli.exe")
         human = None
         if cli.exists():
             batch = root / "human.json"
@@ -204,7 +204,7 @@ def main():
             committed = subprocess.run([str(cli), "commit", str(proj), str(batch)], capture_output=True, text=True, encoding="utf-8", timeout=20)
             assert committed.returncode == 0, committed.stdout + committed.stderr
             stale = rpc(open_flow(proj, [
-                {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_status", "arguments": {"runId": third_run}}},
+                {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_status", "arguments": {"runId": third_run}}},
             ]))
             human = payload(stale, 3)
             assert human["humanEditSuperseded"] is True and human["canContinue"] is False, human

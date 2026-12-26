@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::media {
+namespace manduo::media {
 
 struct FrameTiming {
     int64_t frameIndex{0};
@@ -174,4 +174,4 @@ struct SourceClock {
     }
 };
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

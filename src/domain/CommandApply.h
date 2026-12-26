@@ -1,7 +1,7 @@
 #pragma once
 #include "Commands.h"
 
-namespace montaduo {
+namespace manduo {
 
 // Pure, deterministic command application. Same snapshot + same commands => same result.
 struct ApplyOutcome {
@@ -15,4 +15,4 @@ struct ApplyOutcome {
 ApplyOutcome applyCommand(Sequence sequence, const Command& command, int index);
 ApplyOutcome applyBatch(Sequence sequence, const std::vector<Command>& operations);
 
-}  // namespace montaduo
+}  // namespace manduo

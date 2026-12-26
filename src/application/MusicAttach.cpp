@@ -7,7 +7,7 @@
 #include <cmath>
 #include <filesystem>
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 std::string clipIdFor(const std::string& requestId) {
@@ -89,7 +89,7 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
     RoughCutRun runs(store);
     auto snap = runs.load(runId);
     if (!snap) {
-        return {{"ok", false}, {"attached", false}, {"error", {{"code", "unknown_run"}, {"message", "run not found"}, {"nextAction", "Start a run or read montaduo_run_status."}}}};
+        return {{"ok", false}, {"attached", false}, {"error", {{"code", "unknown_run"}, {"message", "run not found"}, {"nextAction", "Start a run or read manduo_run_status."}}}};
     }
     if (snap->sequenceId != sequenceId) {
         return {{"ok", false}, {"attached", false}, {"error", {{"code", "sequence_mismatch"}, {"message", "run is bound to " + snap->sequenceId}}}};
@@ -200,7 +200,7 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
                             {"expectedRevision", seq.revision},
                             {"runId", runId},
                             {"operations", ops}};
-    const auto committed = store.commit(montaduo::batchFromJson(batch));
+    const auto committed = store.commit(manduo::batchFromJson(batch));
     if (!committed.ok) {
         nlohmann::json error = {{"code", committed.error ? committed.error->code : "commit_failed"},
                                 {"message", committed.error ? committed.error->message : "commit failed"}};
@@ -221,4 +221,4 @@ nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& a
             {"frameRate", {{"num", seq.frameRate.num}, {"den", seq.frameRate.den}}}};
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

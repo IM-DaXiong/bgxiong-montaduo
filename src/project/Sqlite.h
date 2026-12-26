@@ -7,7 +7,7 @@
 #include <string>
 #include <string_view>
 
-namespace montaduo::project {
+namespace manduo::project {
 
 class SqliteError : public std::runtime_error {
 public:
@@ -109,4 +109,4 @@ private:
     bool done_{false};
 };
 
-}  // namespace montaduo::project
+}  // namespace manduo::project

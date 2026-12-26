@@ -14,7 +14,7 @@ def run(args, **options):
 
 def main():
     cli = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="montaduo-render-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="manduo-render-") as scratch:
         root = Path(scratch)
         source = root / "source.mp4"
         music = root / "music.wav"

@@ -10,7 +10,7 @@ extern "C" {
 #include <libavutil/display.h>
 }
 
-namespace montaduo::media {
+namespace manduo::media {
 std::vector<int64_t> presentationTimes(const std::filesystem::path& file, const SourceInfo& info) {
     if (!info.variable || info.duration<=0) return {};
     AVFormatContext* raw=nullptr;

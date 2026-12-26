@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct ShotAnalysisItemInput {
     std::string itemId;
@@ -54,4 +54,4 @@ nlohmann::json readShotAnalysis(const project::ProjectStore& store, const ShotAn
 nlohmann::json reviseShotAnalysis(project::ProjectStore& store, const ShotAnalysisReviseRequest& req);
 nlohmann::json exportShotAnalysisFrames(project::ProjectStore& store, const ShotAnalysisExportFramesRequest& req);
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

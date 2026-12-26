@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "montaduo://contracts/roughcut/v1/canvas-snapshot.schema.json",
+  "$id": "manduo://contracts/roughcut/v1/canvas-snapshot.schema.json",
   "title": "CanvasImportSnapshot",
   "description": "Canvas v1 and v2. A live v2 snapshot requires partial=false and no continuation. IDs must be unique across both arrays.",
   "type": "object",

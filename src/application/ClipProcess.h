@@ -4,7 +4,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct ClipProcessRequest {
     std::string sequenceId{"seq-1"};
@@ -65,4 +65,4 @@ nlohmann::json exportCaptionsSidecar(const project::ProjectStore& store, const C
     and check font/LUT/effect dependencies, explicitly reporting any missing dependencies per clip. */
 nlohmann::json inspectVisualPackaging(const project::ProjectStore& store, const std::string& sequenceId = "seq-1");
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

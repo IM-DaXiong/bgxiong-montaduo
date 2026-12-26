@@ -30,7 +30,7 @@ def main():
             return run("import-canvas", manifest, ok=ok)
 
         def query(sql):
-            with closing(sqlite3.connect(project / "project.montaduo")) as db:
+            with closing(sqlite3.connect(project / "project.manduo")) as db:
                 return db.execute(sql).fetchall()
 
         sample = json.loads((ROOT / "tests/fixtures/canvas/mixed-canvas-v2.json").read_text(encoding="utf8"))
@@ -43,7 +43,7 @@ def main():
         Image.new("RGBA", (1024, 768), (235, 35, 0, 128)).save(image)
         for row, path in zip(sample["versions"], (ROOT / "prototype/media/lake.mp4", audio, image)):
             row["mediaPath"] = str(path)
-        run("create", sample["projectId"], "Mixed")
+        run("create", sample["projectId"], "Mixed", "24", "1")  # source points below use 1/24 s
         before = run("dump-sequence")
         assert load(sample)["imported"] == 3
         load(sample)
@@ -104,7 +104,7 @@ def main():
 
         # Simulate a v4 project created before the two supplemental name tables.
         # Its ambiguous alias must survive the first sync and all later replays.
-        with closing(sqlite3.connect(project / "project.montaduo")) as db:
+        with closing(sqlite3.connect(project / "project.manduo")) as db:
             db.executescript("""
                 DROP TABLE canvas_title;
                 DROP TABLE canvas_import_alias;

@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct EventIndexOptions {
     std::string assetVersionId;
@@ -12,7 +12,7 @@ struct EventIndexOptions {
     double endSec{0.0};            // 0 = full asset duration
     double sampleFps{2.0};         // sampling rate for continuous-shot motion/quality detection
     double motionThreshold{12.0};  // mean absolute RGB delta threshold for action bursts
-    std::string analyzerVersion{"montaduo-event-v1"};
+    std::string analyzerVersion{"manduo-event-v1"};
     bool forceRecompute{false};
     nlohmann::json annotations = nlohmann::json::array(); // optional vision/human annotations to merge
 };
@@ -34,4 +34,4 @@ struct EventSearchQuery {
 /** Search indexed events across assets with ranked evidence and time ranges. */
 nlohmann::json searchIndexedEvents(const project::ProjectStore& store, const EventSearchQuery& q);
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

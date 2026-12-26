@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://montaduo.local/contracts/analysis/v1/shot-manifest.schema.json",
-  "title": "MontaDuo Shot Analysis Manifest v1",
+  "$id": "https://manduo.local/contracts/analysis/v1/shot-manifest.schema.json",
+  "title": "Manduo Shot Analysis Manifest v1",
   "type": "object",
   "required": ["analysisRef", "revision", "items", "shots"],
   "properties": {

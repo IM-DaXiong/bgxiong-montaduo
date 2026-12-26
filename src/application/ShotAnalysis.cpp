@@ -11,7 +11,7 @@
 #include <map>
 #include <sstream>
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 std::filesystem::path resolveMediaPath(const project::ProjectStore& store, const project::AssetVersionRecord& rec) {
@@ -560,4 +560,4 @@ nlohmann::json exportShotAnalysisFrames(project::ProjectStore& store, const Shot
     };
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

@@ -12,7 +12,7 @@ extern "C" {
 #include <cmath>
 #include <unordered_map>
 
-namespace montaduo::media {
+namespace manduo::media {
 namespace {
 
 std::string makeIssueId(const std::string& cat, int64_t b, int64_t e) {
@@ -471,4 +471,4 @@ nlohmann::json toJson(const QualityReport& r) {
     return out;
 }
 
-} // namespace montaduo::media
+} // namespace manduo::media

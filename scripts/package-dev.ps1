@@ -7,7 +7,7 @@ param(
   [switch]$LaunchTestOnly
 )
 $ErrorActionPreference = "Stop"
-# Only write into the MontaDuo-specific folder. Never overwrite sibling product exes.
+# Only write into the Manduo-specific folder. Never overwrite sibling product exes.
 $Repo = (Resolve-Path -LiteralPath $Repo).Path
 $developmentRoot = Split-Path -Parent $Repo
 if (-not $Build) { $Build = Join-Path $Repo "build\windows-msvc-x64-release" }
@@ -16,19 +16,19 @@ if (-not $Dest) {
   return
 }
 $Build = [IO.Path]::GetFullPath($Build)
-$thirdParty = $env:MONTADUO_THIRD_PARTY
+$thirdParty = $env:MANDUO_THIRD_PARTY
 if (-not $thirdParty) {
   $inRepo = Join-Path $Repo "third-party"
   if (Test-Path -LiteralPath $inRepo) {
     $thirdParty = $inRepo
   } else {
-    $thirdParty = Join-Path $developmentRoot "montaduo-third-party"
+    $thirdParty = Join-Path $developmentRoot "manduo-third-party"
   }
 }
 
 # Resolve by ASCII wildcard: Windows PowerShell 5.1 misreads non-ASCII literals in this UTF-8 file without BOM.
-$launcherMatches = @(Get-ChildItem -LiteralPath $Repo -File | Where-Object { $_.Name -like "bgxiong-montaduo-*.cmd" })
-if ($launcherMatches.Count -ne 1) { throw "Expected exactly one bgxiong-montaduo-*.cmd launcher in $Repo, found $($launcherMatches.Count)." }
+$launcherMatches = @(Get-ChildItem -LiteralPath $Repo -File | Where-Object { $_.Name -like "bgxiong-manduo-*.cmd" })
+if ($launcherMatches.Count -ne 1) { throw "Expected exactly one bgxiong-manduo-*.cmd launcher in $Repo, found $($launcherMatches.Count)." }
 $LauncherName = $launcherMatches[0].Name
 
 function Get-VsWhere {
@@ -66,13 +66,7 @@ function Copy-Safe([string]$src, [string]$destPath) {
     New-Item -ItemType Directory -Force -Path $destDir | Out-Null
   }
   if (Test-FileInUse $destPath) {
-    $dir = Split-Path $destPath -Parent
-    $base = [System.IO.Path]::GetFileNameWithoutExtension($destPath)
-    $ext = [System.IO.Path]::GetExtension($destPath)
-    $beside = Join-Path $dir ($base + "-new" + $ext)
-    Copy-Item $src -Destination $beside -Force
-    Write-Output "Destination is running: $destPath. Wrote $beside instead and did not overwrite the running file."
-    return $beside
+    throw "Manduo output in use: $destPath"
   }
   Copy-Item $src -Destination $destPath -Force
   return $destPath
@@ -96,12 +90,12 @@ function Find-VCRedist {
 }
 
 function Invoke-EnsureBuild {
-  $appBuild = Join-Path $Build "montaduo-app.exe"
+  $appBuild = Join-Path $Build "manduo-app.exe"
   if (Test-Path $appBuild) {
     Write-Output "Build output already present: $appBuild"
     return
   }
-  Write-Output "Build output missing; configuring and building montaduo-app..."
+  Write-Output "Build output missing; configuring and building manduo-app..."
   $vs = Get-VsInstallPath
   if (-not $vs) { throw "Visual Studio / Build Tools not found; cannot compile automatically." }
   $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
@@ -112,7 +106,7 @@ function Invoke-EnsureBuild {
   if (-not $ninja) { throw "ninja.exe not found via vswhere." }
   $cmakeDir = Split-Path $cmake -Parent
   $ninjaDir = Split-Path $ninja -Parent
-  $cmdPath = Join-Path $env:TEMP "montaduo-ensure-build.cmd"
+  $cmdPath = Join-Path $env:TEMP "manduo-ensure-build.cmd"
   $lines = @(
     "@echo off",
     "setlocal EnableExtensions",
@@ -120,15 +114,15 @@ function Invoke-EnsureBuild {
     "if errorlevel 1 exit /b 1",
     "set `"PATH=$cmakeDir;$ninjaDir;%PATH%`"",
     "cd /d `"$Repo`"",
-    "cmake --preset windows-msvc-x64-release -B `"$Build`" `"-DMONTADUO_THIRD_PARTY=$thirdParty`"",
+    "cmake --preset windows-msvc-x64-release -B `"$Build`" `"-DMANDUO_THIRD_PARTY=$thirdParty`"",
     "if errorlevel 1 exit /b 1",
-    "cmake --build `"$Build`" --target montaduo-app",
+    "cmake --build `"$Build`" --target manduo-app",
     "exit /b %ERRORLEVEL%"
   )
   Set-Content -Path $cmdPath -Value $lines -Encoding Ascii
   $p = Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", $cmdPath) -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow
   if ($p.ExitCode -ne 0) { throw "Build failed with exit $($p.ExitCode)" }
-  if (-not (Test-Path $appBuild)) { throw "Build finished but montaduo-app.exe is still missing at $appBuild" }
+  if (-not (Test-Path $appBuild)) { throw "Build finished but manduo-app.exe is still missing at $appBuild" }
 }
 
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
@@ -138,7 +132,7 @@ if ($EnsureBuild) {
 }
 
 $copied = @()
-foreach ($name in @("montaduo-cli.exe","montaduo-mcp.exe","montaduo-app.exe","montaduo-media-bench.exe","montaduo-domain-test.exe")) {
+foreach ($name in @("manduo-cli.exe","manduo-mcp.exe","manduo-app.exe","manduo-media-bench.exe","manduo-domain-test.exe")) {
   $src = Join-Path $Build $name
   if (Test-Path $src) {
     Copy-Safe $src (Join-Path $Dest $name)
@@ -172,13 +166,13 @@ if (Test-Path $skinsSrc) {
   $copied += "skins"
 }
 
-$qmlModuleSrc = Join-Path $Build "MontaDuo"
+$qmlModuleSrc = Join-Path $Build "Manduo"
 if (Test-Path $qmlModuleSrc) {
-  $qmlModuleDest = Join-Path $Dest "MontaDuo"
+  $qmlModuleDest = Join-Path $Dest "Manduo"
   if (Test-Path $qmlModuleDest) { Remove-Item $qmlModuleDest -Recurse -Force }
   Copy-Item $qmlModuleSrc -Destination $qmlModuleDest -Recurse -Force
-  $copied += "MontaDuo"
-  # The build-tree qmldir has a "prefer :/qt/qml/MontaDuo/" line. That prefix exists only
+  $copied += "Manduo"
+  # The build-tree qmldir has a "prefer :/qt/qml/Manduo/" line. That prefix exists only
   # inside a QTP0001-built exe. If the dest exe is still an older build (or was left running
   # and could not be replaced), prefer would point at a missing qrc path and Main would fail
   # to load. Drop prefer so the packaged folder's .qml files are used.
@@ -189,12 +183,7 @@ if (Test-Path $qmlModuleSrc) {
   }
 }
 
-$launcherSrc = Join-Path $Repo $LauncherName
-if (Test-Path $launcherSrc) {
-  Copy-Item $launcherSrc -Destination (Join-Path $Dest $LauncherName) -Force
-  $copied += $LauncherName
-}
-
+Copy-Item -LiteralPath (Join-Path $Repo 'scripts/verify-payload.ps1') -Destination $Dest -Force
 $redist = Find-VCRedist
 $destRedist = Join-Path $Dest "vc_redist.x64.exe"
 if ($redist) {
@@ -212,7 +201,7 @@ if (Test-Path $destRedist) {
 }
 
 # windeployqt if UI exists
-$app = Join-Path $Dest "montaduo-app.exe"
+$app = Join-Path $Dest "manduo-app.exe"
 $qtdir = if ($QtRoot) { $QtRoot } else { Join-Path $thirdParty "qt\6.8.3\msvc2022_64" }
 if ((Test-Path $app) -and (Test-Path "$qtdir\bin\windeployqt.exe")) {
   & "$qtdir\bin\windeployqt.exe" --release --qmldir (Join-Path $Repo "src\ui") $app
@@ -221,9 +210,8 @@ if ((Test-Path $app) -and (Test-Path "$qtdir\bin\windeployqt.exe")) {
 
 $pkgLines = @(
   "copied=$($copied -join ',')",
-  "launcher=$LauncherName",
   "vc_redist=$(if (Test-Path $destRedist) { 'vc_redist.x64.exe' } else { 'MISSING' })",
-  "start=Double-click $LauncherName to open MontaDuo. If the Visual C++ runtime is missing, the official installer is shown automatically; the app starts after a successful install.",
+  "start=Use the Manduo development launcher in dev-bgxiong-manduo after publication.",
   "note=Did not modify dev-bgxiong-ai-story."
 )
 if (Test-Path (Join-Path $Dest "mlt-7.dll")) {
@@ -234,8 +222,8 @@ Write-Output "Packaged to $Dest : $($copied -join ', ')"
 Write-Output "Did not touch any other folder under bgxiong-00-release."
 
 # Prove the packaged app, not just the build-dir exe, can load the QML module.
-$packagedApp = Join-Path $Dest "montaduo-app.exe"
-if (-not (Test-Path $packagedApp)) { throw "Packaged montaduo-app.exe is missing at $packagedApp" }
+$packagedApp = Join-Path $Dest "manduo-app.exe"
+if (-not (Test-Path $packagedApp)) { throw "Packaged manduo-app.exe is missing at $packagedApp" }
 $outLog = Join-Path $Dest "package-self-test.out.txt"
 $errLog = Join-Path $Dest "package-self-test.err.txt"
 $selfTest = if ($LaunchTestOnly) { "--self-test-launch" } else { "--self-test" }
@@ -255,19 +243,3 @@ if ($proc.ExitCode -ne 0) {
   throw "Packaged self-test failed with exit $($proc.ExitCode). See $outLog and $errLog"
 }
 Write-Output "packaged-self-test: qml root created, no Main-type error."
-
-$newApp = Join-Path $Dest "montaduo-app-new.exe"
-if ((Test-Path $newApp) -and ((Get-Item $newApp).LastWriteTime -gt (Get-Item $packagedApp).LastWriteTime)) {
-  $outLog2 = Join-Path $Dest "package-self-test-new.out.txt"
-  $errLog2 = Join-Path $Dest "package-self-test-new.err.txt"
-  $proc2 = Start-Process -FilePath $newApp -ArgumentList $selfTest -WorkingDirectory $Dest -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog2 -RedirectStandardError $errLog2
-  $combined2 = ""
-  if (Test-Path $outLog2) { $combined2 += (Get-Content $outLog2 -Raw -ErrorAction SilentlyContinue) }
-  if (Test-Path $errLog2) { $combined2 += (Get-Content $errLog2 -Raw -ErrorAction SilentlyContinue) }
-  Write-Output "packaged-self-test-new exit=$($proc2.ExitCode)"
-  if ($combined2) { Write-Output $combined2.TrimEnd() }
-  if ($combined2 -match "contains no type named Main") { throw "montaduo-app-new.exe self-test failed: no type named Main." }
-  if ($combined2 -notmatch "rootObjects=([1-9][0-9]*)") { throw "montaduo-app-new.exe self-test failed: rootObjects was not >= 1." }
-  if ($proc2.ExitCode -ne 0) { throw "montaduo-app-new.exe self-test failed with exit $($proc2.ExitCode)." }
-  Write-Output "packaged-self-test-new: qml root created, no Main-type error."
-}

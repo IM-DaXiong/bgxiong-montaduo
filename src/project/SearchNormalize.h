@@ -4,7 +4,7 @@
 #include <string_view>
 #include <vector>
 
-namespace montaduo::project {
+namespace manduo::project {
 
 // Normalize for matching: case-fold ASCII, unify full-width punctuation/letters to half-width,
 // keep original Unicode letters (including CJK) intact. Never invent missing fields.
@@ -103,4 +103,4 @@ inline std::vector<std::string> shortTokens(std::string_view normalized) {
     return tokens;
 }
 
-}  // namespace montaduo::project
+}  // namespace manduo::project

@@ -2,7 +2,7 @@
 
 #include <unordered_set>
 
-namespace montaduo {
+namespace manduo {
 
 MotionReferenceInventory MotionReferences::buildInventory(
     const std::string& sequenceId,
@@ -15,7 +15,7 @@ MotionReferenceInventory MotionReferences::buildInventory(
     inv.capturedAtMs = nowMs;
     if (!canEnumerate) {
         inv.state = "unknown";
-        inv.reason = unknownReason.empty() ? "montaduo_enumeration_unavailable" : unknownReason;
+        inv.reason = unknownReason.empty() ? "manduo_enumeration_unavailable" : unknownReason;
         return inv;
     }
     inv.state = "enumerated";
@@ -47,7 +47,7 @@ nlohmann::json MotionReferences::toJson(const MotionReferenceInventory& inv) {
     }
     return nlohmann::json{
         {"schemaVersion", 1},
-        {"endpointKind", "montaduo"},
+        {"endpointKind", "manduo"},
         {"sequenceId", inv.sequenceId},
         {"state", inv.state},
         {"reason", inv.reason.empty() ? nlohmann::json(nullptr) : nlohmann::json(inv.reason)},
@@ -56,4 +56,4 @@ nlohmann::json MotionReferences::toJson(const MotionReferenceInventory& inv) {
     };
 }
 
-} // namespace montaduo
+} // namespace manduo

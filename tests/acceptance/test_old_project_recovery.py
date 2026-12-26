@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory() as temp:
     base=pathlib.Path(temp)
     root=base/"中文工程"
     call(old,"create",root,"before","original")
-    db=root/"project.montaduo"
+    db=root/"project.manduo"
     with closing(sqlite3.connect(db)) as d:
         version=d.execute("select schema_version from project").fetchone()[0]
         assert version<6
@@ -28,11 +28,11 @@ with tempfile.TemporaryDirectory() as temp:
     call(new,"open",root)
     assert b"unsupported schema_version 6" in call(old,"open",root,fail=True)
     call(new,"open",root)
-    copies=list(root.glob("pre-v6-*.montaduo"))
+    copies=list(root.glob("pre-v6-*.manduo"))
     assert len(copies)==2
     for i,backup in enumerate(copies):
         dest=base/str(i)
         dest.mkdir()
-        shutil.copyfile(backup,dest/"project.montaduo")
+        shutil.copyfile(backup,dest/"project.manduo")
         call(old,"open",dest)
     print("PASS v%d -> interrupted rollback -> v6, old rejection, two old backups reopened"%version)

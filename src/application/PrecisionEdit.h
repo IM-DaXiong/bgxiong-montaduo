@@ -3,7 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct PrecisionEditRequest {
     std::string sequenceId{"seq-1"};
@@ -21,4 +21,4 @@ struct PrecisionEditRequest {
     source headroom, and link-group atomicity via ProjectStore::preview / commit. */
 nlohmann::json applyPrecisionEdit(project::ProjectStore& store, const PrecisionEditRequest& req);
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace montaduo::project {
+namespace manduo::project {
 namespace {
 
 void copyTree(const std::filesystem::path& from, const std::filesystem::path& to) {
@@ -55,7 +55,7 @@ static void copySnapshot(const std::filesystem::path& root_, const std::filesyst
         std::filesystem::equivalent(dest, root_)) {
         throw std::runtime_error("saveAs destination must differ from the open project");
     }
-    const auto target = dest / "project.montaduo";
+    const auto target = dest / "project.manduo";
     const auto relative = std::filesystem::weakly_canonical(dest).lexically_relative(
         std::filesystem::weakly_canonical(root_ / "media"));
     if (!relative.empty() && *relative.begin() != "..")
@@ -77,10 +77,10 @@ static void copySnapshot(const std::filesystem::path& root_, const std::filesyst
     check(opened,reader.get(),"open project snapshot");
     check(sqlite3_exec(reader.get(),"BEGIN; SELECT 1 FROM project LIMIT 1",nullptr,nullptr,nullptr),
           reader.get(),"pin project snapshot");
-    const auto pending = dest / "project.montaduo.saving";
+    const auto pending = dest / "project.manduo.saving";
     if (!std::filesystem::create_directory(pending))
         throw std::runtime_error("Destination has an unfinished project copy");
-    const auto copy = pending / "project.montaduo";
+    const auto copy = pending / "project.manduo";
     try {
         auto output = openDb(pathToUtf8(copy));
         auto* backup = sqlite3_backup_init(output.get(),"main",reader.get(),"main");
@@ -115,16 +115,16 @@ static void copySnapshot(const std::filesystem::path& root_, const std::filesyst
 }
 
 void ProjectStore::saveAs(const std::filesystem::path& destination) {
-    copySnapshot(root_,root_/"project.montaduo",destination,true);
+    copySnapshot(root_,root_/"project.manduo",destination,true);
 }
 
 void ProjectStore::saveRecovery(const std::filesystem::path& destination) {
-    copySnapshot(root_,root_/"project.montaduo",destination,false);
+    copySnapshot(root_,root_/"project.manduo",destination,false);
 }
 
 void ProjectStore::restoreRecovery(const std::filesystem::path& source, const std::filesystem::path& destination) {
     if (!std::filesystem::equivalent(source.parent_path().parent_path(),root_/".recovery") ||
-        source.filename()!="project.montaduo" || std::filesystem::is_symlink(source))
+        source.filename()!="project.manduo" || std::filesystem::is_symlink(source))
         throw std::runtime_error("Invalid recovery point");
     copySnapshot(root_,source,destination,true);
 }
@@ -134,17 +134,17 @@ int ProjectStore::package(const std::filesystem::path& destination) {
     const auto dest = fs::absolute(destination);
     if (fs::exists(dest)) throw std::runtime_error("Refusing to overwrite package");
     fs::create_directories(dest.parent_path());
-    auto stage = dest.parent_path() / (".montaduo-packing-" +
+    auto stage = dest.parent_path() / (".manduo-packing-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!fs::create_directory(stage)) throw std::runtime_error("Package already in progress");
     try {
-        copySnapshot(root_,root_/"project.montaduo",stage,false);
+        copySnapshot(root_,root_/"project.manduo",stage,false);
         fs::create_directory(stage/"media");
         fs::create_directory(stage/"exports");
         std::unordered_map<std::string,std::string> paths;
         nlohmann::json entries = nlohmann::json::array();
         {
-            auto db = openDb(pathToUtf8(stage/"project.montaduo"));
+            auto db = openDb(pathToUtf8(stage/"project.manduo"));
             Transaction tx(db.get());
             auto rows = prepare(db.get(),"SELECT media_object_id,relative_path,original_path,sha256 FROM media_object ORDER BY media_object_id");
             int rc;
@@ -183,8 +183,8 @@ int ProjectStore::package(const std::filesystem::path& destination) {
         std::ofstream out;
         out.exceptions(std::ios::badbit | std::ios::failbit);
         out.open(stage/"manifest.json",std::ios::binary);
-        out << nlohmann::json{{"format","montaduo-package-1"},{"media",entries},
-            {"projectSha256",sha256File(stage/"project.montaduo")}}.dump(2);
+        out << nlohmann::json{{"format","manduo-package-1"},{"media",entries},
+            {"projectSha256",sha256File(stage/"project.manduo")}}.dump(2);
         out.close();
         if (fs::exists(dest)) throw std::runtime_error("Refusing to overwrite package");
         fs::rename(stage,dest);
@@ -216,19 +216,19 @@ int ProjectStore::collectMedia() {
             const auto cand = root_ / relative;
             if (std::filesystem::exists(cand)) src = cand;
         }
-        if (src.empty() && !original.empty() && std::filesystem::exists(montaduo::pathFromUtf8(original))) src = montaduo::pathFromUtf8(original);
+        if (src.empty() && !original.empty() && std::filesystem::exists(manduo::pathFromUtf8(original))) src = manduo::pathFromUtf8(original);
         if (src.empty()) continue;
         if (!already || sha.empty() || sha == "unknown") sha = sha256File(src);
         const auto destRel = already && !relative.empty()
-            ? montaduo::pathFromUtf8(relative)
-            : std::filesystem::path("media") / (sha + montaduo::pathToUtf8(src.extension()));
+            ? manduo::pathFromUtf8(relative)
+            : std::filesystem::path("media") / (sha + manduo::pathToUtf8(src.extension()));
         const auto dest = root_ / destRel;
         if (!std::filesystem::exists(dest) || (!std::filesystem::equivalent(src, dest) && sha256File(dest) != sha)) {
             std::filesystem::create_directories(dest.parent_path());
             std::filesystem::copy_file(src, dest, std::filesystem::copy_options::overwrite_existing);
         }
         bytes = static_cast<int64_t>(std::filesystem::file_size(dest));
-        updates.emplace_back(id, montaduo::pathToUtf8(destRel), sha, original, bytes);
+        updates.emplace_back(id, manduo::pathToUtf8(destRel), sha, original, bytes);
         collected++;
     }
     stmt.reset();
@@ -474,7 +474,7 @@ void validateCanvas(const nlohmann::json& s, bool live) {
             require(!row.contains("available") || row.at("available")==true);
             const auto path=text(row.at("mediaPath"));
             require(path.rfind("\\\\",0)!=0 && path.rfind("//",0)!=0 && path.find("://")==std::string::npos
-                && montaduo::pathFromUtf8(path).is_absolute());
+                && manduo::pathFromUtf8(path).is_absolute());
             require(row.at("hasAudio").is_boolean());
             if (kind=="image") require(row.at("durationPts").is_null() && row.at("timeBase").is_null() && row.at("hasAudio")==false);
             else {
@@ -555,7 +555,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         if (item.contains("prompt")) rec.prompt = item["prompt"].get<std::string>();
         if (item.contains("mediaPath") && item["mediaPath"].is_string() && !item["mediaPath"].get<std::string>().empty()) {
             const auto mediaPath = item["mediaPath"].get<std::string>();
-            const auto path = montaduo::pathFromUtf8(mediaPath);
+            const auto path = manduo::pathFromUtf8(mediaPath);
             if (std::filesystem::exists(path) && std::filesystem::is_regular_file(path)) {
                 rec.originalPath = mediaPath;
                 rec.mediaObjectId = "media-" + rec.assetVersionId;
@@ -577,7 +577,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 if (rec.isCurrent) protectedNodes.insert(*rec.sourceNodeId);
                 continue;
             }
-            const auto path=montaduo::pathFromUtf8(*rec.originalPath);
+            const auto path=manduo::pathFromUtf8(*rec.originalPath);
             const auto knownPre = getAsset(rec.assetVersionId);
             if (liveMedia && knownPre && knownPre->sha256 && !liveMedia->at(rec.assetVersionId).sha256.empty() &&
                 *knownPre->sha256 == liveMedia->at(rec.assetVersionId).sha256 &&
@@ -598,7 +598,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 records.push_back(std::move(rec));
                 continue;
             }
-#ifdef MONTADUO_MEDIA_PROBE
+#ifdef MANDUO_MEDIA_PROBE
             const auto info = media::probeLocal(path);
             const bool picture = info.still, audio = info.audio && !info.video, video = info.video;
             const bool readable = info.frames>0;
@@ -619,7 +619,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 continue;
             }
         }
-#ifdef MONTADUO_MEDIA_PROBE
+#ifdef MANDUO_MEDIA_PROBE
         if (!mixed && rec.originalPath) {
             const auto info = media::probeLocal(pathFromUtf8(*rec.originalPath));
             if (info.frames>0) {
@@ -832,7 +832,7 @@ nlohmann::json ProjectStore::importCanvasReport(const nlohmann::json& snapshot, 
             bool hasPath = item.contains("mediaPath") && item["mediaPath"].is_string() && !item["mediaPath"].get<std::string>().empty();
             bool exists = false;
             if (hasPath) {
-                exists = std::filesystem::exists(montaduo::pathFromUtf8(item["mediaPath"].get<std::string>()));
+                exists = std::filesystem::exists(manduo::pathFromUtf8(item["mediaPath"].get<std::string>()));
             }
             if (!hasPath || !exists) {
                 ++missingMedia;
@@ -885,4 +885,4 @@ int ProjectStore::seedIndex(int count, const std::string& prefix) {
     return added;
 }
 
-}  // namespace montaduo::project
+}  // namespace manduo::project

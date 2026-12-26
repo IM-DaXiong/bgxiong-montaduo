@@ -2,7 +2,7 @@
 #include "project/Sha256.h"
 #include <fstream>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 nlohmann::json ProgramUpdate::parseLatest(const nlohmann::json& latest, const std::string& currentVersion,
                                           const std::string& platform) {
@@ -24,7 +24,7 @@ nlohmann::json ProgramUpdate::parseLatest(const nlohmann::json& latest, const st
 
 bool ProgramUpdate::verifySha256File(const std::filesystem::path& file, const std::string& expectedHex) {
     if (expectedHex.empty() || !std::filesystem::exists(file)) return false;
-    const auto actual = montaduo::project::sha256File(file);
+    const auto actual = manduo::project::sha256File(file);
     std::string exp = expectedHex;
     if (exp.rfind("sha256:", 0) == 0) exp = exp.substr(7);
     return actual == exp;
@@ -140,4 +140,4 @@ nlohmann::json ProgramUpdate::queryStatus(const nlohmann::json& args) {
             {"rules", rules}};
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

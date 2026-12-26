@@ -7,7 +7,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 // One writer session per absolute project directory. GUI, CLI and MCP must go through this.
 class Session {
@@ -69,4 +69,4 @@ private:
     std::unordered_map<std::string, std::weak_ptr<Session>> sessions_;
 };
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

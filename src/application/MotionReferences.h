@@ -5,10 +5,10 @@
 #include <string>
 #include <vector>
 
-namespace montaduo {
+namespace manduo {
 
 struct MotionReferenceRecord {
-    std::string holderKind = "montaduo_sequence";
+    std::string holderKind = "manduo_sequence";
     std::string holderId;
     std::string objectId;
     std::string filePath;
@@ -39,4 +39,4 @@ public:
     static nlohmann::json toJson(const MotionReferenceInventory& inv);
 };
 
-} // namespace montaduo
+} // namespace manduo

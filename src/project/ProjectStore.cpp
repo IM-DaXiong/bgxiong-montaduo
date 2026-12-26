@@ -28,7 +28,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace montaduo::project {
+namespace manduo::project {
 namespace {
 
 void waitRoughCutBarrier(const char* envName) {
@@ -187,13 +187,15 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
     if (width<16 || height<16 || width>8192 || height>8192 || width%2 || height%2)
         throw std::invalid_argument("Unsupported project dimensions");
     std::error_code ec;
+    if (std::filesystem::exists(directory / "project.montaduo"))
+        throw std::runtime_error("此目录已有旧版工程，请选择新目录。");
     std::filesystem::create_directories(directory, ec);
-    const auto dbPath = directory / "project.montaduo";
+    const auto dbPath = directory / "project.manduo";
     // Refuse any existing library file (including empty sentinels) or same-named directory before side dirs.
     if (std::filesystem::exists(dbPath)) {
         throw std::runtime_error("refusing to overwrite existing project at " + pathToUtf8(dbPath));
     }
-    const auto lockPath = directory / "project.montaduo.creating";
+    const auto lockPath = directory / "project.manduo.creating";
     FILE* lockFile = nullptr;
 #if defined(_WIN32)
     if (_wfopen_s(&lockFile, lockPath.wstring().c_str(), L"wxb") != 0 || lockFile == nullptr) {
@@ -273,14 +275,14 @@ ProjectStore ProjectStore::create(const std::filesystem::path& directory, const 
           "tracks");
     ensureBin(store.db_.get());
     ensureHistory(store.db_.get());
-    montaduo::application::ensureRoughCutSchema(store.db_.get());
+    manduo::application::ensureRoughCutSchema(store.db_.get());
     tx.commit();
     return store;
 }
 
 ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
-    const auto dbPath = directory / "project.montaduo";
-    if (!std::filesystem::exists(dbPath)) throw std::runtime_error("missing project.montaduo in " + directory.string());
+    const auto dbPath = directory / "project.manduo";
+    if (!std::filesystem::exists(dbPath)) throw std::runtime_error("missing project.manduo in " + directory.string());
     ProjectStore store;
     store.root_ = std::filesystem::absolute(directory);
     store.db_ = openDb(pathToUtf8(dbPath));
@@ -299,7 +301,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         // SQLite produces a consistent standalone copy, including committed WAL data.
         auto backup = prepare(store.db_.get(), "VACUUM INTO ?");
         const auto suffix = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
-        const auto safePath=pathToUtf8(directory / ("pre-v" + std::to_string(kSchemaVersion) + "-" + suffix + ".montaduo"));
+        const auto safePath=pathToUtf8(directory / ("pre-v" + std::to_string(kSchemaVersion) + "-" + suffix + ".manduo"));
         bindText(backup.get(),1,safePath);
         check(sqlite3_step(backup.get()), store.db_.get(), "backup before schema migration");
         backup.reset();
@@ -406,7 +408,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
                 nullptr, nullptr, nullptr), store.db_.get(), "create intent unique index");
         }
 
-        montaduo::application::ensureRoughCutSchema(store.db_.get());
+        manduo::application::ensureRoughCutSchema(store.db_.get());
         ensureBin(store.db_.get());
         // Rebuild FTS index using layered projection inside migration transaction
         check(sqlite3_exec(store.db_.get(), "DELETE FROM asset_fts; DELETE FROM short_token;", nullptr, nullptr, nullptr),
@@ -436,7 +438,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
         loadHistory(store.db_.get(), store.undo_, store.redo_);
         migrateTx.commit();
     } else {
-        montaduo::application::ensureRoughCutSchema(store.db_.get());
+        manduo::application::ensureRoughCutSchema(store.db_.get());
         ensureBin(store.db_.get());
         loadHistory(store.db_.get(), store.undo_, store.redo_);
     }
@@ -444,7 +446,7 @@ ProjectStore ProjectStore::open(const std::filesystem::path& directory) {
 }
 
 std::string ProjectStore::readCanvasProjectName(const std::filesystem::path& directory) {
-    const auto path = pathToUtf8(directory / "project.montaduo");
+    const auto path = pathToUtf8(directory / "project.manduo");
     sqlite3* raw = nullptr;
     const auto rc = sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
     DbPtr db(raw);
@@ -929,7 +931,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
     }
 
     if ((result.error=validateEdits(before,applied.sequence))) return result;
-    waitRoughCutBarrier("MONTADUO_ROUGHCUT_COMMIT_BARRIER");
+    waitRoughCutBarrier("MANDUO_ROUGHCUT_COMMIT_BARRIER");
     Transaction tx(db_.get());
     {
         auto existing = prepare(db_.get(), "SELECT status, receipt, payload FROM edit_batch WHERE request_id=?");
@@ -1102,7 +1104,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
     auto pending = undo_;
     stageUndo(pending, before.revision, before, batch.requestId);
     appendHistory(db_.get(), pending);
-    if (const char* crash = std::getenv("MONTADUO_TEST_CRASH")) {
+    if (const char* crash = std::getenv("MANDUO_TEST_CRASH")) {
         // Acceptance hook: abort without running Transaction::commit so WAL recovery
         // must restore the complete pre-transaction revision.
         if (std::string_view(crash) == "before_commit") {
@@ -1443,7 +1445,7 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
     }
     AssetVersionRecord rec = record;
     if (rec.mediaObjectId && rec.originalPath && rec.originalPath->size()) {
-        const auto mediaPath = montaduo::pathFromUtf8(*rec.originalPath);
+        const auto mediaPath = manduo::pathFromUtf8(*rec.originalPath);
         if (std::filesystem::exists(mediaPath)) {
             if (!rec.byteSize) rec.byteSize = static_cast<int64_t>(std::filesystem::file_size(mediaPath));
             if (!rec.sha256 || rec.sha256->empty() || *rec.sha256 == "unknown") rec.sha256 = sha256File(mediaPath);
@@ -1758,10 +1760,10 @@ static AssetVersionRecord readBinAsset(const StmtPtr& stmt, const std::filesyste
         }
     }
     if (r.relativePath) {
-        const auto retained = root_ / montaduo::pathFromUtf8(*r.relativePath);
+        const auto retained = root_ / manduo::pathFromUtf8(*r.relativePath);
         std::error_code ec;
         if (std::filesystem::is_regular_file(retained,ec))
-            r.originalPath = montaduo::pathToUtf8(retained);
+            r.originalPath = manduo::pathToUtf8(retained);
     }
     return r;
 }
@@ -2191,4 +2193,4 @@ int ProjectStore::audioChannels() const {
     return 2;
 }
 
-}  // namespace montaduo::project
+}  // namespace manduo::project

@@ -1,4 +1,4 @@
-"""Real MontaDuo stdio discovery, optional Creator bundle, edit/replace/export/undo."""
+"""Real Manduo stdio discovery, optional Creator bundle, edit/replace/export/undo."""
 import hashlib
 import json
 from pathlib import Path
@@ -61,7 +61,7 @@ def exercise(proc, work, real_bundle=None):
             return response["result"]
 
     def call(name, **args):
-        res = rpc("tools/call", dict(name="montaduo_" + name, arguments=args))
+        res = rpc("tools/call", dict(name="manduo_" + name, arguments=args))
         return json.loads(res["content"][0]["text"])
 
     def success(name, **args):
@@ -78,8 +78,8 @@ def exercise(proc, work, real_bundle=None):
         info = success(tool)["motionTemplates"]
         assert info["optional"] and info["importTool"] in tools and set(info["editTools"]) <= tools
         assert "motion.library.list" in info["instructions"]
-    guide = rpc("resources/read", {"uri": "montaduo://docs/connect"})["contents"][0]["text"]
-    assert "montaduo_import_motion_card" in guide and "motion.bundle.export" in guide
+    guide = rpc("resources/read", {"uri": "manduo://docs/connect"})["contents"][0]["text"]
+    assert "manduo_import_motion_card" in guide and "motion.bundle.export" in guide
     print("discovery OK", len(tools), flush=True)
 
     def dump():
@@ -259,7 +259,7 @@ def exercise(proc, work, real_bundle=None):
 
 def main():
     exe = Path(sys.argv[1]).resolve()
-    with tempfile.TemporaryDirectory(prefix="montaduo-motion-") as temp:
+    with tempfile.TemporaryDirectory(prefix="manduo-motion-") as temp:
         with subprocess.Popen([str(exe)], cwd=exe.parent, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True, encoding="utf-8") as proc:
             try:

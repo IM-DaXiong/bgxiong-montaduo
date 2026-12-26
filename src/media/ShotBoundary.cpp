@@ -14,7 +14,7 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
-namespace montaduo::media::detail {
+namespace manduo::media::detail {
 
 struct FrameFeature {
     int64_t frameIndex{0};
@@ -389,5 +389,5 @@ bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const Source
     return true;
 }
 
-}  // namespace montaduo::media::detail
+}  // namespace manduo::media::detail
 

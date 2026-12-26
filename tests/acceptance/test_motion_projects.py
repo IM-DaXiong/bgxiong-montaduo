@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M24 P5/V5 Montaduo motion project, media catalog, and reference inventory contract acceptance (A10/A16/A28/A45)."""
+"""M24 P5/V5 Manduo motion project, media catalog, and reference inventory contract acceptance (A10/A16/A28/A45)."""
 import pathlib
 import sys
 
@@ -20,7 +20,7 @@ def main() -> int:
     )
     assert_contains(
         APP / "MotionReferences.cpp",
-        ["montaduo", "enumerated"],
+        ["manduo", "enumerated"],
         "MotionReferences",
     )
     assert_contains(

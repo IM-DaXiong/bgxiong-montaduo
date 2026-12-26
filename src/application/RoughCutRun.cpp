@@ -9,7 +9,7 @@
 #include <random>
 #include <stdexcept>
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 void waitBarrier(const char* envName) {
@@ -442,7 +442,7 @@ nlohmann::json RoughCutRun::stop(const std::string& runId) {
         // Idempotent: same terminal snapshot.
         return {{"ok", true}, {"run", toJson(*snap)}, {"idempotent", true}};
     }
-    waitBarrier("MONTADUO_ROUGHCUT_STOP_BARRIER");
+    waitBarrier("MANDUO_ROUGHCUT_STOP_BARRIER");
     Transaction tx(store_.raw());
     auto mark = prepare(store_.raw(), "UPDATE roughcut_run SET status='stopping', updated_at=? WHERE run_id=? AND status IN ('running','waiting')");
     bindText(mark.get(), 1, nowIso());
@@ -563,4 +563,4 @@ nlohmann::json RoughCutRun::musicLink(const std::string& runId) const {
     return {{"ok", true}, {"link", link}};
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

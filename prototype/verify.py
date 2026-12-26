@@ -11,7 +11,7 @@ with sync_playwright() as playwright:
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(url)
     page.wait_for_selector(".asset")
-    assert page.title().endswith("MontaDuo")
+    assert page.title().endswith("Manduo")
     assert page.locator("[data-split]").count() == 4
     for key, selector, axis in [
         ("pool", "aside", "width"), ("monitors", ".deck", "width"),

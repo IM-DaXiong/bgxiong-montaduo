@@ -4,7 +4,7 @@
 #include <set>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 SourceTime sourceAtFrame(const SourceTime& base, int64_t deltaFrames, const Rational& fps) {
@@ -227,4 +227,4 @@ nlohmann::json applyPrecisionEdit(project::ProjectStore& store, const PrecisionE
     return out;
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

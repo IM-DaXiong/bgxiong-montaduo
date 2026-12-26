@@ -1,7 +1,7 @@
 #include "RulePackUpdate.h"
 #include <fstream>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 nlohmann::json RulePackUpdate::readActive(const std::filesystem::path& activeFile) {
     if (!std::filesystem::exists(activeFile)) {
@@ -28,4 +28,4 @@ nlohmann::json RulePackUpdate::planSwitch(const nlohmann::json& active,
     return {{"ok", true}, {"active", next}, {"switched", true}};
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

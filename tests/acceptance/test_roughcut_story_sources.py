@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-mcp")
+MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-mcp")
 
 
 def rpc(messages):
@@ -33,7 +33,7 @@ def payload(replies, id_):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="montaduo-story-src-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-story-src-") as raw:
         root = Path(raw)
         proj = root / "proj"
         media = root / "有中文" / "clip.mp4"
@@ -72,11 +72,11 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "story-src", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_create_project",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_create_project",
                                                          "arguments": {"path": str(proj), "projectId": "story-p1", "name": "Story"}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_import_canvas",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_import_canvas",
                                                          "arguments": {"snapshot": snap, "refreshCurrent": True}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_import_canvas",
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_import_canvas",
                                                          "arguments": {"snapshot": snap, "refreshCurrent": True}}},
         ])
         assert payload(created, 2)["ok"]
@@ -92,8 +92,8 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "story-src", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_import_canvas",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_import_canvas",
                                                          "arguments": {"snapshot": partial, "refreshCurrent": True}}},
         ])
         denied = payload(refused, 3)

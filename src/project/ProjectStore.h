@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace montaduo::project {
+namespace manduo::project {
 
 enum class MediaKind { Video, Audio, Image };
 void validateCanvas(const nlohmann::json& snapshot, bool live);
@@ -186,7 +186,7 @@ public:
     int pictureWidth() const;
     int pictureHeight() const;
     int audioChannels() const;
-    std::filesystem::path databasePath() const { return root_ / "project.montaduo"; }
+    std::filesystem::path databasePath() const { return root_ / "project.manduo"; }
     std::filesystem::path mediaDir() const { return root_ / "media"; }
     std::filesystem::path exportsDir() const { return root_ / "exports"; }
 
@@ -274,4 +274,4 @@ private:
     HistoryStack redo_;
 };
 
-}  // namespace montaduo::project
+}  // namespace manduo::project

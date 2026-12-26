@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct RoughCutCandidate {
     std::string candidateId;
@@ -40,4 +40,4 @@ private:
     std::string sqlText_;
 };
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

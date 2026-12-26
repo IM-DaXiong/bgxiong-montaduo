@@ -16,7 +16,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 }
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -288,6 +288,6 @@ Json importMotionCard(project::ProjectStore& store, const Json& request) {
     Json batch{{"projectId",projectId},{"sequenceId",seq.sequenceId},{"expectedRevision",revision},
                {"requestId", "motion-" + sha256Bytes(ops.dump() + std::to_string(revision))},{"operations",ops}};
     return {{"ok",true},{"assetVersionId",versionId},{"origin",origin},{"clipId",clipId},{"trackId",trackId},
-            {"batch",batch},{"timelineChanged",false},{"nextAction","montaduo_preview_edit"}};
+            {"batch",batch},{"timelineChanged",false},{"nextAction","manduo_preview_edit"}};
 }
-} // namespace montaduo::application
+} // namespace manduo::application

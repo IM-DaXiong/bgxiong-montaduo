@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-mcp")
+MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-mcp")
 SKILL = {"skillId": "story-trailer-roughcut", "skillVersion": "0.0.1", "skillDigest": "sha256:stop"}
 
 
@@ -40,13 +40,13 @@ def open_flow(path, extra):
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                      "clientInfo": {"name": "stop-race", "version": "1"}}},
         {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(path)}}},
+        {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(path)}}},
         *extra,
     ]
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="montaduo-stop-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-stop-") as raw:
         root = Path(raw)
         proj = root / "proj"
         # create + start
@@ -54,9 +54,9 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "stop-race", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_create_project",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_create_project",
                                                          "arguments": {"path": str(proj), "projectId": "stop-p1", "name": "Stop"}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **SKILL}}},
         ])
         assert payload(created, 2)["ok"]
@@ -67,15 +67,15 @@ def main():
 
         # Double stop idempotent
         stop = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": run_id}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": run_id}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
         ]))
         assert payload(stop, 3)["run"]["status"] == "stopped"
         assert payload(stop, 4).get("idempotent")
 
         # New run for races
         started = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **SKILL}}},
         ]))
         run_id = payload(started, 3)["run"]["runId"]
@@ -87,7 +87,7 @@ def main():
 
         def do_commit():
             env = os.environ.copy()
-            env["MONTADUO_ROUGHCUT_COMMIT_BARRIER"] = str(barrier_commit)
+            env["MANDUO_ROUGHCUT_COMMIT_BARRIER"] = str(barrier_commit)
             batch = {
                 "requestId": "race-commit",
                 "projectId": "stop-p1",
@@ -97,16 +97,16 @@ def main():
                 "operations": [],
             }
             replies = rpc(open_flow(proj, [
-                {"id": 3, "method": "tools/call", "params": {"name": "montaduo_commit_edit",
+                {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit",
                                                              "arguments": {"runId": run_id, "batch": batch}}},
             ]), env=env)
             results["commit"] = payload(replies, 3)
 
         def do_stop():
             env = os.environ.copy()
-            env["MONTADUO_ROUGHCUT_STOP_BARRIER"] = str(barrier_stop)
+            env["MANDUO_ROUGHCUT_STOP_BARRIER"] = str(barrier_stop)
             replies = rpc(open_flow(proj, [
-                {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": run_id}}},
+                {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
             ]), env=env)
             results["stop"] = payload(replies, 3)
 
@@ -129,7 +129,7 @@ def main():
         barrier_commit.unlink(missing_ok=True)
         barrier_stop.unlink(missing_ok=True)
         started = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **SKILL}}},
         ]))
         run_id = payload(started, 3)["run"]["runId"]
@@ -148,12 +148,12 @@ def main():
 
         # Late commit after stop still refused; status idempotent
         late = rpc(open_flow(proj, [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {
                 "runId": run_id,
                 "batch": {"requestId": "late", "projectId": "stop-p1", "sequenceId": "seq-1",
                           "expectedRevision": results["commit"]["revision"], "operations": []},
             }}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": run_id}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
         ]))
         assert not payload(late, 3).get("ok")
         assert payload(late, 4).get("idempotent")

@@ -13,12 +13,12 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-CLI = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / "build/windows-msvc-x64-release/montaduo-cli.exe")
+CLI = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / "build/windows-msvc-x64-release/manduo-cli.exe")
 FIXTURE = Path(
     sys.argv[2] if len(sys.argv) > 2 else REPO / "tests/fixtures/media/p0_1080p24_hardcuts.mp4"
 )
 LONGGOP = REPO / "tests/fixtures/media/p0_1080p24_longgop.mp4"
-MLT_PREFIX = Path(os.environ.get("MONTADUO_MLT_PREFIX", str(REPO.parent / "montaduo-third-party" / "prefix" / "mlt")))
+MLT_PREFIX = Path(os.environ.get("MANDUO_MLT_PREFIX", str(REPO.parent / "manduo-third-party" / "prefix" / "mlt")))
 EXPECTED = [24, 48, 72]
 OUT_DIR = REPO / "build" / "p4-cuts"
 FFMPEG = os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
@@ -26,7 +26,7 @@ FFMPEG = os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
 
 def prepare_env() -> None:
     prefix = MLT_PREFIX
-    os.environ["MONTADUO_MLT_PREFIX"] = str(prefix)
+    os.environ["MANDUO_MLT_PREFIX"] = str(prefix)
     repo = prefix / "lib" / "mlt"
     if not repo.exists():
         repo = prefix / "lib" / "mlt-7"
@@ -147,7 +147,7 @@ def main() -> int:
         print("fixture missing", FIXTURE, file=sys.stderr)
         return 2
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="montaduo-p4-", dir=str(OUT_DIR)))
+    work = Path(tempfile.mkdtemp(prefix="manduo-p4-", dir=str(OUT_DIR)))
     evidence: dict = {"work": str(work), "fixture": str(FIXTURE), "cli": str(CLI)}
 
     created = run(["create", str(work / "proj"), "p4cuts", "P4 Cuts"])

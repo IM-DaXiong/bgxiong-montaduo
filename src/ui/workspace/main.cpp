@@ -58,8 +58,8 @@
 #include <windows.h>
 #endif
 
-static QString montaduoRepoRoot() {
-    const QByteArray env = qgetenv("MONTADUO_REPO");
+static QString manduoRepoRoot() {
+    const QByteArray env = qgetenv("MANDUO_REPO");
     if (!env.isEmpty()) {
         const QString fromEnv = QDir(QString::fromLocal8Bit(env)).absolutePath();
         if (QFileInfo::exists(QDir(fromEnv).filePath(QStringLiteral("CMakeLists.txt")))) return fromEnv;
@@ -76,7 +76,7 @@ static QString montaduoRepoRoot() {
 }
 
 static QString repoFile(const char* relative) {
-    const QString root = montaduoRepoRoot();
+    const QString root = manduoRepoRoot();
     if (root.isEmpty()) return {};
     return QDir(root).filePath(QString::fromUtf8(relative));
 }
@@ -100,7 +100,7 @@ static std::map<std::string, std::pair<int, int>> clipRanges(const QString& sequ
 }
 
 static int runEditSelfTest(Backend& backend) {
-    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-edits"));
+    const QString dir = QDir::temp().filePath(QStringLiteral("manduo-self-test-edits"));
     QDir(dir).removeRecursively();
     if (!backend.createProject(dir, "edit-test", "Edit Test")) {
         std::cout << "createProject failed: " << backend.statusText().toStdString() << "\n";
@@ -183,7 +183,7 @@ static int runEditSelfTest(Backend& backend) {
     if (std::none_of(after.begin(),after.end(),[](const auto& entry) {
             return entry.second==std::make_pair(40,54);
         })) return 12;
-    std::cout << "MontaDuo edit self-test: ripple, undo, delete, trim, insert passed\n";
+    std::cout << "Manduo edit self-test: ripple, undo, delete, trim, insert passed\n";
     QDir(dir).removeRecursively();
     return 0;
 }
@@ -232,41 +232,41 @@ static int runActionSelfTest(Backend& backend) {
         ok = false;
     }
     if (!ok) return 13;
-    std::cout << "MontaDuo action self-test: official actionId map present\n";
+    std::cout << "Manduo action self-test: official actionId map present\n";
     return 0;
 }
 
 static int runSkinSelfTest(Backend& backend) {
     std::cout << "skinId=" << backend.skinId().toStdString()
               << " accent=" << backend.skinToken("accent").toStdString() << "\n";
-    if (backend.skinId() == "montaduo-offline-dark" && backend.skinToken("accent") != "#ff9858") {
+    if (backend.skinId() == "manduo-offline-dark" && backend.skinToken("accent") != "#ff9858") {
         std::cout << "official skin accent expected #ff9858, got " << backend.skinToken("accent").toStdString() << "\n";
         return 14;
     }
-    const auto cacheDir = QDir::temp().filePath("montaduo-skin-self-test");
+    const auto cacheDir = QDir::temp().filePath("manduo-skin-self-test");
     QDir(cacheDir).removeRecursively();
     QDir().mkpath(cacheDir);
     const auto cache = cacheDir + "/current.json";
-    qputenv("MONTADUO_SKIN_CACHE", cache.toUtf8());
+    qputenv("MANDUO_SKIN_CACHE", cache.toUtf8());
     backend.reloadSkin();
     const auto baselineAccent = backend.skinToken("accent");
     const auto baselineId = backend.skinId();
     std::cout << "reloaded bundled/cache skinId=" << baselineId.toStdString()
               << " accent=" << baselineAccent.toStdString() << "\n";
-    if (baselineId == "montaduo-offline-dark" && baselineAccent != "#ff9858") {
+    if (baselineId == "manduo-offline-dark" && baselineAccent != "#ff9858") {
         std::cout << "bundled official accent expected #ff9858, got " << baselineAccent.toStdString() << "\n";
         return 14;
     }
     const auto altPath = cacheDir + "/alt.json";
     QFile alt(altPath);
     if (!alt.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 14;
-    alt.write("{\"schemaVersion\":1,\"skinId\":\"montaduo-hotswap-test\",\"revision\":2,\"tokens\":{\"bg\":\"#101010\",\"accent\":\"#ff00aa\",\"text\":\"#ffffff\"}}");
+    alt.write("{\"schemaVersion\":1,\"skinId\":\"manduo-hotswap-test\",\"revision\":2,\"tokens\":{\"bg\":\"#101010\",\"accent\":\"#ff00aa\",\"text\":\"#ffffff\"}}");
     alt.close();
     if (!backend.applySkinFile(altPath)) {
         std::cout << "applySkinFile failed: " << backend.statusText().toStdString() << "\n";
         return 14;
     }
-    if (backend.skinToken("accent") != "#ff00aa" || backend.skinId() != "montaduo-hotswap-test") {
+    if (backend.skinToken("accent") != "#ff00aa" || backend.skinId() != "manduo-hotswap-test") {
         std::cout << "hot-swap did not apply, accent=" << backend.skinToken("accent").toStdString() << "\n";
         return 14;
     }
@@ -286,9 +286,9 @@ static int runSkinSelfTest(Backend& backend) {
     }
     std::cout << "fallback skinId=" << backend.skinId().toStdString()
               << " accent=" << backend.skinToken("accent").toStdString() << "\n";
-    qputenv("MONTADUO_SKIN_CACHE", "");
+    qputenv("MANDUO_SKIN_CACHE", "");
     QDir(cacheDir).removeRecursively();
-    std::cout << "MontaDuo skin self-test: hot-swap and corrupt-cache fallback passed\n";
+    std::cout << "Manduo skin self-test: hot-swap and corrupt-cache fallback passed\n";
     return 0;
 }
 
@@ -306,7 +306,7 @@ static int runAuditionSelfTest(Backend& backend) {
     std::cout << "audition=" << backend.lastAuditionJson().toStdString() << "\n";
     const auto doc = QJsonDocument::fromJson(backend.lastAuditionJson().toUtf8()).object();
     if (!doc.value("deviceOpened").toBool()) return 16;
-    std::cout << "MontaDuo audition self-test: default playback device opened and samples written\n";
+    std::cout << "Manduo audition self-test: default playback device opened and samples written\n";
     return 0;
 }
 
@@ -380,17 +380,17 @@ static int runLayoutSelfTest(QGuiApplication& app, QQmlApplicationEngine& engine
         std::cout << "layout: QML root still empty after wait\n";
         return 17;
     }
-    const QString scale = qEnvironmentVariable("MONTADUO_LAYOUT_SCALE", QStringLiteral("native"));
+    const QString scale = qEnvironmentVariable("MANDUO_LAYOUT_SCALE", QStringLiteral("native"));
     const int rc = runLayoutPass(app, engine, outDir, scale);
     if (rc != 0) return rc;
-    if (childOnly || !qEnvironmentVariable("MONTADUO_LAYOUT_SCALE").isEmpty()) {
-        std::cout << "MontaDuo layout self-test: " << scale.toStdString() << " widths passed\n";
+    if (childOnly || !qEnvironmentVariable("MANDUO_LAYOUT_SCALE").isEmpty()) {
+        std::cout << "Manduo layout self-test: " << scale.toStdString() << " widths passed\n";
         return 0;
     }
     QProcess proc;
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert("QT_SCALE_FACTOR", "1.5");
-    env.insert("MONTADUO_LAYOUT_SCALE", "1.5");
+    env.insert("MANDUO_LAYOUT_SCALE", "1.5");
     proc.setProcessEnvironment(env);
     proc.setProgram(QCoreApplication::applicationFilePath());
     proc.setArguments({QStringLiteral("--self-test-layout"), outDir, QStringLiteral("--layout-child")});
@@ -406,7 +406,7 @@ static int runLayoutSelfTest(QGuiApplication& app, QQmlApplicationEngine& engine
     if (!err.isEmpty()) std::cout << err.toStdString();
     std::cout << "layout_child_exit=" << proc.exitCode() << "\n";
     if (proc.exitCode() != 0) return 19;
-    std::cout << "MontaDuo layout self-test: 1024/1440/1920 and 150% scale passed\n";
+    std::cout << "Manduo layout self-test: 1024/1440/1920 and 150% scale passed\n";
     return 0;
 }
 
@@ -696,13 +696,13 @@ static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
         }
     }
     if (!ok) return 22;
-    std::cout << "MontaDuo UI inspect: prototype header, action bar, full-width timeline, footer, bin, splitters, frameless window controls present\n";
+    std::cout << "Manduo UI inspect: prototype header, action bar, full-width timeline, footer, bin, splitters, frameless window controls present\n";
     return 0;
 }
 
 
 static int runPlanRemainderSelfTest(Backend& backend) {
-    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-plan"));
+    const QString dir = QDir::temp().filePath(QStringLiteral("manduo-self-test-plan"));
     QDir(dir).removeRecursively();
     if (!backend.createProject(dir, "plan-test", "Plan Test")) {
         std::cout << "plan-test createProject failed: " << backend.statusText().toStdString() << "\n";
@@ -913,13 +913,13 @@ static int runPlanRemainderSelfTest(Backend& backend) {
     }
 
     QDir(dir).removeRecursively();
-    std::cout << "MontaDuo plan remainder self-test: canvas, link/unlink, add-track, filmstrip/waveform, preview, alias-undo passed\n";
+    std::cout << "Manduo plan remainder self-test: canvas, link/unlink, add-track, filmstrip/waveform, preview, alias-undo passed\n";
     return 0;
 }
 
 
 static int runImportPathSelfTest(Backend& backend) {
-    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-import-cjk"));
+    const QString dir = QDir::temp().filePath(QStringLiteral("manduo-self-test-import-cjk"));
     QDir(dir).removeRecursively();
     if (!backend.createProject(dir, "import-cjk", QString::fromUtf8("导入中文路径"))) {
         std::cout << "import-cjk createProject failed: " << backend.statusText().toStdString() << "\n";
@@ -985,13 +985,13 @@ static int runImportPathSelfTest(Backend& backend) {
         return 43;
     }
     QDir(dir).removeRecursively();
-    std::cout << "MontaDuo import path self-test: CJK disk names via importFiles and importUrls passed\n";
+    std::cout << "Manduo import path self-test: CJK disk names via importFiles and importUrls passed\n";
     return 0;
 }
 
 
 static int runThumbCacheSelfTest(Backend& backend) {
-    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-thumbs"));
+    const QString dir = QDir::temp().filePath(QStringLiteral("manduo-self-test-thumbs"));
     QDir(dir).removeRecursively();
     if (!backend.createProject(dir, "thumbs", "Thumb Cache")) {
         std::cout << "thumb createProject failed: " << backend.statusText().toStdString() << "\n";
@@ -1080,14 +1080,14 @@ static int runThumbCacheSelfTest(Backend& backend) {
         return 54;
     }
     QDir(dir).removeRecursively();
-    std::cout << "MontaDuo thumb cache self-test: generate, reopen reuse, invalidate passed\n";
+    std::cout << "Manduo thumb cache self-test: generate, reopen reuse, invalidate passed\n";
     return 0;
 }
 
 static bool waitUntil(Backend&, const std::function<bool()>&, int);
 
 static int runBinSelfTest(Backend& backend) {
-    const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-bin"));
+    const QString dir = QDir::temp().filePath(QStringLiteral("manduo-self-test-bin"));
     QDir(dir).removeRecursively();
     if (!backend.createProject(dir, "bin-test", "Bin Test")) {
         std::cout << "createProject failed: " << backend.statusText().toStdString() << "\n";
@@ -1180,7 +1180,7 @@ static int runBinSelfTest(Backend& backend) {
         return 26;
     }
     QDir(dir).removeRecursively();
-    std::cout << "MontaDuo bin self-test: import, list, arrange-by-shot, drop-on-timeline passed\n";
+    std::cout << "Manduo bin self-test: import, list, arrange-by-shot, drop-on-timeline passed\n";
     const int plan = runPlanRemainderSelfTest(backend);
     if (plan != 0) return plan;
     const int imported = runImportPathSelfTest(backend);
@@ -1379,7 +1379,7 @@ static int runCanvasSyncSelfTest(Backend& backend) {
         return 103;
     }
 
-    std::cout << "MontaDuo canvas-sync self-test: fullMs=" << fullMs
+    std::cout << "Manduo canvas-sync self-test: fullMs=" << fullMs
               << " hotMs=" << hotMs
               << " status=" << backend.statusText().toStdString()
               << " diag=" << backend.syncDiagJson().toStdString() << "\n";
@@ -1392,7 +1392,7 @@ static int runProjectSwitchSelfTest(Backend& backend) {
         std::cout << "project-switch fixture temp dir failed\n";
         return 40;
     }
-    const QString settingsPath = QDir(fixture.path()).filePath(QStringLiteral("montaduo-test.ini"));
+    const QString settingsPath = QDir(fixture.path()).filePath(QStringLiteral("manduo-test.ini"));
     backend.setSettingsFileForTest(settingsPath);
     backend.setRememberRecentEnabled(true);
 
@@ -1457,7 +1457,7 @@ static int runProjectSwitchSelfTest(Backend& backend) {
         std::cout << "open empty dir should fail\n";
         return 48;
     }
-    if (!backend.statusText().contains(QStringLiteral("project.montaduo"))
+    if (!backend.statusText().contains(QStringLiteral("project.manduo"))
         && !backend.statusText().contains(QStringLiteral("不是剪辑工程"))) {
         std::cout << "missing library message unexpected: " << backend.statusText().toStdString() << "\n";
         return 49;
@@ -1466,7 +1466,7 @@ static int runProjectSwitchSelfTest(Backend& backend) {
     // Refuse overwrite including empty sentinel
     const QString occupied = cleanDir(QStringLiteral("occupied"));
     {
-        QFile f(QDir(occupied).filePath(QStringLiteral("project.montaduo")));
+        QFile f(QDir(occupied).filePath(QStringLiteral("project.manduo")));
         if (!f.open(QIODevice::WriteOnly)) {
             std::cout << "cannot create empty sentinel\n";
             return 50;
@@ -1518,7 +1518,7 @@ static int runProjectSwitchSelfTest(Backend& backend) {
     }
 
     // Self-test must not write production keys: ensure override file used
-    QSettings prod(QStringLiteral("BGXiong"), QStringLiteral("MontaDuo"));
+    QSettings prod(QStringLiteral("BGXiong"), QStringLiteral("Manduo"));
     const auto prodRecent = prod.value(QStringLiteral("recentProjects"));
     Q_UNUSED(prodRecent);
 
@@ -1648,7 +1648,7 @@ static int runProjectSwitchSelfTest(Backend& backend) {
     }
 
 
-    std::cout << "MontaDuo project-switch self-test: recent, refuse, open, persist passed\n";
+    std::cout << "Manduo project-switch self-test: recent, refuse, open, persist passed\n";
     return 0;
 }
 
@@ -1729,7 +1729,7 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
         QCoreApplication::processEvents();
     };
 #ifdef _WIN32
-    if (qEnvironmentVariableIntValue("MONTADUO_NATIVE_CURSOR_QA")) {
+    if (qEnvironmentVariableIntValue("MANDUO_NATIVE_CURSOR_QA")) {
         struct RestoreCursor {
             QPoint position = QCursor::pos();
             ~RestoreCursor() { QCursor::setPos(position); }
@@ -1940,7 +1940,7 @@ static int runTooltipSelfTest(QQuickWindow& window, const QString& evidence) {
     send(QEvent::MouseButtonRelease, point, Qt::LeftButton, Qt::NoButton);
     auto* menu = window.findChild<QObject*>("headerExportMenu");
     if (!menu || !waitFor([&] { return menu->property("visible").toBool() && !visibleBubble(); }, 500)) return 83;
-    std::cout << "MontaDuo tooltip self-test: delay, motion, edge anchor, transport, asset view, keyboard focus and click passed\n";
+    std::cout << "Manduo tooltip self-test: delay, motion, edge anchor, transport, asset view, keyboard focus and click passed\n";
     return 0;
 }
 
@@ -1968,10 +1968,10 @@ int main(int argc, char* argv[]) {
     }
 #endif
     QGuiApplication app(argc, argv);
-    app.setWindowIcon(QIcon(QStringLiteral(":/montaduo.png")));
+    app.setWindowIcon(QIcon(QStringLiteral(":/manduo.png")));
     QQuickStyle::setStyle(QStringLiteral("Fusion"));
     QCoreApplication::setOrganizationName("BGXiong");
-    QCoreApplication::setApplicationName("MontaDuo");
+    QCoreApplication::setApplicationName("Manduo");
 
     QString openPath;
     QString hostCanvas;
@@ -1993,8 +1993,8 @@ int main(int argc, char* argv[]) {
     bool selfTestCanvasSync = false;
     QString evidence = repoFile("build/p0-gates/monitors");
     QString layoutOut = repoFile("build/p3-layout");
-    if (evidence.isEmpty()) evidence = QDir::temp().filePath(QStringLiteral("montaduo-monitors"));
-    if (layoutOut.isEmpty()) layoutOut = QDir::temp().filePath(QStringLiteral("montaduo-layout"));
+    if (evidence.isEmpty()) evidence = QDir::temp().filePath(QStringLiteral("manduo-monitors"));
+    if (layoutOut.isEmpty()) layoutOut = QDir::temp().filePath(QStringLiteral("manduo-layout"));
     const auto arguments = app.arguments();
     for (int i = 1; i < arguments.size(); ++i) {
         const auto& a = arguments[i];
@@ -2063,11 +2063,11 @@ int main(int argc, char* argv[]) {
         }
         auto diag = QJsonDocument::fromJson(backend.syncDiagJson().toUtf8()).object();
         diag["prompts"] = prompts;
-        diag["cache"] = montaduo::canvas_sync::projectCachePath(id);
+        diag["cache"] = manduo::canvas_sync::projectCachePath(id);
         diag["title"] = backend.assetDisplayName(version);
         diag["savedEdit"] = backend.binJson().contains("saved-edit");
         const auto media = QDir(backend.projectPath() + "/media").entryInfoList(QDir::Files);
-        if (!media.isEmpty()) diag["mediaSha"] = montaduo::canvas_sync::sha256HexFile(media.first().absoluteFilePath());
+        if (!media.isEmpty()) diag["mediaSha"] = manduo::canvas_sync::sha256HexFile(media.first().absoluteFilePath());
         std::cout << "reopen " << QJsonDocument(diag).toJson(QJsonDocument::Compact).toStdString() << std::endl;
         return diag["liveCanvasId"].toString() == id && !media.isEmpty() ? 0 : 384;
     }
@@ -2154,7 +2154,7 @@ int main(int argc, char* argv[]) {
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
         if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"asr","Test",320,180,24,1)) return 293;
         std::atomic_bool cancel{false};
-        auto err=montaduo::captions::run(arguments.at(at+1),{arguments.at(at+2)},"ffmpeg",arguments.last(),1.,2.,"en",tmp,cancel);
+        auto err=manduo::captions::run(arguments.at(at+1),{arguments.at(at+2)},"ffmpeg",arguments.last(),1.,2.,"en",tmp,cancel);
         if (!err.isEmpty()) {std::cout<<err.toStdString();return 294;}
         auto cues=QJsonDocument::fromJson(backend.importCaptions(tmp.filePath("output/clip.wav.srt")).toUtf8()).array();
         if (cues.size()!=1 || cues.first().toObject()["end"].toInt()!=36 || backend.captionData()!="[]") return 295;
@@ -2172,7 +2172,7 @@ int main(int argc, char* argv[]) {
         const auto rev=backend.revision();
         if (backend.previewRate(30,1)["changes"].toStringList().size()!=4) return 286;
         const auto dir=std::filesystem::path(tmp.path().toStdWString());
-        using Store=montaduo::project::ProjectStore;
+        using Store=manduo::project::ProjectStore;
         auto source=Store::open(dir/"test");
         try {source.saveRateCopy(dir/"bad",{30,1},rev-1);return 287;} catch (...) {}
         if (std::filesystem::exists(dir/"bad")) return 288;
@@ -2740,7 +2740,7 @@ int main(int argc, char* argv[]) {
             if (backend.leftPeak()!=0 || backend.rightPeak()!=0 || backend.sourcePlayhead()<=last) return 133;
             last=backend.sourcePlayhead();
         }
-        backend.selectOutputDevice("montaduo-absent-device-for-qa");
+        backend.selectOutputDevice("manduo-absent-device-for-qa");
         wait();
         if (backend.deviceSamples()>=0 || backend.sourcePlayhead()<=last) return 134;
         backend.selectOutputDevice({});
@@ -2787,14 +2787,14 @@ int main(int argc, char* argv[]) {
         wait(10000);
         if (count()!=2 || backend.playing() || backend.hasSourceMarks() || backend.sourcePlayhead()) return 119;
         if (!backend.openProject(tmp.filePath("second")) || count()!=2) return 120;
-#ifdef MONTADUO_HAS_MEDIA
+#ifdef MANDUO_HAS_MEDIA
         for (const auto& name : inputs.entryList({"*.mov","*.wav","*.png"},QDir::Files)) {
-            auto info = montaduo::media::probeLocal(std::filesystem::path(inputs.filePath(name).toStdWString()));
+            auto info = manduo::media::probeLocal(std::filesystem::path(inputs.filePath(name).toStdWString()));
             std::cout << name.toStdString() << " fps=" << info.fps.toDouble()
                       << " n=" << info.frames << " pts=" << info.start << " rotation=" << info.rotation
                       << " vfr=" << info.variable << " audio=" << info.channels << std::endl;
             if (name=="vfr.mov") {
-                auto pts = montaduo::media::presentationTimes(std::filesystem::path(inputs.filePath(name).toStdWString()),info);
+                auto pts = manduo::media::presentationTimes(std::filesystem::path(inputs.filePath(name).toStdWString()),info);
                 if (pts.size()!=226 || pts.back()!=info.duration || pts[151]-pts[150]!=2*(pts[1]-pts[0])) return 122;
             }
             if (!info.frames || (name=="rotate.mov" && info.rotation!=90)
@@ -2826,7 +2826,7 @@ int main(int argc, char* argv[]) {
                 backend.setMarkIn();
                 backend.setSourcePlayhead(frames-31);
                 backend.setMarkOut();
-                if (!backend.insertFromMarks() || !backend.importFiles({qEnvironmentVariable("MONTADUO_QA_TAIL")}))
+                if (!backend.insertFromMarks() || !backend.importFiles({qEnvironmentVariable("MANDUO_QA_TAIL")}))
                     return 103;
                 backend.setSourcePlayhead(0);
                 backend.setMarkIn();
@@ -2975,7 +2975,7 @@ int main(int argc, char* argv[]) {
     engine.addImageProvider(QStringLiteral("monitor"), new MonitorImageProvider(backend));
     engine.addImportPath(QCoreApplication::applicationDirPath());
     engine.addImportPath(QCoreApplication::applicationDirPath() + "/qml");
-    // Resources may be at :/MontaDuo (older prefix) or :/qt/qml/MontaDuo (QTP0001).
+    // Resources may be at :/Manduo (older prefix) or :/qt/qml/Manduo (QTP0001).
     engine.addImportPath(QStringLiteral("qrc:/"));
     engine.addImportPath(QStringLiteral("qrc:/qt/qml"));
     engine.rootContext()->setContextProperty("backend", &backend);
@@ -2993,7 +2993,7 @@ int main(int argc, char* argv[]) {
     std::cerr << "platform=" << app.platformName().toStdString()
               << " screens=" << app.screens().size()
               << " importPaths=" << engine.importPathList().join(";").toStdString() << std::endl;
-    engine.loadFromModule("MontaDuo", "Main");
+    engine.loadFromModule("Manduo", "Main");
     {
         QElapsedTimer loadTimer;
         loadTimer.start();
@@ -3091,10 +3091,10 @@ int main(int argc, char* argv[]) {
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
         // 1. Default GUI createProject must be 25 fps
         if (!backend.createProject(tmp.filePath("def25"), "def25", "Default25")) return 341;
-        if (montaduo::project::ProjectStore::open(tmp.filePath("def25").toStdString()).frameRateNum() != 25) return 342;
+        if (manduo::project::ProjectStore::open(tmp.filePath("def25").toStdString()).frameRateNum() != 25) return 342;
         // 2. Explicit 30 fps createProject must be 30 fps
         if (!backend.createProject(tmp.filePath("fps30"), "fps30", "Fps30", 1920, 1080, 30, 1)) return 343;
-        if (montaduo::project::ProjectStore::open(tmp.filePath("fps30").toStdString()).frameRateNum() != 30) return 344;
+        if (manduo::project::ProjectStore::open(tmp.filePath("fps30").toStdString()).frameRateNum() != 30) return 344;
         // 3. Open projectFormatDialog, verify default rate index == 2 (25 fps), and capture screenshot
         auto* win = qobject_cast<QQuickWindow*>(engine.rootObjects().front());
         if (!win) return 345;
@@ -3661,7 +3661,7 @@ int main(int argc, char* argv[]) {
     if (selfTestLayout) return runLayoutSelfTest(app, engine, layoutOut, layoutChild);
     if ((selfTest || selfTestLaunch) && !selfTestMonitors) {
         if (engine.rootObjects().isEmpty()) {
-            std::cout << "MontaDuo UI self-test FAILED: QML root was not created\n";
+            std::cout << "Manduo UI self-test FAILED: QML root was not created\n";
             return 2;
         }
         // Give QML Row a polish pass after the initial monitor widths are set.
@@ -3670,7 +3670,7 @@ int main(int argc, char* argv[]) {
         polish.exec();
         const int ui = inspectWorkspaceUi(engine);
         if (ui != 0) return ui;
-        std::cout << "MontaDuo UI self-test: qml loaded, backend ready\n";
+        std::cout << "Manduo UI self-test: qml loaded, backend ready\n";
         if (selfTestLaunch) return 0;
         const int plan = runPlanRemainderSelfTest(backend);
         if (plan != 0) return plan;
@@ -3748,7 +3748,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     if (engine.rootObjects().isEmpty()) {
-        std::cerr << "Failed to load MontaDuo UI (no QML root). Check that the MontaDuo module is next to the executable or embedded at qrc:/qt/qml/MontaDuo.\n";
+        std::cerr << "Failed to load Manduo UI (no QML root). Check that the Manduo module is next to the executable or embedded at qrc:/qt/qml/Manduo.\n";
         return 2;
     }
     return app.exec();

@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import MontaDuo
+import Manduo
 
 // Workbench modal: prototype dialog chrome (bg #232529, radius 9, 24px padding, no Fusion buttons).
 Dialog {

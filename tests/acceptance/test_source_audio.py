@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory() as folder:
     if modules.is_dir():
         stripped=root/"missing-core"
         shutil.copytree(modules,stripped/"lib"/"mlt",ignore=shutil.ignore_patterns("*core*"))
-        env=dict(os.environ,MONTADUO_MLT_PREFIX=str(stripped))
+        env=dict(os.environ,MANDUO_MLT_PREFIX=str(stripped))
         failed=subprocess.run([cli,"export-snapshot","-",target],input=json.dumps(snapshot).encode(),
                               env=env,capture_output=True,timeout=30)
         assert failed.returncode==2, (failed.returncode,failed.stdout,failed.stderr[-200:])
@@ -151,7 +151,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert target.read_bytes()==b"previous movie"
         print("PASS missing mix module rejected")
     run(cli,"export-snapshot","-",target,data=snapshot)
-    assert not list(root.glob(".montaduo-export-*"))
+    assert not list(root.glob(".manduo-export-*"))
     decoded=run("ffmpeg","-v","error","-i",target,"-vf","scale=8:1:flags=neighbor",
                 "-pix_fmt","gray","-f","rawvideo","-").stdout
     numbers=[sum((value>128)<<k for k,value in enumerate(decoded[i:i+8])) for i in range(0,len(decoded),8)]

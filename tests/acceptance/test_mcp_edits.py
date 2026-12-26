@@ -7,8 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-mcp")
-CLI = Path(sys.argv[2] if len(sys.argv) > 2 else "montaduo-cli")
+MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-mcp")
+CLI = Path(sys.argv[2] if len(sys.argv) > 2 else "manduo-cli")
 TB = {"num": 1, "den": 24}
 
 
@@ -31,11 +31,11 @@ def payload(reply):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="montaduo-mcp-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-mcp-") as raw:
         root = Path(raw)
         proj = root / "proj"
         media = root / "dummy.bin"
-        media.write_bytes(b"montaduo-mcp-dummy")
+        media.write_bytes(b"manduo-mcp-dummy")
         insert = {
             "requestId": "mcp-ins",
             "projectId": "mcp-p1",
@@ -63,20 +63,20 @@ def main():
                                                          "clientInfo": {"name": "mcp-edits", "version": "1"}}},
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/list"},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_connection_status", "arguments": {}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_create_project",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_connection_status", "arguments": {}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_create_project",
                                                          "arguments": {"path": str(proj), "projectId": "mcp-p1", "name": "MCP"}}},
-            {"id": 5, "method": "tools/call", "params": {"name": "montaduo_import_asset",
+            {"id": 5, "method": "tools/call", "params": {"name": "manduo_import_asset",
                                                          "arguments": {"assetVersionId": "av-1", "alias": "clip",
                                                                        "mediaPath": str(media), "keywords": "test"}}},
-            {"id": 6, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": insert}}},
-            {"id": 7, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": split}}},
-            {"id": 8, "method": "tools/call", "params": {"name": "montaduo_dump_sequence", "arguments": {"sequenceId": "seq-1"}}},
+            {"id": 6, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": insert}}},
+            {"id": 7, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": split}}},
+            {"id": 8, "method": "tools/call", "params": {"name": "manduo_dump_sequence", "arguments": {"sequenceId": "seq-1"}}},
         ]
         replies = rpc(messages)
         by_id = {r["id"]: r for r in replies}
         names = [t["name"] for t in by_id[2]["result"]["tools"]]
-        assert names[0] == "montaduo_connection_status" and "montaduo_commit_edit" in names, names
+        assert names[0] == "manduo_connection_status" and "manduo_commit_edit" in names, names
         created = payload(by_id[4])
         assert created["ok"] and created["projectId"] == "mcp-p1", created
         committed = payload(by_id[6])
@@ -90,7 +90,7 @@ def main():
         assert cli.returncode == 0, cli.stderr
         status = json.loads(cli.stdout.strip().splitlines()[-1])
         assert status["revision"] == 2 and status["projectId"] == "mcp-p1", status
-        preview_tool = next(t for t in by_id[2]["result"]["tools"] if t["name"] == "montaduo_preview_edit")
+        preview_tool = next(t for t in by_id[2]["result"]["tools"] if t["name"] == "manduo_preview_edit")
         batch_schema = preview_tool["inputSchema"]["properties"]["batch"]
         choices=batch_schema["properties"]["operations"]["items"]["oneOf"]
         ops={item["properties"]["op"]["const"] for item in choices}
@@ -112,11 +112,11 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                                          "clientInfo": {"name": "mcp-edits", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "resources/read", "params": {"uri": "montaduo://contracts/roughcut/v1/edit-batch.schema.json"}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": conflict}}},
-            {"id": 5, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": stale}}},
-            {"id": 6, "method": "tools/call", "params": {"name": "montaduo_project_status", "arguments": {}}},
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "resources/read", "params": {"uri": "manduo://contracts/roughcut/v1/edit-batch.schema.json"}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": conflict}}},
+            {"id": 5, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": stale}}},
+            {"id": 6, "method": "tools/call", "params": {"name": "manduo_project_status", "arguments": {}}},
         ])
         extra_by = {r["id"]: r for r in extra}
         assert "insertClip" in extra_by[3]["result"]["contents"][0]["text"]

@@ -17,7 +17,7 @@ def main():
     app = Path(sys.argv[1]).resolve(strict=True)
     repo = Path(__file__).resolve().parents[2]
     source = repo / "prototype/media/lake.mp4"
-    with tempfile.TemporaryDirectory(prefix="montaduo-host-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="manduo-host-") as tmp:
         scratch = Path(tmp)
         # QStandardPaths may use the Windows profile's known folder instead of the child environment.
         appdata = Path(os.environ["LOCALAPPDATA"])
@@ -35,11 +35,11 @@ def main():
                             ])
             path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
             process = subprocess.Popen([str(app), "--canvas-snapshot", str(path)], cwd=app.parent,
-                                       env=dict(os.environ, MONTADUO_SKIN_CACHE=str(scratch / "skin.json")),
+                                       env=dict(os.environ, MANDUO_SKIN_CACHE=str(scratch / "skin.json")),
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            project = appdata / "BGXiong/MontaDuo/projects" / project_id
+            project = appdata / "BGXiong/Manduo/projects" / project_id
             try:
-                db_path = project / "project.montaduo"
+                db_path = project / "project.manduo"
                 for _ in range(120):
                     if db_path.exists():
                         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -53,10 +53,10 @@ def main():
                                 rows = []
                         if len(rows) == 2:
                             break
-                    assert process.poll() is None, f"MontaDuo exited early: {process.returncode}"
+                    assert process.poll() is None, f"Manduo exited early: {process.returncode}"
                     time.sleep(0.25)
                 else:
-                    raise AssertionError("MontaDuo did not import both versions into an independent project")
+                    raise AssertionError("Manduo did not import both versions into an independent project")
                 assert [(row[0], row[1]) for row in rows] == [(current_id, 1), (history_id, 0)]
                 for _, _, media in rows:
                     file = Path(media)
@@ -66,7 +66,7 @@ def main():
             finally:
                 process.terminate()
                 process.wait(timeout=15)
-                if project.exists() and project.resolve().is_relative_to((appdata / "BGXiong/MontaDuo/projects").resolve()):
+                if project.exists() and project.resolve().is_relative_to((appdata / "BGXiong/Manduo/projects").resolve()):
                     shutil.rmtree(project)
 
 

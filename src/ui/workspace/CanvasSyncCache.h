@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace montaduo::canvas_sync {
+namespace manduo::canvas_sync {
 
 // Scoped to a single worker so concurrent projects never share counters.
 struct ProgressScope {
@@ -146,4 +146,4 @@ QString sha256HexFile(const QString& path);
 QString sha256HexBytes(const QByteArray& bytes);
 QJsonArray mediaManifestFromMap(const LiveMediaMap& map, const SnapshotSignature& signature);
 
-} // namespace montaduo::canvas_sync
+} // namespace manduo::canvas_sync

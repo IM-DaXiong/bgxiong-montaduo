@@ -1,7 +1,7 @@
 #pragma once
 #include <string_view>
 
-namespace montaduo::project {
+namespace manduo::project {
 
 inline constexpr int kSchemaVersion = 6;
 
@@ -306,4 +306,4 @@ CREATE TABLE IF NOT EXISTS clip_intent_ref (
 );
 )SQL";
 
-}  // namespace montaduo::project
+}  // namespace manduo::project

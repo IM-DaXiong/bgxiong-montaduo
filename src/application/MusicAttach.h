@@ -3,7 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 /** Build codec operations for an independent music track. Does not write. */
 nlohmann::json musicAttachPlan(const nlohmann::json& musicResult,
@@ -14,4 +14,4 @@ nlohmann::json musicAttachPlan(const nlohmann::json& musicResult,
 /** Register one audio version and commit it onto the run's sequence, or refuse. */
 nlohmann::json attachMusic(project::ProjectStore& store, const nlohmann::json& args);
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

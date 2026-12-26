@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace montaduo {
+namespace manduo {
 
 enum class TrackKind { Video, Audio };
 
@@ -211,4 +211,4 @@ inline bool hasCollision(const Track& track, const HalfOpenRange& range, const I
     return false;
 }
 
-}  // namespace montaduo
+}  // namespace manduo

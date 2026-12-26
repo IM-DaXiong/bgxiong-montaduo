@@ -2,7 +2,7 @@
 """RC24 T06/V08: Verify source frame downscaling and distinct sheet cache keys.
 
 Usage:
-    python tests/acceptance/test_episode_review.py <montaduo-mcp.exe> <fresh-out-dir>
+    python tests/acceptance/test_episode_review.py <manduo-mcp.exe> <fresh-out-dir>
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def build_runtime_env(mcp_exe: Path) -> dict[str, str]:
                 env["PATH"] = os.pathsep.join(extra) + os.pathsep + env.get("PATH", "")
             mlt = tp / "prefix" / "mlt"
             if mlt.is_dir():
-                env["MONTADUO_MLT_PREFIX"] = str(mlt)
+                env["MANDUO_MLT_PREFIX"] = str(mlt)
             break
     return env
 
@@ -108,7 +108,7 @@ class McpClient:
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("Usage: test_episode_review.py <montaduo-mcp.exe> <fresh-out-dir>", file=sys.stderr)
+        print("Usage: test_episode_review.py <manduo-mcp.exe> <fresh-out-dir>", file=sys.stderr)
         return 2
     mcp_exe = Path(sys.argv[1]).resolve()
     out_dir = Path(sys.argv[2]).resolve()
@@ -126,11 +126,11 @@ def main() -> int:
 
     client = McpClient(mcp_exe)
     try:
-        cr = client.call("montaduo_create_project", {
+        cr = client.call("manduo_create_project", {
             "path": str(out_dir / "proj"), "projectId": "review-t06", "fps": 24,
         })
         assert cr.get("ok"), cr
-        imp = client.call("montaduo_import_asset", {
+        imp = client.call("manduo_import_asset", {
             "assetVersionId": "av-01",
             "alias": "01",
             "mediaPath": str(src_mp4),
@@ -139,7 +139,7 @@ def main() -> int:
         av_id = imp.get("assetVersionId", "av-01")
 
         # 1) First request: [0, 84, 170] with maxDimension=240
-        r1 = client.call("montaduo_read_source_frames", {
+        r1 = client.call("manduo_read_source_frames", {
             "assetVersionId": av_id,
             "frames": [0, 84, 170],
             "maxDimension": 240,
@@ -155,7 +155,7 @@ def main() -> int:
             assert max(fw, fh) <= 240, f"single frame exceeded 240: {fw}x{fh}"
 
         # 2) Second request with different frame list must NOT overwrite sheet1
-        r2 = client.call("montaduo_read_source_frames", {
+        r2 = client.call("manduo_read_source_frames", {
             "assetVersionId": av_id,
             "frames": [10, 50, 120],
             "maxDimension": 240,

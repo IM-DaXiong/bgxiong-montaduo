@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace montaduo::media {
+namespace manduo::media {
 
 std::filesystem::path defaultMltPrefix();
 
@@ -88,7 +88,7 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    using SourceInfo = montaduo::media::SourceInfo;
+    using SourceInfo = manduo::media::SourceInfo;
     SourceInfo probeMedia(const std::filesystem::path& path);
     static std::vector<std::string> inputDevices();
     static unsigned startInput(const std::string& name);
@@ -158,4 +158,4 @@ private:
 
 std::string detectHardware();
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

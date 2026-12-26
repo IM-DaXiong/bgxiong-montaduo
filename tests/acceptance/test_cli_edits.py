@@ -14,7 +14,7 @@ def run(cli: Path, args: list[str], input_text: str | None = None) -> dict:
 
 def main() -> int:
     cli = Path(sys.argv[1])
-    work = Path(tempfile.mkdtemp(prefix="montaduo-cli-"))
+    work = Path(tempfile.mkdtemp(prefix="manduo-cli-"))
     try:
         created = run(cli, ["create", str(work / "proj"), "demo", "Demo"])
         assert created["ok"] and created["revision"] == 0

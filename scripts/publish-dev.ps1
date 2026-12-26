@@ -53,7 +53,7 @@ function Find-RepoFile {
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Build) { $Build = Join-Path $repo 'build/windows-msvc-x64-release' }
 $Build = (Resolve-Path -LiteralPath $Build).Path
-$root = Join-Path (Split-Path -Parent $repo) 'bgxiong-00-release/dev-bgxiong-montaduo'
+$root = Join-Path (Split-Path -Parent $repo) 'bgxiong-00-release/dev-bgxiong-manduo'
 $generations = Join-Path $root '.builds'
 [IO.Directory]::CreateDirectory($generations) | Out-Null
 
@@ -61,14 +61,15 @@ $lock = [IO.File]::Open((Join-Path $root '.publish.lock'), 'OpenOrCreate', 'Writ
 try {
     $register = Join-Path $repo 'scripts/register-mcp.ps1'
     $pointer = Join-Path $root 'current.txt'
-    $connectManifest = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\MontaDuo\mcp-connect\mcp.json'
+    $connectManifest = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\Manduo\mcp-connect\mcp.json'
     if ((Test-Path -LiteralPath $register) -and (Test-Path -LiteralPath $pointer) -and (Test-Path -LiteralPath $connectManifest)) {
         $pointedGeneration = (Get-Content -LiteralPath $pointer -Encoding UTF8 | Select-Object -First 1).Trim()
-        $pointedExe = Join-Path $root (Join-Path '.builds' (Join-Path $pointedGeneration 'montaduo-mcp.exe'))
+        if ($pointedGeneration -cnotmatch '^[0-9a-f]{32}$') { throw "Invalid Manduo development pointer." }
+        $pointedExe = Join-Path $root (Join-Path '.builds' (Join-Path $pointedGeneration 'manduo-mcp.exe'))
         if (Test-Path -LiteralPath $pointedExe) {
             $registered = $null
             try {
-                $registered = [string]((Get-Content -LiteralPath $connectManifest -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers.'bgxiong-montaduo'.command)
+                $registered = [string]((Get-Content -LiteralPath $connectManifest -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers.'bgxiong-manduo'.command)
             } catch {
                 $registered = $null
             }
@@ -97,7 +98,7 @@ try {
         $MediaPrefix = Split-Path -Parent (Split-Path -Parent $mlt.Split('=', 2)[1])
     }
     if (-not $MediaDependencyRoot) {
-        $thirdParty = $cache | Where-Object { $_ -match '^MONTADUO_THIRD_PARTY:[^=]+=' } | Select-Object -First 1
+        $thirdParty = $cache | Where-Object { $_ -match '^MANDUO_THIRD_PARTY:[^=]+=' } | Select-Object -First 1
         if (-not $thirdParty) { throw 'Pass -MediaDependencyRoot for this MLT build.' }
         $MediaDependencyRoot = Join-Path $thirdParty.Split('=', 2)[1] 'vcpkg-ffmpeg-9.0.2-install/x64-windows'
     }
@@ -125,27 +126,32 @@ try {
         }
     }
     if (-not $cmake -or -not (Test-Path -LiteralPath $cmake)) { throw 'cmake.exe is required.' }
-    $buildCommand = 'call "{0}" && "{1}" --build "{2}" --target montaduo-app montaduo-cli montaduo-mcp' -f $vcvars, $cmake, $Build
+    $buildCommand = 'call "{0}" && "{1}" --build "{2}" --target manduo-app manduo-cli manduo-mcp' -f $vcvars, $cmake, $Build
     & $env:ComSpec /d /c $buildCommand
-    if ($LASTEXITCODE) { throw "MontaDuo build failed ($LASTEXITCODE)." }
+    if ($LASTEXITCODE) { throw "Manduo build failed ($LASTEXITCODE)." }
 
     & (Join-Path $PSScriptRoot 'stage-windows-runtime.ps1') -Build $Build -MediaPrefix $MediaPrefix -MediaDependencyRoot $MediaDependencyRoot -Payload $payload
     if ((& git -C $repo rev-parse HEAD).Trim() -ne $commit) { throw 'Source revision changed during publication.' }
 
-    $exe = Join-Path $payload 'montaduo-app.exe'
+    $exe = Join-Path $payload 'manduo-app.exe'
     $required = @(Get-ChildItem -LiteralPath $payload -Recurse -File |
-        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('montaduo-app.exe', 'actions.json') } |
+        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json') } |
         ForEach-Object { (Get-RelativePath $payload $_.FullName).Replace('\', '/') })
     $receipt = [ordered]@{
         schemaVersion = 1
+        programs = @{
+            'manduo-app.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-app.exe')).Hash
+            'manduo-cli.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-cli.exe')).Hash
+            'manduo-mcp.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-mcp.exe')).Hash
+        }
         sourceCommit = $commit
         sourceDirty = $dirty
         executableSha256 = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
         requiredFiles = $required
     }
-    [IO.File]::WriteAllText((Join-Path $payload 'montaduo.build.json'), ($receipt | ConvertTo-Json))
-    $launcher = Find-RepoFile $repo 'bgxiong-montaduo-*.cmd'
-    Copy-Item -LiteralPath $launcher.FullName -Destination $root -Force
+    [IO.File]::WriteAllText((Join-Path $payload 'manduo.build.json'), ($receipt | ConvertTo-Json))
+    $launcher = Find-RepoFile $repo 'bgxiong-manduo-*.cmd'
+    Copy-Item -LiteralPath $launcher.FullName, (Join-Path $PSScriptRoot 'launch-dev.ps1'), (Join-Path $PSScriptRoot 'verify-payload.ps1') -Destination $root -Force
 
     $previousPointer = $null
     if (Test-Path -LiteralPath $pointer) {
@@ -174,7 +180,7 @@ try {
         }
         throw
     }
-    Write-Output "Published MontaDuo $commit ($($receipt.executableSha256)): $exe"
+    Write-Output "Published Manduo $commit ($($receipt.executableSha256)): $exe"
 } finally {
     $lock.Dispose()
 }

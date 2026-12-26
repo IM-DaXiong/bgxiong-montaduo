@@ -4,7 +4,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 std::string slurp(const std::filesystem::path& path) {
@@ -108,4 +108,4 @@ nlohmann::json RoughCutRules::rankCandidates(const std::vector<RoughCutCandidate
             {"rows", rows}};
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

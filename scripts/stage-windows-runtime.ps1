@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $mediaCache = Get-Content -LiteralPath (Join-Path $Build 'CMakeCache.txt')
-if ($mediaCache -notcontains 'MONTADUO_ENABLE_MLT:BOOL=ON') {
+if ($mediaCache -notcontains 'MANDUO_ENABLE_MLT:BOOL=ON') {
     throw 'The Windows runtime requires an MLT-enabled build.'
 }
 $qtEntry = $mediaCache | Where-Object { $_.StartsWith('Qt6_DIR:PATH=') } | Select-Object -First 1
@@ -45,7 +45,7 @@ $qoffscreen = Join-Path $qtRoot 'plugins/platforms/qoffscreen.dll'
 if (Test-Path -LiteralPath $qoffscreen -PathType Leaf) {
     Copy-Item -LiteralPath $qoffscreen -Destination (Join-Path $payload 'platforms/qoffscreen.dll') -Force
 }
-foreach ($required in @('montaduo-app.exe', 'montaduo-mcp.exe', 'montaduo-cli.exe', 'platforms/qwindows.dll', 'platforms/qoffscreen.dll')) {
+foreach ($required in @('manduo-app.exe', 'manduo-mcp.exe', 'manduo-cli.exe', 'platforms/qwindows.dll', 'platforms/qoffscreen.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $payload $required) -PathType Leaf)) {
         throw "The Windows runtime is missing $required"
     }

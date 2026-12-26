@@ -10,7 +10,7 @@
 #include <QThread>
 #include <atomic>
 
-namespace montaduo::captions {
+namespace manduo::captions {
 // Synchronous only on the worker thread. Only one extracted sound file is
 // visible to the batch tool. Neither source folders nor export folders qualify.
 inline QString run(const QString& service,const QStringList& arguments,const QString& ffmpeg,
@@ -61,7 +61,7 @@ inline QString run(const QString& service,const QStringList& arguments,const QSt
         return {};
     };
     if (!rpc("initialize",{{"protocolVersion","2025-11-25"},{"capabilities",QJsonObject{}},
-            {"clientInfo",QJsonObject{{"name","MontaDuo"},{"version","1"}}}}).contains("capabilities"))
+            {"clientInfo",QJsonObject{{"name","Manduo"},{"version","1"}}}}).contains("capabilities"))
         return "请检查 Any2Text 是否支持字幕接口";
     child.write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
     auto call=[&](QString name,QJsonObject args) {

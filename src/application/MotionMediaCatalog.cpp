@@ -2,7 +2,7 @@
 
 #include <unordered_set>
 
-namespace montaduo {
+namespace manduo {
 
 std::vector<MotionMediaItem> MotionMediaCatalog::filterAuthorized(const std::vector<MotionMediaItem>& raw) {
     std::vector<MotionMediaItem> out;
@@ -50,4 +50,4 @@ nlohmann::json MotionMediaCatalog::toJsonArray(const std::vector<MotionMediaItem
     return arr;
 }
 
-} // namespace montaduo
+} // namespace manduo

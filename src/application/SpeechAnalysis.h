@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct SpeechAnalysisOptions {
     std::string assetVersionId;
@@ -37,4 +37,4 @@ nlohmann::json reviseSpeechSegment(project::ProjectStore& store,
                                    const std::string& speaker = {},
                                    const std::string& note = {});
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

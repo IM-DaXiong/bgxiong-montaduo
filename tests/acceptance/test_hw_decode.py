@@ -10,11 +10,11 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-BENCH = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / "build/windows-msvc-x64-release/montaduo-media-bench.exe")
+BENCH = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / "build/windows-msvc-x64-release/manduo-media-bench.exe")
 PROJECT = Path(sys.argv[2] if len(sys.argv) > 2 else REPO / "build/p0-gates/p0-1080p-2v3a")
 MEDIA_MAP = Path(sys.argv[3] if len(sys.argv) > 3 else REPO / "build/p0-gates/p0-1080p-2v3a-media-map.json")
 OUT = Path(sys.argv[4] if len(sys.argv) > 4 else REPO / "build/p0-gates/hw-nvdec-probe.json")
-MLT_PREFIX = Path(os.environ.get("MONTADUO_MLT_PREFIX", str(REPO.parent / "montaduo-third-party" / "prefix" / "mlt")))
+MLT_PREFIX = Path(os.environ.get("MANDUO_MLT_PREFIX", str(REPO.parent / "manduo-third-party" / "prefix" / "mlt")))
 
 def nvidia_smi() -> Path | None:
     root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
@@ -31,7 +31,7 @@ FORBIDDEN = REPO / "build/p0-gates/source_1080p-bench.json"
 def prepare_env() -> dict:
     env = os.environ.copy()
     prefix = MLT_PREFIX
-    env["MONTADUO_MLT_PREFIX"] = str(prefix)
+    env["MANDUO_MLT_PREFIX"] = str(prefix)
     repo = prefix / "lib" / "mlt"
     if not repo.exists():
         repo = prefix / "lib" / "mlt-7"

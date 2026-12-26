@@ -3,7 +3,7 @@
 strict decision validation, save_as isolation, and re-edit revision safety.
 
 Usage:
-    python tests/acceptance/test_receipt_views.py <montaduo-mcp.exe> <fresh-out-dir>
+    python tests/acceptance/test_receipt_views.py <manduo-mcp.exe> <fresh-out-dir>
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def build_runtime_env(mcp_exe: Path) -> dict[str, str]:
                 env["PATH"] = os.pathsep.join(extra) + os.pathsep + env.get("PATH", "")
             mlt = tp / "prefix" / "mlt"
             if mlt.is_dir():
-                env["MONTADUO_MLT_PREFIX"] = str(mlt)
+                env["MANDUO_MLT_PREFIX"] = str(mlt)
             break
     return env
 
@@ -86,7 +86,7 @@ class McpClient:
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("Usage: test_receipt_views.py <montaduo-mcp.exe> <fresh-out-dir>", file=sys.stderr)
+        print("Usage: test_receipt_views.py <manduo-mcp.exe> <fresh-out-dir>", file=sys.stderr)
         return 2
     mcp_exe = Path(sys.argv[1]).resolve()
     out_dir = Path(sys.argv[2]).resolve()
@@ -107,29 +107,29 @@ def main() -> int:
         # Verify decisions & episode-review schemas are exposed as real resources
         res = client.rpc("resources/list", {})
         uris = {r["uri"] for r in res["result"]["resources"]}
-        assert "montaduo://contracts/roughcut/v1/decisions.schema.json" in uris
-        assert "montaduo://contracts/roughcut/v1/episode-review.schema.json" in uris
-        job_schema = json.loads(client.rpc("resources/read", {"uri": "montaduo://contracts/roughcut/v1/job.schema.json"})["result"]["contents"][0]["text"])
+        assert "manduo://contracts/roughcut/v1/decisions.schema.json" in uris
+        assert "manduo://contracts/roughcut/v1/episode-review.schema.json" in uris
+        job_schema = json.loads(client.rpc("resources/read", {"uri": "manduo://contracts/roughcut/v1/job.schema.json"})["result"]["contents"][0]["text"])
         assert "completed" in job_schema["properties"]["status"]["enum"]
         assert "succeeded" in job_schema["properties"]["status"]["enum"]
 
-        cr = client.call("montaduo_create_project", {
+        cr = client.call("manduo_create_project", {
             "path": str(out_dir / "proj1"), "projectId": "rcp-test", "fps": 24,
         })
         assert cr["ok"], cr
         seq_id = cr["sequences"][0]
-        imp = client.call("montaduo_import_asset", {"assetVersionId": "av-1", "alias": "clip1", "mediaPath": str(src)})
+        imp = client.call("manduo_import_asset", {"assetVersionId": "av-1", "alias": "clip1", "mediaPath": str(src)})
         assert imp["ok"], imp
         av_id = imp.get("assetVersionId", "av-1")
 
         # Strict mode rejects non-object, duplicate decisionId, negative sourceInPts
-        bad_non_obj = client.call("montaduo_plan_decisions", {
+        bad_non_obj = client.call("manduo_plan_decisions", {
             "sequenceId": seq_id, "requestId": "bad-1", "strict": True,
             "decisionsDoc": {"decisions": ["not-an-object"]},
         })
         assert not bad_non_obj["ok"] and bad_non_obj["error"]["code"] == "invalid_decision_item", bad_non_obj
 
-        bad_dup = client.call("montaduo_plan_decisions", {
+        bad_dup = client.call("manduo_plan_decisions", {
             "sequenceId": seq_id, "requestId": "bad-2", "strict": True,
             "decisionsDoc": {"decisions": [
                 {"decisionId": "d1", "assetVersionId": av_id, "sourceInPts": 0, "sourceOutPts": 24, "timeBase": {"num": 1, "den": 24}},
@@ -138,7 +138,7 @@ def main() -> int:
         })
         assert not bad_dup["ok"] and bad_dup["error"]["code"] == "duplicate_decision_id", bad_dup
 
-        bad_neg = client.call("montaduo_plan_decisions", {
+        bad_neg = client.call("manduo_plan_decisions", {
             "sequenceId": seq_id, "requestId": "bad-3", "strict": True,
             "decisionsDoc": {"decisions": [
                 {"decisionId": "d1", "assetVersionId": av_id, "sourceInPts": -1, "sourceOutPts": 24, "timeBase": {"num": 1, "den": 24}},
@@ -147,7 +147,7 @@ def main() -> int:
         assert not bad_neg["ok"] and bad_neg["error"]["code"] == "invalid_decision_fields", bad_neg
 
         # Valid plan -> planRef -> previewRef -> commit (summary) -> receipt_detail
-        plan = client.call("montaduo_plan_decisions", {
+        plan = client.call("manduo_plan_decisions", {
             "sequenceId": seq_id, "requestId": "ok-1", "strict": True,
             "decisionsDoc": {"decisions": [
                 {"decisionId": "d1", "assetVersionId": av_id, "sourceInPts": 0, "sourceOutPts": 48, "timeBase": {"num": 1, "den": 24}, "order": 0},
@@ -158,36 +158,36 @@ def main() -> int:
         plan_ref = plan["planRef"]
 
         # Reject passing both batch and planRef
-        both_prv = client.call("montaduo_preview_edit", {"batch": plan["batch"], "planRef": plan_ref})
+        both_prv = client.call("manduo_preview_edit", {"batch": plan["batch"], "planRef": plan_ref})
         assert not both_prv["ok"] and both_prv["code"] == "invalid_arguments", both_prv
 
-        prv = client.call("montaduo_preview_edit", {"planRef": plan_ref})
+        prv = client.call("manduo_preview_edit", {"planRef": plan_ref})
         assert prv["ok"] and prv.get("previewRef"), prv
         preview_ref = prv["previewRef"]
 
         # Reject passing both batch and previewRef
-        both_cm = client.call("montaduo_commit_edit", {"batch": plan["batch"], "previewRef": preview_ref})
+        both_cm = client.call("manduo_commit_edit", {"batch": plan["batch"], "previewRef": preview_ref})
         assert not both_cm["ok"] and both_cm["code"] == "invalid_arguments", both_cm
 
-        cm_sum = client.call("montaduo_commit_edit", {"previewRef": preview_ref, "view": "summary"})
+        cm_sum = client.call("manduo_commit_edit", {"previewRef": preview_ref, "view": "summary"})
         assert cm_sum["ok"] and cm_sum["view"] == "summary" and cm_sum.get("receiptRef"), cm_sum
         assert len(json.dumps(cm_sum).encode("utf-8")) <= 1024, f"summary too large: {cm_sum}"
 
         # Quality check missing file MUST return ok=False and coverage=mediaMissing
-        qc_missing = client.call("montaduo_quality_check", {
+        qc_missing = client.call("manduo_quality_check", {
             "sequenceId": seq_id, "renderedMediaPath": str(out_dir / "does-not-exist.mp4"),
         })
         assert not qc_missing["ok"] and qc_missing["coverage"] == "mediaMissing", qc_missing
 
         # save_as + open_project must reject cross-instance previewRef / receiptRef
         copy_dir = out_dir / "proj2"
-        sa = client.call("montaduo_save_as", {"path": str(copy_dir)})
+        sa = client.call("manduo_save_as", {"path": str(copy_dir)})
         assert sa["ok"], sa
-        op = client.call("montaduo_open_project", {"path": str(copy_dir)})
+        op = client.call("manduo_open_project", {"path": str(copy_dir)})
         assert op["ok"], op
-        cross_cm = client.call("montaduo_commit_edit", {"previewRef": preview_ref})
+        cross_cm = client.call("manduo_commit_edit", {"previewRef": preview_ref})
         assert not cross_cm["ok"] and cross_cm["code"] == "preview_ref_invalid_or_expired", cross_cm
-        cross_rcp = client.call("montaduo_receipt_detail", {"receiptRef": cm_sum["receiptRef"], "section": "changes"})
+        cross_rcp = client.call("manduo_receipt_detail", {"receiptRef": cm_sum["receiptRef"], "section": "changes"})
         assert not cross_rcp["ok"] and cross_rcp["code"] == "receipt_ref_invalid_or_expired", cross_rcp
 
         print("PASS test_receipt_views: schemas, strict planner, planRef/previewRef, summary view, missing QC, save_as scoping")

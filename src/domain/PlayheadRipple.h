@@ -4,7 +4,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace montaduo {
+namespace manduo {
 
 struct PlayheadRipple {
     std::vector<Command> ops;
@@ -145,4 +145,4 @@ inline PlayheadRipple planRipple(const Sequence& seq, int64_t frame, bool left,
         plan.ops.emplace_back(SetMarker{map(m.frame),m.name});
     return plan;
 }
-} // namespace montaduo
+} // namespace manduo

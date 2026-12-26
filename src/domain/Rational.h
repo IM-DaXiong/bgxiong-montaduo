@@ -7,7 +7,7 @@
 #include <string>
 #include "IntMath.h"
 
-namespace montaduo {
+namespace manduo {
 
 struct Rational {
     int64_t num{1};
@@ -142,4 +142,4 @@ inline std::vector<int64_t> cumulativeSegmentFrames(
     return lengths;
 }
 
-}  // namespace montaduo
+}  // namespace manduo

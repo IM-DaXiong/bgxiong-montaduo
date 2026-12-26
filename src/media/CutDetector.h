@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::media {
+namespace manduo::media {
 
 struct CutMark {
     int64_t frame{0};
@@ -37,4 +37,4 @@ struct CutReport {
 
 CutReport detectCuts(const std::filesystem::path& media, double threshold = 0.35);
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

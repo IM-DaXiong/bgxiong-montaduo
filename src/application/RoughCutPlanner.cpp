@@ -4,7 +4,7 @@
 #include <limits>
 #include <numeric>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 nlohmann::json RoughCutPlanner::planInserts(const nlohmann::json& rankedRows,
                                             const std::string& sequenceId,
@@ -186,4 +186,4 @@ nlohmann::json RoughCutPlanner::planDecisions(const nlohmann::json& decisionsDoc
     };
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

@@ -9,10 +9,10 @@ ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().paren
 
 
 def main():
-    contract = ROOT / "extensions" / "contract" / "montaduo-extension.v1.json"
+    contract = ROOT / "extensions" / "contract" / "manduo-extension.v1.json"
     assert contract.exists(), contract
     body = json.loads(contract.read_text(encoding="utf-8"))
-    assert body["kind"] == "montaduo.extension-contract.v1"
+    assert body["kind"] == "manduo.extension-contract.v1"
     assert "permissions" in body and "entry" in body
     print("PASS: extension contract schema present")
 

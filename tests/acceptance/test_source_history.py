@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as tmp:
     exact.write_bytes(data)
     assert run(["relink",str(project),str(folder)])[1]["relinked"]==1
     assert run(["relink",str(project),str(folder)])[1]["relinked"]==0
-    with sqlite3.connect(project / "project.montaduo") as db:
+    with sqlite3.connect(project / "project.manduo") as db:
         assert Path(db.execute("SELECT original_path FROM media_object").fetchone()[0])==exact
     db.close()
     print("PASS same name and size rejected, matching content restored",flush=True)

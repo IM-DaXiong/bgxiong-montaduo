@@ -138,7 +138,7 @@ def main():
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     verify_digest_vectors(repo_root)
 
-    with tempfile.TemporaryDirectory(prefix="montaduo-ep-meta-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="manduo-ep-meta-") as tmp:
         base = pathlib.Path(tmp)
         proj = base / "proj-ep1"
         media_dir = base / "src-media"
@@ -147,8 +147,8 @@ def main():
         clip2 = media_dir / "shot1_v2.mp4"
         ffmpeg = "ffmpeg"
         for candidate in [
-            pathlib.Path(r"D:\00Dev\bgxiong-montaduo\build\windows-msvc-x64-release\ffmpeg.exe"),
-            pathlib.Path(r"E:\montaduo-third-party\vcpkg-ffmpeg-9.0.2-install\x64-windows\tools\ffmpeg\ffmpeg.exe"),
+            pathlib.Path(r"D:\00Dev\bgxiong-manduo\build\windows-msvc-x64-release\ffmpeg.exe"),
+            pathlib.Path(r"E:\manduo-third-party\vcpkg-ffmpeg-9.0.2-install\x64-windows\tools\ffmpeg\ffmpeg.exe"),
         ]:
             if candidate.exists():
                 ffmpeg = str(candidate)
@@ -168,24 +168,24 @@ def main():
             tools_resp = mcp.request("tools/list")
             tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
             for required in (
-                "montaduo_get_episode_context",
-                "montaduo_set_asset_intent",
-                "montaduo_asset_detail",
-                "montaduo_import_canvas",
-                "montaduo_list_assets",
-                "montaduo_search",
+                "manduo_get_episode_context",
+                "manduo_set_asset_intent",
+                "manduo_asset_detail",
+                "manduo_import_canvas",
+                "manduo_list_assets",
+                "manduo_search",
             ):
                 assert required in tools, f"Missing tool {required} in tools/list"
-            assert tools["montaduo_get_episode_context"]["annotations"]["readOnlyHint"] is True
-            assert tools["montaduo_asset_detail"]["annotations"]["readOnlyHint"] is True
-            assert tools["montaduo_set_asset_intent"]["annotations"]["readOnlyHint"] is False
-            assert "contextSchemaVersion" in tools["montaduo_import_canvas"]["inputSchema"]["properties"]
-            assert "includeAnalysis" in tools["montaduo_asset_detail"]["inputSchema"]["properties"]
+            assert tools["manduo_get_episode_context"]["annotations"]["readOnlyHint"] is True
+            assert tools["manduo_asset_detail"]["annotations"]["readOnlyHint"] is True
+            assert tools["manduo_set_asset_intent"]["annotations"]["readOnlyHint"] is False
+            assert "contextSchemaVersion" in tools["manduo_import_canvas"]["inputSchema"]["properties"]
+            assert "includeAnalysis" in tools["manduo_asset_detail"]["inputSchema"]["properties"]
             print(f"PASS tools/list ({len(tools)} tools verified)")
 
-            created = mcp.call("montaduo_create_project", {"path": str(proj), "projectId": "p-ep1", "name": "寻迹渔阳第一集"})
+            created = mcp.call("manduo_create_project", {"path": str(proj), "projectId": "p-ep1", "name": "寻迹渔阳第一集"})
             assert created["ok"] is True
-            seq = mcp.call("montaduo_dump_sequence", {"sequenceId": "seq-1", "summaryOnly": True})
+            seq = mcp.call("manduo_dump_sequence", {"sequenceId": "seq-1", "summaryOnly": True})
             assert seq["sequence"]["frameRate"] == {"num": 25, "den": 1}, f"Expected 25/1 default fps, got {seq['sequence']['frameRate']}"
             print("PASS default 25/1 fps on MCP create")
 
@@ -305,12 +305,12 @@ def main():
             snapshot["metadataDigest"] = compute_metadata_digest(snapshot)
 
             # Reject unsupported contextSchemaVersion
-            bad_ver = mcp.call("montaduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 99})
+            bad_ver = mcp.call("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 99})
             assert bad_ver["ok"] is False and bad_ver["code"] == "unsupported_context_schema_version"
             print("PASS reject unsupported contextSchemaVersion=99")
 
             # Import valid snapshot
-            imp = mcp.call("montaduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 1, "refreshCurrent": False})
+            imp = mcp.call("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 1, "refreshCurrent": False})
             assert imp["ok"] is True, imp
             assert imp.get("contextSchemaVersion") == 1, imp
             assert imp.get("metadataDigest") == snapshot["metadataDigest"], imp
@@ -320,9 +320,9 @@ def main():
             print(f"PASS import_canvas with contextSchemaVersion=1 (contextId={ctx_id})")
 
             # 3. Episode context list & summary & paginated >256KiB script (V5)
-            ctx_list = mcp.call("montaduo_get_episode_context", {"contextId": "-", "section": "list"})
+            ctx_list = mcp.call("manduo_get_episode_context", {"contextId": "-", "section": "list"})
             assert ctx_list["ok"] is True and len(ctx_list["items"]) == 1
-            summary = mcp.call("montaduo_get_episode_context", {"contextId": ctx_id, "section": "summary"})
+            summary = mcp.call("manduo_get_episode_context", {"contextId": ctx_id, "section": "summary"})
             assert summary["ok"] is True and summary["summary"]["scriptSourceDigest"] == script_sha
             assert summary["summary"]["episodeSummary"] is None
 
@@ -333,7 +333,7 @@ def main():
                 req = {"contextId": ctx_id, "section": "script", "limit": 16384}
                 if cursor:
                     req["cursor"] = cursor
-                page = mcp.call("montaduo_get_episode_context", req)
+                page = mcp.call("manduo_get_episode_context", req)
                 assert page["ok"] is True, page
                 chunks.append(page["text"])
                 pages += 1
@@ -346,31 +346,31 @@ def main():
             print(f"PASS paginated >256KiB UTF-8 script ({pages} pages, exact byte-for-byte match)")
 
             # Invalid cursor rejected
-            bad_cur = mcp.call("montaduo_get_episode_context", {"contextId": ctx_id, "section": "script", "cursor": "bad-cursor"})
+            bad_cur = mcp.call("manduo_get_episode_context", {"contextId": ctx_id, "section": "script", "cursor": "bad-cursor"})
             assert bad_cur["ok"] is False and bad_cur["error"]["code"] == "invalid_cursor"
 
             # Slots include missing shot with dialogue
-            slots = mcp.call("montaduo_get_episode_context", {"contextId": ctx_id, "section": "slots"})
+            slots = mcp.call("manduo_get_episode_context", {"contextId": ctx_id, "section": "slots"})
             assert slots["ok"] is True and len(slots["items"]) == 2
             assert slots["items"][1]["assetVersionId"] is None and slots["items"][1]["missingReason"] == "missing_media"
             assert slots["items"][1]["dialogueText"] == "信封上沾着雨渍。"
             print("PASS slots & missing shot readable")
 
             # 4. Asset detail isolation between historical v1 and current v2 (V2)
-            d1 = mcp.call("montaduo_asset_detail", {"assetVersionId": "av-s1-v1"})
-            d2 = mcp.call("montaduo_asset_detail", {"assetVersionId": "av-s1-v2"})
+            d1 = mcp.call("manduo_asset_detail", {"assetVersionId": "av-s1-v1"})
+            d2 = mcp.call("manduo_asset_detail", {"assetVersionId": "av-s1-v2"})
             assert d1["ok"] and d2["ok"]
             assert d1["generationRecord"]["prompt"].startswith("历史版本V1提示词")
             assert d1["draft"] is None
             assert d2["generationRecord"]["prompt"].startswith("当前版本V2提示词")
             assert d2["draft"]["prompt"].startswith("未提交的草稿新词")
             assert "analysis" not in d1
-            d1_with_a = mcp.call("montaduo_asset_detail", {"assetVersionId": "av-s1-v1", "includeAnalysis": True})
+            d1_with_a = mcp.call("manduo_asset_detail", {"assetVersionId": "av-s1-v1", "includeAnalysis": True})
             assert "analysis" in d1_with_a
             print("PASS asset_detail layered isolation (v1 vs v2, includeAnalysis opt-in)")
 
             # 5. list_assets compact summary & <=80 codepoint preview (V5)
-            listed = mcp.call("montaduo_list_assets", {"limit": 10})
+            listed = mcp.call("manduo_list_assets", {"limit": 10})
             assert listed["ok"] is True and len(listed["items"]) == 2
             listed_bytes = len(json.dumps(listed, ensure_ascii=False).encode("utf-8"))
             assert listed_bytes < 16384, f"list_assets bloated: {listed_bytes} bytes"
@@ -381,21 +381,21 @@ def main():
             print(f"PASS list_assets compact ({listed_bytes} bytes, promptPreview={len(by_id['av-s1-v1']['promptPreview'])} chars)")
 
             # 6. Editor notes optimistic revision, idempotency, conflict, reimport preservation, clear (V3)
-            w1 = mcp.call("montaduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 0, "editorNotes": "保留前半段船桨声"})
+            w1 = mcp.call("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 0, "editorNotes": "保留前半段船桨声"})
             assert w1["ok"] is True and w1["changed"] is True and w1["revision"] == 1, w1
-            w1_noop = mcp.call("montaduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 1, "editorNotes": "保留前半段船桨声"})
+            w1_noop = mcp.call("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 1, "editorNotes": "保留前半段船桨声"})
             assert w1_noop["ok"] is True and w1_noop["changed"] is False and w1_noop["revision"] == 1, w1_noop
-            w1_conflict = mcp.call("montaduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 0, "editorNotes": "冲突覆盖"})
+            w1_conflict = mcp.call("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 0, "editorNotes": "冲突覆盖"})
             assert w1_conflict["ok"] is False and w1_conflict["conflict"] is True and w1_conflict["revision"] == 1, w1_conflict
 
             # Reimport same snapshot must NOT overwrite editor notes!
-            imp2 = mcp.call("montaduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 1, "refreshCurrent": False})
+            imp2 = mcp.call("manduo_import_canvas", {"snapshot": snapshot, "contextSchemaVersion": 1, "refreshCurrent": False})
             assert imp2["ok"] is True
-            d1_after = mcp.call("montaduo_asset_detail", {"assetVersionId": "av-s1-v1"})
+            d1_after = mcp.call("manduo_asset_detail", {"assetVersionId": "av-s1-v1"})
             assert d1_after["editor"]["editorNotes"] == "保留前半段船桨声" and d1_after["editor"]["revision"] == 1
 
             # Clear editor notes
-            w2 = mcp.call("montaduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 1, "editorNotes": ""})
+            w2 = mcp.call("manduo_set_asset_intent", {"assetVersionId": "av-s1-v1", "expectedRevision": 1, "editorNotes": ""})
             assert w2["ok"] is True and w2["changed"] is True and w2["revision"] == 2
             print("PASS set_asset_intent (write, noop, conflict, reimport-safe, clear)")
 
@@ -412,7 +412,7 @@ def main():
 
             # 8. save-as preserves context & detail (V6)
             saved_dir = base / "proj-saved-as"
-            sa = mcp.call("montaduo_save_as", {"path": str(saved_dir)})
+            sa = mcp.call("manduo_save_as", {"path": str(saved_dir)})
             assert sa["ok"] is True
             sa_sum = run_cli(cli, "episode-context", saved_dir, ctx_id, "summary")
             assert sa_sum["summary"]["scriptSourceDigest"] == script_sha
@@ -425,11 +425,11 @@ def main():
         if args.v5_cli and args.v5_cli.exists():
             v5_dir = base / "v5-proj"
             run_cli(args.v5_cli, "create", v5_dir, "v5-id", "v5-name")
-            with closing(sqlite3.connect(v5_dir / "project.montaduo")) as db:
+            with closing(sqlite3.connect(v5_dir / "project.manduo")) as db:
                 old_v = db.execute("select schema_version from project").fetchone()[0]
                 assert old_v < 6, f"Expected <6 from v5-cli, got {old_v}"
             run_cli(cli, "open", v5_dir)
-            with closing(sqlite3.connect(v5_dir / "project.montaduo")) as db:
+            with closing(sqlite3.connect(v5_dir / "project.manduo")) as db:
                 v_proj = db.execute("select schema_version from project").fetchone()[0]
                 v_tab = db.execute("select version from schema_version").fetchone()[0]
                 assert v_proj == 6 and v_tab == 6, (v_proj, v_tab)

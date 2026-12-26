@@ -15,17 +15,17 @@
 #include <set>
 #include <sstream>
 
-using montaduo::Command;
-using montaduo::EditBatch;
-using montaduo::Id;
-using montaduo::Rational;
-using montaduo::Sequence;
-using montaduo::SplitClip;
-using montaduo::Track;
-using montaduo::applyCommand;
-using montaduo::changeToJson;
+using manduo::Command;
+using manduo::EditBatch;
+using manduo::Id;
+using manduo::Rational;
+using manduo::Sequence;
+using manduo::SplitClip;
+using manduo::Track;
+using manduo::applyCommand;
+using manduo::changeToJson;
 
-namespace montaduo::media {
+namespace manduo::media {
 namespace {
 
 std::unique_ptr<Engine>& engineSlot() {
@@ -35,7 +35,7 @@ std::unique_ptr<Engine>& engineSlot() {
 
 std::filesystem::path resolveMedia(const project::ProjectStore& store, const project::AssetVersionRecord& rec) {
     if (rec.originalPath && !rec.originalPath->empty()) {
-        std::filesystem::path p = montaduo::pathFromUtf8(*rec.originalPath);
+        std::filesystem::path p = manduo::pathFromUtf8(*rec.originalPath);
         if (std::filesystem::exists(p)) return p;
     }
     if (rec.relativePath && !rec.relativePath->empty()) {
@@ -66,7 +66,7 @@ std::vector<Track*> allTracks(Sequence& seq) {
     return out;
 }
 
-bool isLinkedAudioLocked(const Sequence& seq, const montaduo::Clip& clip) {
+bool isLinkedAudioLocked(const Sequence& seq, const manduo::Clip& clip) {
     if (!clip.linkGroupId || clip.linkGroupId->empty()) return false;
     for (const auto& t : seq.audioTracks) {
         if (!t.locked) continue;
@@ -522,4 +522,4 @@ nlohmann::json applyPersistedCuts(project::ProjectStore& store, const std::strin
     return applyPersistedCuts(store, opts);
 }
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

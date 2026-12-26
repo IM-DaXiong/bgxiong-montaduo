@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace montaduo::media {
+namespace manduo::media {
 
 struct QualityIssue {
     std::string issueId;
@@ -69,4 +69,4 @@ QualityReport runQualityCheck(const Sequence& seq,
 nlohmann::json toJson(const QualityIssue& i);
 nlohmann::json toJson(const QualityReport& r);
 
-} // namespace montaduo::media
+} // namespace manduo::media

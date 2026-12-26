@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <optional>
 
-namespace montaduo {
+namespace manduo {
 
 // Half-open interval [begin, end) as required by the storage and command contracts.
 struct HalfOpenRange {
@@ -35,4 +35,4 @@ struct SourceTime {
     friend bool operator==(const SourceTime&, const SourceTime&) = default;
 };
 
-}  // namespace montaduo
+}  // namespace manduo

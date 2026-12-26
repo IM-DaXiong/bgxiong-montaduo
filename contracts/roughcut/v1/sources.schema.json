@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "montaduo://contracts/roughcut/v1/sources.schema.json",
+  "$id": "manduo://contracts/roughcut/v1/sources.schema.json",
   "title": "RoughCutSourcesPage",
   "type": "object",
   "additionalProperties": true,

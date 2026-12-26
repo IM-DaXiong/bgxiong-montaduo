@@ -3,7 +3,7 @@
 #include <filesystem>
 #include <string>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 class RulePackUpdate {
 public:
@@ -14,4 +14,4 @@ public:
                                      bool compileOk);
 };
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

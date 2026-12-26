@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo {
+namespace manduo {
 
 struct MotionMediaItem {
     std::string assetId;
@@ -29,4 +29,4 @@ public:
     static nlohmann::json toJsonArray(const std::vector<MotionMediaItem>& items);
 };
 
-} // namespace montaduo
+} // namespace manduo

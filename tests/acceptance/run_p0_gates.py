@@ -1,4 +1,4 @@
-"""Build a 1080p 2V+3A project and run montaduo-media-bench + export checks."""
+"""Build a 1080p 2V+3A project and run manduo-media-bench + export checks."""
 from __future__ import annotations
 
 import json
@@ -10,21 +10,21 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 
 def resolve_mlt_prefix() -> Path:
-    env = os.environ.get("MONTADUO_MLT_PREFIX")
+    env = os.environ.get("MANDUO_MLT_PREFIX")
     if env:
         return Path(env)
     candidates = [
-        REPO.parent / "montaduo-third-party" / "prefix" / "mlt",
+        REPO.parent / "manduo-third-party" / "prefix" / "mlt",
         REPO / "build" / "third-party" / "prefix" / "mlt",
-        REPO.parent / "montaduo-third-party" / "mlt",
+        REPO.parent / "manduo-third-party" / "mlt",
     ]
     for candidate in candidates:
         if candidate.exists():
             return candidate
     return candidates[0]
 
-CLI = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / "build/windows-msvc-x64-release/montaduo-cli.exe")
-BENCH = Path(sys.argv[2] if len(sys.argv) > 2 else REPO / "build/windows-msvc-x64-release/montaduo-media-bench.exe")
+CLI = Path(sys.argv[1] if len(sys.argv) > 1 else REPO / "build/windows-msvc-x64-release/manduo-cli.exe")
+BENCH = Path(sys.argv[2] if len(sys.argv) > 2 else REPO / "build/windows-msvc-x64-release/manduo-media-bench.exe")
 MEDIA = REPO / "tests/fixtures/media"
 OUT = REPO / "build/p0-gates"
 MLT_PREFIX = resolve_mlt_prefix()
@@ -99,7 +99,7 @@ def run_bench(proj, media_map, label, seconds, export_name, cuts=None):
     export = OUT / export_name
     env = os.environ.copy()
     prefix = MLT_PREFIX
-    alt = REPO.parent / "montaduo-third-party" / "mlt"
+    alt = REPO.parent / "manduo-third-party" / "mlt"
     if not (prefix / "include").exists() and (alt / "include").exists():
         prefix = alt
     vcpkg_bin = ""
@@ -204,7 +204,7 @@ def main():
             ],
         )
         import sqlite3
-        dbp = sqlite3.connect(prox / "project.montaduo")
+        dbp = sqlite3.connect(prox / "project.manduo")
         dbp.execute("UPDATE sequence SET width=1280, height=720")
         dbp.execute("UPDATE project SET width=1280, height=720")
         dbp.commit()
@@ -223,7 +223,7 @@ def main():
             audio_assets=[("av-4k", k4, "A1", "clip-4k-a", 96)],
         )
         import sqlite3
-        db = sqlite3.connect(proj4 / "project.montaduo")
+        db = sqlite3.connect(proj4 / "project.manduo")
         db.execute("UPDATE sequence SET width=3840, height=2160")
         db.execute("UPDATE project SET width=3840, height=2160")
         db.commit()

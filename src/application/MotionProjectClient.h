@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo {
+namespace manduo {
 
 struct MotionProjectSummary {
     std::string motionProjectId;
@@ -35,4 +35,4 @@ private:
     std::vector<QueuedMotionReceipt> queue_;
 };
 
-} // namespace montaduo
+} // namespace manduo

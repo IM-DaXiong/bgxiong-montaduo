@@ -5,7 +5,7 @@
 #include <cmath>
 #include <numeric>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 nlohmann::json analyzeShotRhythm(const project::ProjectStore& store, const std::string& assetVersionId,
                                  const std::filesystem::path& media, const media::SourceClock& clock,
@@ -102,4 +102,4 @@ nlohmann::json analyzeShotRhythm(const project::ProjectStore& store, const std::
     };
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

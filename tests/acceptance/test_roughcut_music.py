@@ -32,11 +32,11 @@ def body(replies, id_):
     return json.loads(found["result"]["content"][0]["text"])
 
 def mcp_cases(mcp: Path, cli: Path):
-    with tempfile.TemporaryDirectory(prefix="montaduo-music-mcp-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-music-mcp-") as raw:
         root = Path(raw)
         proj = root / "proj"
         media = root / "bgm.wav"
-        media.write_bytes(b"RIFFmontaduo")
+        media.write_bytes(b"RIFFmanduo")
         created = subprocess.run(
             [str(cli), "create", str(proj), "music-p", "Music", "30000", "1001"],
             capture_output=True, text=True, encoding="utf-8", timeout=20,
@@ -56,11 +56,11 @@ def mcp_cases(mcp: Path, cli: Path):
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                                          "clientInfo": {"name": "music", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_import_asset",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_import_asset",
                                                          "arguments": {"assetVersionId": "video-av", "alias": "镜头", "mediaPath": str(media)}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {"batch": video}}},
-            {"id": 5, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {"batch": video}}},
+            {"id": 5, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **skill}}},
         ])
         assert body(opened, 4)["ok"] and body(opened, 4)["revision"] == 1
@@ -69,14 +69,14 @@ def mcp_cases(mcp: Path, cli: Path):
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                                          "clientInfo": {"name": "music", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project",
                                                          "arguments": {"path": str(proj), "runId": run_id}}},
         ]
         short = rpc(mcp, base + [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_attach_music", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_attach_music", "arguments": {
                 "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-short", "expectedRevision": 1,
                 "mediaPath": str(media), "durationSec": 1, "assetVersionId": "bgm-av"}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_dump_sequence", "arguments": {"sequenceId": "seq-1"}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_dump_sequence", "arguments": {"sequenceId": "seq-1"}}},
         ])
         attached = body(short, 3)
         assert attached["attached"] is True and attached["shortfall"] is True and attached["coveredFrames"] == 30, attached
@@ -86,50 +86,50 @@ def mcp_cases(mcp: Path, cli: Path):
         music = [c for t in dumped["audioTracks"] if t["trackId"] == "A_music" for c in t["clips"]]
         assert music and music[0]["sourceStart"]["timeBase"]["num"] == 1001
         occupied = rpc(mcp, base + [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_attach_music", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_attach_music", "arguments": {
                 "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-again", "expectedRevision": 2,
                 "mediaPath": str(media), "durationSec": 10, "assetVersionId": "bgm-av"}}},
         ])
         assert body(occupied, 3)["error"]["code"] == "music_track_occupied", body(occupied, 3)
         replaced = rpc(mcp, base + [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_attach_music", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_attach_music", "arguments": {
                 "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-long", "expectedRevision": 2,
                 "mediaPath": str(media), "durationSec": 10, "assetVersionId": "bgm-av",
                 "replaceClipId": music[0]["clipId"], "gainDb": -3}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_dump_sequence", "arguments": {"sequenceId": "seq-1"}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_dump_sequence", "arguments": {"sequenceId": "seq-1"}}},
         ])
         long = body(replaced, 3)
         assert long["attached"] is True and long["trimmed"] is True and long["coveredFrames"] == 90, long
         after = body(replaced, 4)["sequence"]
         assert [c["clipId"] for t in after["videoTracks"] for c in t["clips"]] == ["video-a"]
         missing = rpc(mcp, base + [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_attach_music", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_attach_music", "arguments": {
                 "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-missing", "expectedRevision": 3,
                 "mediaPath": str(root / "nope.wav"), "durationSec": 1}}},
         ])
         assert body(missing, 3)["error"]["code"] == "music_missing_file"
         nodur = rpc(mcp, base + [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_attach_music", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_attach_music", "arguments": {
                 "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-nodur", "expectedRevision": 3,
                 "mediaPath": str(media)}}},
         ])
         assert body(nodur, 3)["error"]["code"] == "duration_unknown"
         budget = rpc(mcp, base + [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_attach_music", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_attach_music", "arguments": {
                 "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-paid", "expectedRevision": 3,
                 "mediaPath": str(media), "durationSec": 1, "paid": True, "budgetCents": 0, "quoteCents": 10,
                 "replaceClipId": "mus-bgm-long"}}},
         ])
         assert body(budget, 3)["error"]["code"] == "no_budget"
         stale = rpc(mcp, base + [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_attach_music", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_attach_music", "arguments": {
                 "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-stale", "expectedRevision": 1,
                 "mediaPath": str(media), "durationSec": 1, "replaceClipId": "mus-bgm-long"}}},
         ])
         assert body(stale, 3)["error"]["code"] == "revision_conflict"
         stopped = rpc(mcp, base + [
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": run_id}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_attach_music", "arguments": {
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_attach_music", "arguments": {
                 "runId": run_id, "sequenceId": "seq-1", "requestId": "bgm-late", "expectedRevision": 3,
                 "mediaPath": str(media), "durationSec": 1}}},
         ])

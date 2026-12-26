@@ -5,7 +5,7 @@
 #include <string>
 #include <cmath>
 
-namespace montaduo::media {
+namespace manduo::media {
 struct Envelope {
     float low{}, high{};
     double squares{};

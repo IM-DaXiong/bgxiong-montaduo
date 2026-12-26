@@ -1,6 +1,6 @@
 #include "application/MotionProjectClient.h"
 
-namespace montaduo {
+namespace manduo {
 
 bool MotionProjectClient::isAllowedOfflineAction(const std::string& action) {
     // §P5: Offline mode may only inspect local records and queue non-destructive delivery/reference receipts.
@@ -64,4 +64,4 @@ nlohmann::json MotionProjectClient::drainReceiptsJson() {
     return arr;
 }
 
-} // namespace montaduo
+} // namespace manduo

@@ -14,7 +14,7 @@ extern "C" {
 #include <cmath>
 #include <fstream>
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 double linearToDb(double v) {
@@ -318,4 +318,4 @@ nlohmann::json toJson(const DeliveryCheckResult& r) {
     };
 }
 
-} // namespace montaduo::application
+} // namespace manduo::application

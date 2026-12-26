@@ -2,11 +2,16 @@ param(
     [Parameter(Mandatory)][string]$Build,
     [Parameter(Mandatory)][string]$MediaPrefix,
     [Parameter(Mandatory)][string]$MediaDependencyRoot,
-    [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = '0.1.1',
+    [string]$OutputDirectory,
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = '0.1.6',
     [switch]$AllowDirtySource
 )
 $ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot -Parent
+& python (Join-Path $PSScriptRoot 'sync-distribution.py') --validate
+if ($LASTEXITCODE) { throw 'Invalid Manduo distribution configuration.' }
+$config = Get-Content -LiteralPath (Join-Path $repo 'contracts/manduo-distribution.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if (!$OutputDirectory) { $OutputDirectory = Join-Path (Join-Path (Split-Path $repo -Parent) 'bgxiong-00-release') $config.releaseDir }
 
 function Get-RelativePath {
     # Windows PowerShell 5.1 runs on .NET Framework, which has no [IO.Path]::GetRelativePath.
@@ -46,15 +51,15 @@ $Build = (Resolve-Path -LiteralPath $Build).Path
 $MediaPrefix = (Resolve-Path -LiteralPath $MediaPrefix).Path
 $MediaDependencyRoot = (Resolve-Path -LiteralPath $MediaDependencyRoot).Path
 $commit = (& git -C $repo rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read MontaDuo source revision.' }
+if ($LASTEXITCODE -ne 0) { throw 'Cannot read Manduo source revision.' }
 $changes = & git -C $repo status --porcelain
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read MontaDuo source status.' }
-if ($changes -and -not $AllowDirtySource) { throw 'A release installer requires a clean MontaDuo checkout.' }
+if ($LASTEXITCODE -ne 0) { throw 'Cannot read Manduo source status.' }
+if ($changes -and -not $AllowDirtySource) { throw 'A release installer requires a clean Manduo checkout.' }
 $compiler = (Get-Command makensis.exe -ErrorAction Stop).Source
 $stage = (New-Item -ItemType Directory -Path (Join-Path $repo ('build/installer-' + [guid]::NewGuid()))).FullName
 $payload = (New-Item -ItemType Directory -Path (Join-Path $stage 'payload')).FullName
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
-$installer = Join-Path $output "bgxiong-montaduo_${Version}_x64-setup.exe"
+$installer = Join-Path $output ($config.installer.Replace('{version}', $Version))
 if (Test-Path -LiteralPath $installer) { throw "Choose an empty installer output: $installer" }
 
 & (Join-Path $PSScriptRoot 'stage-windows-runtime.ps1') -Build $Build -MediaPrefix $MediaPrefix -MediaDependencyRoot $MediaDependencyRoot -Payload $payload
@@ -64,7 +69,7 @@ Copy-Item -LiteralPath (Join-Path $repo 'prototype/mcp-handoff.txt'), (Join-Path
 $agentCmd = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.cmd')
 if ($agentCmd.Count -ne 1) { throw "Expected exactly one .cmd file in $PSScriptRoot, found $($agentCmd.Count)." }
 Copy-Item -LiteralPath $agentCmd[0].FullName -Destination $payload
-foreach ($file in @('PACKAGE.txt','package-self-test.out.txt','package-self-test.err.txt','montaduo-domain-test.exe','montaduo-media-bench.exe')) {
+foreach ($file in @('PACKAGE.txt','package-self-test.out.txt','package-self-test.err.txt','manduo-domain-test.exe','manduo-media-bench.exe')) {
     $path = Join-Path $payload $file
     if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination $stage }
 }
@@ -76,17 +81,23 @@ Get-ChildItem -LiteralPath (Join-Path $MediaDependencyRoot 'share') -Directory |
 }
 $requiredFiles = @(
     Get-ChildItem -LiteralPath $payload -Recurse -File |
-        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('montaduo-app.exe', 'actions.json') } |
+        Where-Object { $_.Extension -eq '.dll' -or $_.Name -in @('manduo-app.exe', 'manduo-cli.exe', 'manduo-mcp.exe', 'actions.json') } |
         ForEach-Object { (Get-RelativePath $payload $_.FullName).Replace('\', '/') }
 )
 $receipt = @{
+    programs = @{
+            'manduo-app.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-app.exe')).Hash
+            'manduo-cli.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-cli.exe')).Hash
+            'manduo-mcp.exe' = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-mcp.exe')).Hash
+        }
     sourceCommit = $commit
+    schemaVersion = 1
     sourceDirty = [bool]$changes
     version = $Version
     requiredFiles = $requiredFiles
-    executableSha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'montaduo-app.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    executableSha256 = (Get-FileHash -LiteralPath (Join-Path $payload 'manduo-app.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
 }
-[IO.File]::WriteAllText((Join-Path $payload 'montaduo.build.json'), ($receipt | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText((Join-Path $payload 'manduo.build.json'), ($receipt | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
 
 $removeScript = Join-Path $stage 'remove-files.nsh'
 $removeLines = foreach ($entry in (Get-ChildItem -LiteralPath $payload -Recurse -File)) {
@@ -100,6 +111,6 @@ $removeLines += foreach ($entry in (Get-ChildItem -LiteralPath $payload -Recurse
 # -Encoding utf8BOM exists only in PowerShell 6+; write UTF-8 with BOM explicitly for Windows PowerShell 5.1.
 $removeText = (@($removeLines) | ForEach-Object { [string]$_ + [Environment]::NewLine }) -join ''
 [IO.File]::WriteAllText($removeScript, $removeText, [Text.UTF8Encoding]::new($true))
-& $compiler /V2 "/DPRODUCT_VERSION=$Version" "/DPAYLOAD=$payload" "/DUNINSTALL_FILES=$removeScript" "/DINSTALLER_OUTPUT=$installer" (Join-Path $PSScriptRoot 'windows/montaduo.nsi')
-if ($LASTEXITCODE -ne 0) { throw "MontaDuo installer compilation failed with exit $LASTEXITCODE" }
+& $compiler /V2 "/DPRODUCT_VERSION=$Version" "/DPAYLOAD=$payload" "/DUNINSTALL_FILES=$removeScript" "/DINSTALLER_OUTPUT=$installer" (Join-Path $PSScriptRoot 'windows/manduo.nsi')
+if ($LASTEXITCODE -ne 0) { throw "Manduo installer compilation failed with exit $LASTEXITCODE" }
 Get-Item -LiteralPath $installer

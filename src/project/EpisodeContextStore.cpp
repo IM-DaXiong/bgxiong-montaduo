@@ -9,7 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace montaduo::project {
+namespace manduo::project {
 
 namespace {
 
@@ -436,7 +436,7 @@ nlohmann::json ProjectStore::getAssetDetail(const Id& assetVersionId, bool inclu
         {"timeBase", {{"num", a.timeBase.num}, {"den", a.timeBase.den}}},
         {"width", a.width ? nlohmann::json(*a.width) : nlohmann::json(nullptr)},
         {"height", a.height ? nlohmann::json(*a.height) : nlohmann::json(nullptr)},
-        {"online", a.originalPath && !a.originalPath->empty() && std::filesystem::exists(montaduo::pathFromUtf8(*a.originalPath))},
+        {"online", a.originalPath && !a.originalPath->empty() && std::filesystem::exists(manduo::pathFromUtf8(*a.originalPath))},
         {"contextId", a.contextId ? nlohmann::json(*a.contextId) : nlohmann::json(nullptr)},
         {"playOrder", a.playOrder ? nlohmann::json(*a.playOrder) : nlohmann::json(nullptr)},
         {"stage", a.stage ? nlohmann::json(*a.stage) : nlohmann::json(nullptr)},
@@ -633,4 +633,4 @@ EditorNotesUpdateResult ProjectStore::updateAssetEditorNotes(const Id& assetVers
     return res;
 }
 
-}  // namespace montaduo::project
+}  // namespace manduo::project

@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-CLI = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-cli")
+CLI = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-cli")
 TB = {"num": 1, "den": 24}
 
 
@@ -77,7 +77,7 @@ def all_clips(sequence):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="montaduo-p1-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-p1-") as raw:
         root = Path(raw)
         proj = root / "proj"
         proj.mkdir()
@@ -87,7 +87,7 @@ def main():
         fixture = Path(__file__).resolve().parents[1] / "fixtures" / "media" / "p0_1080p24_longgop.mp4"
         if not fixture.exists():
             fixture = root / "dummy.bin"
-            fixture.write_bytes(b"montaduo-dummy-media")
+            fixture.write_bytes(b"manduo-dummy-media")
         run(["import-asset", str(proj), "av-primary", "primary", str(fixture), json.dumps({"keywords": "gate"})])
 
         ins = run(["commit", str(proj), str(write_json(root / "insert.json", batch("req-insert", project_id, 0, [insert_op()])))])[1]
@@ -114,8 +114,8 @@ def main():
         dest = root / "copy"
         saved = run(["save-as", str(proj), str(dest)])[1]
         assert saved["ok"] and saved["originalUnchanged"] is True, saved
-        orig_db = proj / "project.montaduo"
-        dest_db = dest / "project.montaduo"
+        orig_db = proj / "project.manduo"
+        dest_db = dest / "project.manduo"
         assert dest_db.exists()
         orig_rev = run(["open", str(proj)])[1]["revision"]
         dest_rev_before = run(["open", str(dest)])[1]["revision"]
@@ -160,7 +160,7 @@ def main():
         before = run(["open", str(crash_proj)])[1]
         assert before["revision"] == 1
         env = os.environ.copy()
-        env["MONTADUO_TEST_CRASH"] = "before_commit"
+        env["MANDUO_TEST_CRASH"] = "before_commit"
         code, body = run(
             ["commit", str(crash_proj), str(write_json(root / "crash-split.json", batch(
                 "crash-split", "p1-crash", 1, [split_op("clip-c", 48, "clip-c-b")]

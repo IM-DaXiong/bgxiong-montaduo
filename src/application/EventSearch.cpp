@@ -10,7 +10,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace montaduo::application {
+namespace manduo::application {
 namespace {
 
 struct FrameMetrics {
@@ -104,7 +104,7 @@ nlohmann::json indexAssetEvents(project::ProjectStore& store, const EventIndexOp
     const double s0 = std::clamp(opts.startSec, 0.0, totalDur);
     const double s1 = (opts.endSec > s0) ? std::min(opts.endSec, totalDur) : totalDur;
     const double sampleFps = std::clamp(opts.sampleFps, 0.5, 12.0);
-    const std::string ver = opts.analyzerVersion.empty() ? "montaduo-event-v2" : opts.analyzerVersion;
+    const std::string ver = opts.analyzerVersion.empty() ? "manduo-event-v2" : opts.analyzerVersion;
     const std::string digest = mediaQuickDigest(file, *asset);
 
     std::ostringstream keyStream;
@@ -324,4 +324,4 @@ nlohmann::json searchIndexedEvents(const project::ProjectStore& store, const Eve
     return {{"ok", true}, {"count", static_cast<int64_t>(hits.size())}, {"hits", hits}};
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

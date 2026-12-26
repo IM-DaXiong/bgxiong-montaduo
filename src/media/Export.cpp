@@ -1,4 +1,4 @@
 #include "Engine.h"
-namespace montaduo::media {
+namespace manduo::media {
 int exportModuleVersion() { return 1; }
 }

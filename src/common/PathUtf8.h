@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-namespace montaduo {
+namespace manduo {
 
 // Qt 6 and SQLite store paths as UTF-8. MSVC's std::filesystem::path constructor
 // from std::string uses the ACP (e.g. GBK), which throws
@@ -19,4 +19,4 @@ inline std::string pathToUtf8(const std::filesystem::path& p) {
     return std::string(u8.begin(), u8.end());
 }
 
-}  // namespace montaduo
+}  // namespace manduo

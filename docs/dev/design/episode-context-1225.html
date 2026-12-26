@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>剧本与提示词 · MontaDuo 设计演示</title>
+<title>剧本与提示词 · Manduo 设计演示</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#17191c;color:#f0f0f2;font:14px/1.55 "Microsoft YaHei",sans-serif}
 main{max-width:1240px;margin:auto;padding:24px}header,nav,.line,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{margin-bottom:22px}
@@ -22,7 +22,7 @@ footer{border:0}summary{cursor:pointer;color:#ffad79}details p{margin:10px 0}
 @media(max-width:590px){main{padding:12px}.layout{display:block}article,aside{margin-bottom:12px}.push{margin-left:0}}
 .cells{display:flex;gap:2px;margin:12px 0 20px}.cells span{flex:1;min-width:0;text-align:center;background:#36383b;font-size:13px;padding:16px 0}.cells .dup{color:#ffad79;background:#583723}@media(max-width:720px){.cells{gap:1px}.cells span{writing-mode:vertical-rl;text-orientation:upright;font-size:10px;display:grid;place-items:center}}
 </style>
-<main><header><strong>MontaDuo</strong><small>设计演示 · R2 · 2026-12-25 · 示例数据</small><nav class="push"><button id="ui" aria-pressed="true">01　剪辑参考</button><button id="arch" aria-pressed="false">02　数据流</button><button id="fps" aria-pressed="false">03　帧率与时长</button></nav></header>
+<main><header><strong>Manduo</strong><small>设计演示 · R2 · 2026-12-25 · 示例数据</small><nav class="push"><button id="ui" aria-pressed="true">01　剪辑参考</button><button id="arch" aria-pressed="false">02　数据流</button><button id="fps" aria-pressed="false">03　帧率与时长</button></nav></header>
 <div id="demo">
 <div class="layout">
 <article><div class="line"><strong>媒体池</strong><button class="push" id="open">剧本与提示词</button></div><section id="pool"></section></article>
@@ -40,7 +40,7 @@ footer{border:0}summary{cursor:pointer;color:#ffad79}details p{margin:10px 0}
 <div id="map" hidden><h1>从剧集到镜头</h1><small>目标设计 · 需求 1–4 · 计划 §3–§7　　橙色编号为本次改动，灰字标明复用入口</small>
 <div class="flow"><div><b>01　比格熊</b><section><h2>定位本集</h2><p>按故事和顺序查剧集，读取剧本、场次与对白。检查阶段只读，不创建工作区。</p></section><section><h2>核对版本</h2><p>按播放顺序保留全部槽位。按素材版本取生成证据，单列当前草稿。</p></section><small>复用剧集排序与正文解析</small></div><i>→</i>
 <div><b>02　两条导入路径</b><section><h2>画布同步</h2><p>确认后取一致快照，区分媒体变化与文字变化。仅改文字时复用已核验媒体。</p></section><section><h2>整集粗剪</h2><p>检查 → 冻结 → 探测 → 复核。只把可用版本铺轨，缺片仍可查剧情。</p></section><small>复用画布桥与整集任务</small></div><i>→</i>
-<div><b>03　MontaDuo</b><section><h2>同一事务入库</h2><p>校验归属和摘要，写入剧集、版本意图、生成记录与索引。人工备注独立修订。</p></section><section><h2>按需查看</h2><p>媒体池显示摘要。右侧面板、MCP 和 CLI 按版本读详情，按修订翻阅本集剧本。</p></section><small>复用工程库与观察证据</small></div></div>
+<div><b>03　Manduo</b><section><h2>同一事务入库</h2><p>校验归属和摘要，写入剧集、版本意图、生成记录与索引。人工备注独立修订。</p></section><section><h2>按需查看</h2><p>媒体池显示摘要。右侧面板、MCP 和 CLI 按版本读详情，按修订翻阅本集剧本。</p></section><small>复用工程库与观察证据</small></div></div>
 <div class="edge"><div><h3>来源变更或取消</h3><p>停止本次冻结，保留旧工程。重新检查后再试。</p></div><div><h3>版本冲突或写入失败</h3><p>回滚整批，保留上次缓存，不发布新任务成果。</p></div><div><h3>备注被其他窗口修改</h3><p>保留草稿，读取新版，核对后再次保存。</p></div></div></div><div id="rates" hidden><h1>同一秒，按时间线帧率取画面</h1><small>R2 · 需求 5 · 计划 §3.1　　示例源片为 24 fps 恒定帧率，正常速度</small>
 <article style="margin-top:20px">
 <div class="line"><strong>新建方式</strong><button id="canvas">画布自动打开</button><button id="agent">Agent 跟随视频</button></div>

@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace montaduo {
+namespace manduo {
 
 namespace {
 
@@ -424,4 +424,4 @@ std::optional<double> SpeedMap::solveSourceEndForDuration(const std::optional<Sp
     return std::clamp(u, sourceStartFrame, maxAssetSourceFrame);
 }
 
-}  // namespace montaduo
+}  // namespace manduo

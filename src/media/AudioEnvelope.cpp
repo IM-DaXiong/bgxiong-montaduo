@@ -16,7 +16,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 }
 
-namespace montaduo::media {
+namespace manduo::media {
 namespace {
 template<class T> T sample(const uint8_t* p) {T value;std::memcpy(&value,p,sizeof(T));return value;}
 

@@ -9,7 +9,7 @@
 #include <functional>
 #include <string>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct ExportJobRequest {
     std::string jobId;
@@ -79,4 +79,4 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
 
 nlohmann::json toJson(const ExportJobOutcome& o);
 
-} // namespace montaduo::application
+} // namespace manduo::application

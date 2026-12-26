@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 nlohmann::json projectReceiptSummary(const nlohmann::json& full,
                                      const std::string& receiptRef,
@@ -103,4 +103,4 @@ nlohmann::json paginateReceiptSection(const nlohmann::json& full,
     };
 }
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

@@ -29,8 +29,8 @@ def source(frames: int) -> dict:
 
 def main() -> int:
     repo = Path(__file__).resolve().parents[2]
-    cli = Path(sys.argv[1]) if len(sys.argv) > 1 else repo / "build/windows-msvc-x64-release/montaduo-cli.exe"
-    work = Path(tempfile.mkdtemp(prefix="montaduo-p3-edits-"))
+    cli = Path(sys.argv[1]) if len(sys.argv) > 1 else repo / "build/windows-msvc-x64-release/manduo-cli.exe"
+    work = Path(tempfile.mkdtemp(prefix="manduo-p3-edits-"))
     try:
         created = run(cli, ["create", str(work / "proj"), "p3", "P3 Edits"])
         assert created["ok"] and created["revision"] == 0

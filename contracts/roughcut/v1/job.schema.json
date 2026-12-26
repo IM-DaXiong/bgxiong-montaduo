@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "montaduo://contracts/roughcut/v1/job.schema.json",
+  "$id": "manduo://contracts/roughcut/v1/job.schema.json",
   "title": "MediaJob",
   "type": "object",
   "required": [

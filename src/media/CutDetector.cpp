@@ -14,12 +14,12 @@
 #include <framework/mlt.h>
 #endif
 
-namespace montaduo::media::detail {
+namespace manduo::media::detail {
 bool detectBoundariesWithFfmpeg(const std::filesystem::path& media, const SourceClock& clock,
                                 double threshold, CutReport& report);
-}  // namespace montaduo::media::detail
+}  // namespace manduo::media::detail
 
-namespace montaduo::media {
+namespace manduo::media {
 
 CutReport detectCuts(const std::filesystem::path& media, double threshold) {
     CutReport report;
@@ -122,4 +122,4 @@ CutReport detectCuts(const std::filesystem::path& media, double threshold) {
     return report;
 }
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

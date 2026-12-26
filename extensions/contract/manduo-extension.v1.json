@@ -1,5 +1,5 @@
 {
-  "kind": "montaduo.extension-contract.v1",
+  "kind": "manduo.extension-contract.v1",
   "entry": "main.js",
   "permissions": {
     "readProject": true,
@@ -8,5 +8,5 @@
     "hostCanvas": false
   },
   "hooks": ["onProjectOpen", "onExport"],
-  "note": "Host H1-H4 integrations stay in the main repo. This contract is local to MontaDuo."
+  "note": "Host H1-H4 integrations stay in the main repo. This contract is local to Manduo."
 }

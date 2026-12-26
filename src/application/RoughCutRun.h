@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct RoughCutSkillRef {
     std::string skillId;
@@ -71,4 +71,4 @@ private:
 
 void ensureRoughCutSchema(sqlite3* db);
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

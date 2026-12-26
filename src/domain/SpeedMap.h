@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace montaduo {
+namespace manduo {
 
 struct SpeedValidation {
     bool ok{true};
@@ -89,4 +89,4 @@ private:
     void appendInterval(double a, double b, double& accumT);
 };
 
-}  // namespace montaduo
+}  // namespace manduo

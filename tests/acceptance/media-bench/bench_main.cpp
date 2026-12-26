@@ -10,7 +10,7 @@
 using Json = nlohmann::json;
 
 static void usage() {
-    std::cerr << "montaduo-media-bench --project <dir> --media-map <json> --out <report.json> "
+    std::cerr << "manduo-media-bench --project <dir> --media-map <json> --out <report.json> "
                  "[--seconds 60] [--seeks 100] [--label source_1080p] [--export <path>] "
                  "[--mlt-prefix <path>] [--hw cuda] [--pump N]\n";
 }
@@ -45,13 +45,13 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
-    montaduo::media::Engine engine(mltPrefix);
+    manduo::media::Engine engine(mltPrefix);
     if (!hwAccel.empty()) engine.setHwAccel(hwAccel);
     if (!engine.ok()) {
         std::cerr << engine.error() << "\n";
         return 3;
     }
-    auto store = montaduo::project::ProjectStore::open(project);
+    auto store = manduo::project::ProjectStore::open(project);
     auto seq = store.loadSequence(store.sequenceIds().front());
     if (!mediaMapPath.empty()) {
         std::ifstream in(mediaMapPath);
@@ -81,13 +81,13 @@ int main(int argc, char** argv) {
     out["hwDecodePixFmt"] = engine.hwDecodePixFmt();
     out["hwDecodeEvidence"] = engine.hwDecodeEvidence();
     out["pump"] = {{"requested", pump}, {"pulled", pumped}, {"nvidiaUtilBefore", utilBefore}, {"nvidiaUtilAfter", utilAfter}};
-    out["hardware"] = montaduo::media::detectHardware();
+    out["hardware"] = manduo::media::detectHardware();
     out["label"] = label;
     out["note"] = "Numbers are from this machine only. 4K source scores must stay under a source_4k label and must not be presented as a proxy result.";
     const auto cold = engine.measureSeek(label, seeks, 20261203, false, 1);
     const auto hot = engine.measureSeek(label, seeks, 20261203, true, 3);
     const auto play = engine.measurePlayback(label, seconds, static_cast<int>(seq.frameRate.num / std::max<int64_t>(seq.frameRate.den, 1)));
-    auto seekJson = [](const montaduo::media::SeekReport& r) {
+    auto seekJson = [](const manduo::media::SeekReport& r) {
         return Json{{"label", r.label}, {"hardware", r.hardware}, {"hot", r.hot}, {"count", r.count},
                     {"p50Ms", r.p50Ms}, {"p95Ms", r.p95Ms}, {"maxMs", r.maxMs}};
     };
@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
                          {"notes", exp.notes}};
     }
     if (!cutsPath.empty()) {
-        const auto cuts = montaduo::media::detectCuts(cutsPath, 0.35);
+        const auto cuts = manduo::media::detectCuts(cutsPath, 0.35);
         Json arr = Json::array();
         for (const auto& c : cuts.cuts) arr.push_back({{"frame", c.frame}, {"confidence", c.confidence}});
         out["cuts"] = {{"source", cuts.source.string()}, {"algorithm", cuts.algorithm}, {"count", cuts.cuts.size()}, {"marks", arr}};

@@ -3,7 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
-namespace montaduo {
+namespace manduo {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Marker,frame,name)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Cue,begin,end,text,language,font,title,background,visible,size,y,spacing,outline)
 
@@ -88,4 +88,4 @@ Sequence sequenceFromJson(const nlohmann::json& j);
 nlohmann::json commandToJson(const Command& command);
 EditBatch batchFromJson(const nlohmann::json& j);
 
-}  // namespace montaduo
+}  // namespace manduo

@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 struct ShotSpan {
     std::string shotId;
@@ -22,4 +22,4 @@ nlohmann::json analyzeShotRhythm(const project::ProjectStore& store, const std::
                                  const std::filesystem::path& media, const media::SourceClock& clock,
                                  const std::vector<ShotSpan>& shots, int audioTrackOrdinal = 0);
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

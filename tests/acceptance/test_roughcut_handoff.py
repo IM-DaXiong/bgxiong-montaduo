@@ -30,7 +30,7 @@ def main():
         "musicAttached": music["attached"],
         "stoppedKeepsHostHistory": True,
     }
-    out = Path(os.environ.get("MONTADUO_HANDOFF_OUT", str(ROOT / "docs" / "dev" / "reports")))
+    out = Path(os.environ.get("MANDUO_HANDOFF_OUT", str(ROOT / "docs" / "dev" / "reports")))
     out.mkdir(parents=True, exist_ok=True)
     path = out / "20261205-roughcut-handoff-fixture.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

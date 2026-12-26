@@ -6,6 +6,7 @@ param(
     [switch]$CopyForAgent,
     [switch]$AllowDiscoveryOnly,
     [switch]$ProbeOnly,
+    [switch]$Unregister,
     [int]$ProbeTimeoutSec = 20,
     [string]$FragmentPath,
     [string]$CursorConfig,
@@ -13,11 +14,25 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+if ($Unregister) {
+    $connection = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\Manduo\mcp-connect'
+    $manifest = Join-Path $connection 'mcp.json'
+    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+        $registered = (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers.'bgxiong-manduo'.command
+        if ($registered -eq (Join-Path $PackageRoot 'manduo-mcp.exe')) {
+            Remove-Item -LiteralPath $manifest -Force
+            $guideFile = Join-Path $connection '接入说明.md'
+            if (Test-Path -LiteralPath $guideFile) { Remove-Item -LiteralPath $guideFile -Force }
+        }
+    }
+    return
+}
+
 function Resolve-DevelopmentRoot {
     $here = $PSScriptRoot
     $candidates = @(
-        (Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'bgxiong-00-release\dev-bgxiong-montaduo'),
-        (Join-Path (Split-Path -Parent $here) '..\bgxiong-00-release\dev-bgxiong-montaduo')
+        (Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'bgxiong-00-release\dev-bgxiong-manduo'),
+        (Join-Path (Split-Path -Parent $here) '..\bgxiong-00-release\dev-bgxiong-manduo')
     )
     foreach ($candidate in $candidates) {
         try {
@@ -27,8 +42,6 @@ function Resolve-DevelopmentRoot {
         }
         if (Test-Path -LiteralPath (Join-Path $full 'current.txt')) { return $full }
     }
-    $installed = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\MontaDuo'
-    if (Test-Path -LiteralPath (Join-Path $installed 'current.txt')) { return $installed }
     return $null
 }
 
@@ -36,71 +49,49 @@ function Resolve-CurrentPayload([string]$root) {
     $pointer = Join-Path $root 'current.txt'
     if (-not (Test-Path -LiteralPath $pointer)) { return $null }
     $generation = (Get-Content -LiteralPath $pointer -Encoding UTF8 | Select-Object -First 1).Trim()
-    if (-not $generation) { return $null }
+    if ($generation -cnotmatch '^[0-9a-f]{32}$') { return $null }
     $payload = Join-Path $root (Join-Path '.builds' $generation)
-    if (Test-Path -LiteralPath (Join-Path $payload 'montaduo-mcp.exe')) { return $payload }
-    if (Test-Path -LiteralPath (Join-Path $root 'montaduo-mcp.exe')) { return $root }
+    if (Test-Path -LiteralPath (Join-Path $payload 'manduo-mcp.exe')) { return $payload }
     return $null
 }
 
 function Get-McpCapability([string]$exe, [int]$timeoutSec) {
-    $probe = @'
-import json, subprocess, sys
-from pathlib import Path
-exe = sys.argv[1]
-timeout = float(sys.argv[2])
-import os
-command = [exe]
-if exe.lower().endswith(".cmd") or exe.lower().endswith(".bat"):
-    command = ["cmd.exe", "/d", "/c", exe]
-flags = 0x08000000 if os.name == "nt" else 0
-messages = [
-  {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"register-mcp","version":"1"}}},
-  {"jsonrpc":"2.0","method":"notifications/initialized"},
-  {"jsonrpc":"2.0","id":2,"method":"tools/list"},
-]
-inp = "\n".join(json.dumps(m, ensure_ascii=False) for m in messages) + "\n"
-try:
-    proc = subprocess.run(command, input=inp, capture_output=True, text=True, encoding="utf-8", timeout=timeout, cwd=str(Path(exe).parent), creationflags=flags)
-except subprocess.TimeoutExpired as exc:
-    print("TIMED_OUT 1")
-    print("RC 124")
-    print("COUNT 0")
-    sys.exit(0)
-print("TIMED_OUT 0")
-print("RC", proc.returncode)
-names = []
-seen = set()
-for line in proc.stdout.splitlines():
-    try:
-        obj = json.loads(line)
-    except Exception:
-        continue
-    if obj.get("id") == 2 and "result" in obj:
-        for tool in obj["result"].get("tools", []):
-            name = tool.get("name")
-            if name and name not in seen:
-                seen.add(name)
-                names.append(name)
-print("COUNT", len(names))
-for name in names:
-    print("TOOL", name)
-'@
-    $temp = Join-Path ([IO.Path]::GetTempPath()) ('montaduo-mcp-probe-' + [guid]::NewGuid().ToString('N') + '.py')
-    $timedOut = $false
-    $returnCode = -1
+    $proc = New-Object Diagnostics.Process
+    $info = $proc.StartInfo
+    $info.FileName = $exe
+    if ($exe -match '\.(cmd|bat)$') {
+        $info.FileName = $env:ComSpec
+        $info.Arguments = '/d /c ""' + $exe + '""'
+    }
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
     $names = @()
     try {
-        [IO.File]::WriteAllText($temp, $probe, [Text.UTF8Encoding]::new($false))
-        $output = & python $temp $exe $timeoutSec 2>&1 | Out-String
-        foreach ($line in ($output -split "`r?`n")) {
-            if ($line -eq 'TIMED_OUT 1') { $timedOut = $true }
-            elseif ($line -match '^RC (-?\d+)$') { $returnCode = [int]$Matches[1] }
-            elseif ($line -match '^TOOL (montaduo_[A-Za-z0-9_]+)$') { $names += $Matches[1] }
+        [void]$proc.Start()
+        $read = $proc.StandardOutput.ReadToEndAsync()
+        $err = $proc.StandardError.ReadToEndAsync()
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"register-mcp","version":"1"}}}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+        $proc.StandardInput.Close()
+        $timedOut = !$proc.WaitForExit(1000 * $timeoutSec)
+        if ($timedOut) { $proc.Kill(); $returnCode = 124; $output = '' }
+        else {
+            $returnCode = $proc.ExitCode
+            $output = $read.Result
+            foreach ($line in ($output -split "\r?\n")) {
+                if (!$line.Trim()) { continue }
+                $response = $line | ConvertFrom-Json
+                if ($response.id -eq 2) {
+                    $names = @($response.result.tools | ForEach-Object { $_.name } | Where-Object { $_ -cmatch '^manduo_[a-zA-Z0-9_]+$' })
+                }
+            }
         }
-    } finally {
-        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
-    }
+    } finally { $proc.Dispose() }
     $unique = @($names | Select-Object -Unique)
     return [pscustomobject]@{
         Output = $output
@@ -112,41 +103,43 @@ for name in names:
 }
 
 $baseEdit = @(
-    'montaduo_create_project',
-    'montaduo_open_project',
-    'montaduo_import_asset',
-    'montaduo_preview_edit',
-    'montaduo_commit_edit',
-    'montaduo_dump_sequence'
+    'manduo_create_project',
+    'manduo_open_project',
+    'manduo_import_asset',
+    'manduo_preview_edit',
+    'manduo_commit_edit',
+    'manduo_dump_sequence'
 )
 $roughCut = @(
-    'montaduo_import_canvas',
-    'montaduo_run_start',
-    'montaduo_run_status',
-    'montaduo_run_observe',
-    'montaduo_run_stop',
-    'montaduo_run_finish'
+    'manduo_import_canvas',
+    'manduo_run_start',
+    'manduo_run_status',
+    'manduo_run_observe',
+    'manduo_run_stop',
+    'manduo_run_finish'
 )
 
 if (-not $Server) {
     if ($PackageRoot) {
         $payload = $PackageRoot
-    } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'montaduo-mcp.exe')) {
+    } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'manduo-mcp.exe')) {
         $payload = $PSScriptRoot
     } else {
         $devRoot = Resolve-DevelopmentRoot
         if ($devRoot) {
             $payload = Resolve-CurrentPayload $devRoot
         } else {
-            throw 'Cannot locate MontaDuo package. Pass -PackageRoot or -Server, or publish the development package first.'
+            throw 'Cannot locate Manduo package. Pass -PackageRoot or -Server, or publish the development package first.'
         }
     }
     if (-not $payload) {
-        throw 'current.txt does not point at a payload that contains montaduo-mcp.exe.'
+        throw 'current.txt does not point at a payload that contains manduo-mcp.exe.'
     }
-    $candidate = Join-Path $payload 'montaduo-mcp.exe'
+    . (Join-Path $PSScriptRoot 'verify-payload.ps1')
+    $null = Test-ManduoPayload $payload
+    $candidate = Join-Path $payload 'manduo-mcp.exe'
     if (-not (Test-Path -LiteralPath $candidate)) {
-        throw ("Complete MontaDuo package is missing montaduo-mcp.exe: " + $payload)
+        throw ("Complete Manduo package is missing manduo-mcp.exe: " + $payload)
     }
     $Server = (Get-Item -LiteralPath $candidate).FullName
 } else {
@@ -180,7 +173,7 @@ $profile = 'discovery'
 if ($missingBase.Count -eq 0 -and $missingRough.Count -eq 0) { $profile = 'full-roughcut' }
 elseif ($missingBase.Count -eq 0) { $profile = 'base-edit' }
 $batch = Split-Path -Leaf $payload
-$buildReceipt = Join-Path $payload 'montaduo.build.json'
+$buildReceipt = Join-Path $payload 'manduo.build.json'
 $sourceCommit = $null
 if (Test-Path -LiteralPath $buildReceipt) {
     try {
@@ -199,7 +192,7 @@ elseif ($missingRough.Count -gt 0 -or $missingBase.Count -gt 0) { $probeKind = '
 $reregister = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $PSScriptRoot 'register-mcp.ps1') + '" -PackageRoot "' + $payload + '"'
 if (-not $fullAcceptance) {
     $lines = @(
-        'MontaDuo MCP probe did not accept this binary as a full rough-cut package.',
+        'Manduo MCP probe did not accept this binary as a full rough-cut package.',
         ('Probe: ' + $probeKind),
         ('Server: ' + $Server),
         ('Batch: ' + $batch),
@@ -224,7 +217,7 @@ $entry = [ordered]@{
 }
 $fragment = [ordered]@{
     mcpServers = [ordered]@{
-        'bgxiong-montaduo' = $entry
+        'bgxiong-manduo' = $entry
     }
 }
 $fragmentJson = $fragment | ConvertTo-Json -Depth 6
@@ -260,7 +253,7 @@ if ($CursorConfig) {
         Write-Output $fragmentJson
         throw 'Cursor config has no mcpServers object. Original file was left unchanged.'
     }
-    $current = $doc.mcpServers.'bgxiong-montaduo'
+    $current = $doc.mcpServers.'bgxiong-manduo'
     if (Test-SameEntry $current $entry) {
         Write-Output 'CURSOR_UNCHANGED same entry'
     } elseif (-not $ApplyCursor) {
@@ -283,7 +276,7 @@ if ($CursorConfig) {
             args = @()
             cwd = $payload
         }
-        $doc.mcpServers | Add-Member -NotePropertyName 'bgxiong-montaduo' -NotePropertyValue $entryObject -Force
+        $doc.mcpServers | Add-Member -NotePropertyName 'bgxiong-manduo' -NotePropertyValue $entryObject -Force
         $tempFile = $CursorConfig + '.tmp-' + [guid]::NewGuid().ToString('N')
         $merged = $doc | ConvertTo-Json -Depth 8
         [IO.File]::WriteAllText($tempFile, $merged, [Text.UTF8Encoding]::new($false))
@@ -316,7 +309,7 @@ if ($ProbeOnly) {
 }
 
 $guideText = Get-Content -Raw -Encoding UTF8 -LiteralPath $Guide
-$dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\MontaDuo\mcp-connect'
+$dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BGXiong\Manduo\mcp-connect'
 [IO.Directory]::CreateDirectory($dir) | Out-Null
 
 function Write-ConnectionFile([string]$name, [string]$content) {
@@ -335,9 +328,9 @@ function Write-ConnectionFile([string]$name, [string]$content) {
 
 $config = [ordered]@{
     mcpServers = [ordered]@{
-        'bgxiong-montaduo' = $entry
+        'bgxiong-manduo' = $entry
     }
-    montaduo = [ordered]@{
+    manduo = [ordered]@{
         packageRoot = $payload
         batch = $batch
         sourceCommit = $sourceCommit

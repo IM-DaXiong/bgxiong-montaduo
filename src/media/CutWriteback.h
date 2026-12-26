@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace montaduo::media {
+namespace manduo::media {
 
 std::filesystem::path defaultMltPrefix();
 bool ensureMediaEngine(std::string* error = nullptr);
@@ -41,4 +41,4 @@ nlohmann::json applyPersistedCuts(project::ProjectStore& store, const std::strin
 
 nlohmann::json analysisToJson(const project::AnalysisRecord& record);
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

@@ -33,7 +33,7 @@
 #include <windows.h>
 #endif
 
-namespace montaduo::canvas_sync {
+namespace manduo::canvas_sync {
 namespace {
 
 QString toHexLower(const QByteArray& digest) {
@@ -627,7 +627,7 @@ CacheLookup readValidatedCache(const QString& projectId, const QString& expected
         lookup.reason = QStringLiteral("fingerprint-mismatch");
         return lookup;
     }
-    auto dbPath = QDir(generationPath).filePath("project.montaduo");
+    auto dbPath = QDir(generationPath).filePath("project.manduo");
     auto databaseSha = meta->databaseSha256;
     if (meta->baseKind != expectedBaseKind || meta->baseGeneration != expectedBaseGeneration) {
         // Explicit save wins. Reuse only the media, never the earlier timeline.
@@ -651,7 +651,7 @@ CacheLookup readValidatedCache(const QString& projectId, const QString& expected
             lookup.reason = "saved-media-mismatch";
             return lookup;
         }
-        dbPath = QDir(savedDirectory).filePath("project.montaduo");
+        dbPath = QDir(savedDirectory).filePath("project.manduo");
         databaseSha = saved["databaseSha256"].toString();
     }
     if (databaseSha.isEmpty() || sha256HexFile(dbPath) != databaseSha) {
@@ -661,7 +661,7 @@ CacheLookup readValidatedCache(const QString& projectId, const QString& expected
     // Hold the generation lock until our private database and all media links
     // are ready. A failed restore leaves no partial files at the import target.
     QTemporaryDir stage(QFileInfo(scratchTarget).absolutePath() + "/restore-XXXXXX");
-    if (!stage.isValid() || !QFile::copy(dbPath, stage.filePath("project.montaduo"))) {
+    if (!stage.isValid() || !QFile::copy(dbPath, stage.filePath("project.manduo"))) {
         lookup.reason = QStringLiteral("db-copy-failed");
         return lookup;
     }
@@ -760,8 +760,8 @@ PublishResult publishCacheGeneration(const QString& projectId,
     QDir().mkpath(QDir(stagePath).filePath(QStringLiteral("media")));
     QDir().mkpath(QDir(stagePath).filePath(QStringLiteral("exports")));
 
-    const auto dbSource = QDir(sourceProjectRoot).filePath(QStringLiteral("project.montaduo"));
-    const auto dbDest = QDir(stagePath).filePath(QStringLiteral("project.montaduo"));
+    const auto dbSource = QDir(sourceProjectRoot).filePath(QStringLiteral("project.manduo"));
+    const auto dbDest = QDir(stagePath).filePath(QStringLiteral("project.manduo"));
     if (!QFile::copy(dbSource, dbDest)) {
         result.error = QStringLiteral("无法复制工程数据库");
         return result;
@@ -866,4 +866,4 @@ PublishResult publishCacheGeneration(const QString& projectId,
     return result;
 }
 
-} // namespace montaduo::canvas_sync
+} // namespace manduo::canvas_sync

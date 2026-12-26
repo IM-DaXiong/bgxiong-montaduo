@@ -20,7 +20,7 @@ def build_runtime_env(mcp_exe: Path) -> dict[str, str]:
     extra = [str(b) for b in bins if b.is_dir()]
     if extra:
         env["PATH"] = os.pathsep.join(extra) + os.pathsep + env.get("PATH", "")
-    env["MONTADUO_MLT_PREFIX"] = str(repo / "third-party" / "prefix" / "mlt")
+    env["MANDUO_MLT_PREFIX"] = str(repo / "third-party" / "prefix" / "mlt")
     return env
 
 
@@ -88,10 +88,10 @@ def run_ffmpeg(*args: str | Path) -> None:
 
 def main() -> int:
     mcp_exe = Path(sys.argv[1]).resolve()
-    cli_exe = mcp_exe.parent / "montaduo-cli.exe"
+    cli_exe = mcp_exe.parent / "manduo-cli.exe"
     metrics: dict = {}
 
-    with tempfile.TemporaryDirectory(prefix="montaduo-opt-test-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="manduo-opt-test-") as tmp:
         root = Path(tmp)
         media_dir = root / "media"
         media_dir.mkdir()
@@ -135,58 +135,58 @@ def main() -> int:
         client = McpClient(mcp_exe)
         try:
             # Verify capabilities
-            caps = client.call("montaduo_capabilities", {})
+            caps = client.call("manduo_capabilities", {})
             assert caps["ok"] and caps["compile"]["batchImport"] is True
             assert caps["compile"]["hwAccelExport"] is True
             assert caps["compile"]["asyncExport"] is True
             assert caps["compile"]["programEngineCache"] is True
 
             # P1-2: list_folder pagination & filtering
-            lf_def, lf_def_bytes = client.call_raw("montaduo_list_folder", {"folderPath": str(big_dir), "recursive": True})
+            lf_def, lf_def_bytes = client.call_raw("manduo_list_folder", {"folderPath": str(big_dir), "recursive": True})
             assert lf_def["ok"] and lf_def["totalCount"] == 250 and lf_def["count"] == 100 and lf_def["truncated"] is True
             assert lf_def_bytes < 16384, f"default list_folder too large: {lf_def_bytes}B"
-            lf_page2 = client.call("montaduo_list_folder", {"folderPath": str(big_dir), "recursive": True, "offset": 200, "limit": 100})
+            lf_page2 = client.call("manduo_list_folder", {"folderPath": str(big_dir), "recursive": True, "offset": 200, "limit": 100})
             assert lf_page2["ok"] and lf_page2["count"] == 50 and lf_page2["truncated"] is False
-            lf_all = client.call("montaduo_list_folder", {"folderPath": str(big_dir), "recursive": True, "mediaOnly": False, "limit": 500})
+            lf_all = client.call("manduo_list_folder", {"folderPath": str(big_dir), "recursive": True, "mediaOnly": False, "limit": 500})
             assert lf_all["ok"] and lf_all["totalCount"] == 280 and lf_all["count"] == 280
-            lf_mov = client.call("montaduo_list_folder", {"folderPath": str(big_dir), "recursive": True, "extensions": ["mov"]})
+            lf_mov = client.call("manduo_list_folder", {"folderPath": str(big_dir), "recursive": True, "extensions": ["mov"]})
             assert lf_mov["ok"] and lf_mov["totalCount"] == 50 and lf_mov["count"] == 50
             metrics["P1-2"] = {"defaultBytes": lf_def_bytes, "defaultCount": lf_def["count"], "totalCount": lf_def["totalCount"]}
 
             # P1-1: Sequential vs batch parallel import (16 assets + 1 missing for error isolation)
             proj_seq = root / "proj_seq"
-            assert client.call("montaduo_create_project", {"path": str(proj_seq), "projectId": "p-seq", "fps": 25})["ok"]
+            assert client.call("manduo_create_project", {"path": str(proj_seq), "projectId": "p-seq", "fps": 25})["ok"]
             t0 = time.perf_counter()
             for i, p in enumerate(asset_paths):
-                r = client.call("montaduo_import_asset", {"assetVersionId": f"s-{i:02d}", "alias": f"S{i}", "mediaPath": str(p)})
+                r = client.call("manduo_import_asset", {"assetVersionId": f"s-{i:02d}", "alias": f"S{i}", "mediaPath": str(p)})
                 assert r["ok"]
             seq_import_s = time.perf_counter() - t0
 
             proj_batch = root / "proj_batch"
-            assert client.call("montaduo_create_project", {"path": str(proj_batch), "projectId": "p-batch", "fps": 25})["ok"]
+            assert client.call("manduo_create_project", {"path": str(proj_batch), "projectId": "p-batch", "fps": 25})["ok"]
             batch_items = [{"assetVersionId": f"b-{i:02d}", "alias": f"B{i}", "mediaPath": str(p)} for i, p in enumerate(asset_paths)]
             batch_items.append({"assetVersionId": "b-missing", "alias": "Missing", "mediaPath": str(root / "nope.mp4")})
             t0 = time.perf_counter()
-            br = client.call("montaduo_import_assets", {"items": batch_items})
+            br = client.call("manduo_import_assets", {"items": batch_items})
             batch_import_s = time.perf_counter() - t0
             assert br["ok"] is False  # 1 failed item
             assert br["importedCount"] == 16 and br["failedCount"] == 1 and br["totalCount"] == 17
             assert br["items"][-1]["code"] == "media_not_found"
-            assert len(client.call("montaduo_list_assets", {})["items"]) == 16
+            assert len(client.call("manduo_list_assets", {})["items"]) == 16
             metrics["P1-1"] = {"seq16Sec": round(seq_import_s, 3), "batch16Sec": round(batch_import_s, 3), "speedup": round(seq_import_s / max(batch_import_s, 1e-4), 2)}
 
             # Import long_10s for timeline tests
-            assert client.call("montaduo_import_asset", {"assetVersionId": "long10", "alias": "Long10", "mediaPath": str(long_mp4)})["ok"]
+            assert client.call("manduo_import_asset", {"assetVersionId": "long10", "alias": "Long10", "mediaPath": str(long_mp4)})["ok"]
 
             # P1-4: Batch read_source_frames (4 assets + 1 missing)
             t0 = time.perf_counter()
             for i in range(4):
-                r = client.call("montaduo_read_source_frames", {"assetVersionId": f"b-{i:02d}", "frames": [0, 25], "maxDimension": 320})
+                r = client.call("manduo_read_source_frames", {"assetVersionId": f"b-{i:02d}", "frames": [0, 25], "maxDimension": 320})
                 assert r["ok"] and len(r["artifacts"]) == 2
             single_sf_s = time.perf_counter() - t0
 
             t0 = time.perf_counter()
-            bsf = client.call("montaduo_read_source_frames", {
+            bsf = client.call("manduo_read_source_frames", {
                 "maxDimension": 320,
                 "items": [
                     {"assetVersionId": "b-04", "frames": [0, 25]},
@@ -216,8 +216,8 @@ def main() -> int:
                     "sourceEnd": {"pts": 25, "timeBase": {"num": 1, "den": 25}},
                 })
                 cur += 25
-            st = client.call("montaduo_project_status", {})
-            c1 = client.call("montaduo_commit_edit", {
+            st = client.call("manduo_project_status", {})
+            c1 = client.call("manduo_commit_edit", {
                 "batch": {
                     "projectId": "p-batch", "sequenceId": "seq-1",
                     "expectedRevision": st["revision"], "requestId": "req-10clips", "operations": ops
@@ -226,9 +226,9 @@ def main() -> int:
             assert c1["ok"], c1
 
             # P1-3: dump_sequence full vs summaryOnly & trackIds
-            dump_full, full_bytes = client.call_raw("montaduo_dump_sequence", {"sequenceId": "seq-1"})
-            dump_sum, sum_bytes = client.call_raw("montaduo_dump_sequence", {"sequenceId": "seq-1", "summaryOnly": True})
-            dump_v1, v1_bytes = client.call_raw("montaduo_dump_sequence", {"sequenceId": "seq-1", "summaryOnly": True, "trackIds": ["V1"]})
+            dump_full, full_bytes = client.call_raw("manduo_dump_sequence", {"sequenceId": "seq-1"})
+            dump_sum, sum_bytes = client.call_raw("manduo_dump_sequence", {"sequenceId": "seq-1", "summaryOnly": True})
+            dump_v1, v1_bytes = client.call_raw("manduo_dump_sequence", {"sequenceId": "seq-1", "summaryOnly": True, "trackIds": ["V1"]})
             assert dump_full["ok"] and dump_sum["ok"] and dump_sum["summaryOnly"] is True
             assert dump_sum["sequence"]["endFrame"] == 250
             assert len(dump_v1["sequence"]["videoTracks"]) == 1 and len(dump_v1["sequence"]["audioTracks"]) == 0
@@ -237,20 +237,20 @@ def main() -> int:
 
             # P2-1: Program Engine cache hit & invalidation
             t0 = time.perf_counter()
-            pf1 = client.call("montaduo_review_program_frames", {"sequenceId": "seq-1", "frames": [10, 120], "maxDimension": 320})
+            pf1 = client.call("manduo_review_program_frames", {"sequenceId": "seq-1", "frames": [10, 120], "maxDimension": 320})
             pf1_s = time.perf_counter() - t0
             assert pf1["ok"] and pf1["engineCacheHit"] is False
 
             t0 = time.perf_counter()
-            pf2 = client.call("montaduo_review_program_frames", {"sequenceId": "seq-1", "frames": [30, 200], "maxDimension": 320})
+            pf2 = client.call("manduo_review_program_frames", {"sequenceId": "seq-1", "frames": [30, 200], "maxDimension": 320})
             pf2_s = time.perf_counter() - t0
             assert pf2["ok"] and pf2["engineCacheHit"] is True
 
-            pr1 = client.call("montaduo_review_program_range", {"sequenceId": "seq-1", "beginFrame": 0, "endFrame": 25})
+            pr1 = client.call("manduo_review_program_range", {"sequenceId": "seq-1", "beginFrame": 0, "endFrame": 25})
             assert pr1["ok"] and pr1["engineCacheHit"] is True
 
             # Edit sequence -> cache must invalidate
-            c2 = client.call("montaduo_commit_edit", {
+            c2 = client.call("manduo_commit_edit", {
                 "batch": {
                     "projectId": "p-batch", "sequenceId": "seq-1",
                     "expectedRevision": c1["revision"], "requestId": "req-add-long",
@@ -263,14 +263,14 @@ def main() -> int:
                 }
             })
             assert c2["ok"]
-            pf3 = client.call("montaduo_review_program_frames", {"sequenceId": "seq-1", "frames": [260], "maxDimension": 320})
+            pf3 = client.call("manduo_review_program_frames", {"sequenceId": "seq-1", "frames": [260], "maxDimension": 320})
             assert pf3["ok"] and pf3["engineCacheHit"] is False
             metrics["P2-1"] = {"coldSec": round(pf1_s, 3), "warmSec": round(pf2_s, 3)}
 
             # P2-2 & P2-4: Export hwAccel="off" vs hwAccel="auto" + reusedTempVerification
             out_sw = root / "export_sw.mp4"
             t0 = time.perf_counter()
-            ex_sw = client.call("montaduo_export_job", {
+            ex_sw = client.call("manduo_export_job", {
                 "sequenceId": "seq-1", "outputPath": str(out_sw), "rangeStart": 0, "rangeEnd": 250, "hwAccel": "off"
             })
             sw_s = time.perf_counter() - t0
@@ -282,7 +282,7 @@ def main() -> int:
 
             out_hw = root / "export_hw.mp4"
             t0 = time.perf_counter()
-            ex_hw = client.call("montaduo_export_job", {
+            ex_hw = client.call("manduo_export_job", {
                 "sequenceId": "seq-1", "outputPath": str(out_hw), "rangeStart": 0, "rangeEnd": 250, "hwAccel": "auto"
             })
             hw_s = time.perf_counter() - t0
@@ -300,7 +300,7 @@ def main() -> int:
             # P2-3: Async export + polling + completion
             out_async = root / "export_async.mp4"
             t0 = time.perf_counter()
-            ex_a = client.call("montaduo_export_job", {
+            ex_a = client.call("manduo_export_job", {
                 "sequenceId": "seq-1", "outputPath": str(out_async), "rangeStart": 0, "rangeEnd": 100,
                 "hwAccel": "auto", "async": True
             })
@@ -311,7 +311,7 @@ def main() -> int:
             polls = 0
             st_a = {}
             while True:
-                st_a = client.call("montaduo_job_status", {"jobId": jid})
+                st_a = client.call("manduo_job_status", {"jobId": jid})
                 polls += 1
                 assert st_a["ok"]
                 if st_a.get("done"):
@@ -323,15 +323,15 @@ def main() -> int:
 
             # P2-3: Async export cancellation
             out_cancel = root / "export_cancel.mp4"
-            ex_c = client.call("montaduo_export_job", {
+            ex_c = client.call("manduo_export_job", {
                 "sequenceId": "seq-1", "outputPath": str(out_cancel), "rangeStart": 0, "rangeEnd": 500,
                 "hwAccel": "off", "async": True
             })
             assert ex_c["ok"] and ex_c["state"] == "running"
-            cancel_res = client.call("montaduo_job_cancel", {"jobId": ex_c["jobId"]})
+            cancel_res = client.call("manduo_job_cancel", {"jobId": ex_c["jobId"]})
             assert cancel_res["ok"] and cancel_res.get("cancelRequested") is True
             for _ in range(200):
-                st_c = client.call("montaduo_job_status", {"jobId": ex_c["jobId"]})
+                st_c = client.call("manduo_job_status", {"jobId": ex_c["jobId"]})
                 if st_c.get("done"):
                     break
                 time.sleep(0.05)
@@ -342,7 +342,7 @@ def main() -> int:
         finally:
             client.close()
 
-        # D3: Verify montaduo-cli.exe commit supports setSpeedCurve via standard JSON command interface
+        # D3: Verify manduo-cli.exe commit supports setSpeedCurve via standard JSON command interface
         if cli_exe.is_file():
             cli_env = build_runtime_env(mcp_exe)
             batch_json = root / "speed_batch.json"

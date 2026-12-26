@@ -2,7 +2,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
-namespace montaduo::application {
+namespace manduo::application {
 
 /** Pure projection helper converting full receipts/results into compact summary views
  *  without dropping error codes, revision, undo tokens, counts, or detail references. */
@@ -16,4 +16,4 @@ nlohmann::json paginateReceiptSection(const nlohmann::json& full,
                                       size_t offset,
                                       size_t limit);
 
-}  // namespace montaduo::application
+}  // namespace manduo::application

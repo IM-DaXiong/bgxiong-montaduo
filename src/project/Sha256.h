@@ -8,7 +8,7 @@
 #include <sstream>
 #include <string>
 
-namespace montaduo::project {
+namespace manduo::project {
 namespace sha256_detail {
 
 inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
@@ -113,4 +113,4 @@ inline std::string sha256Bytes(const std::string& data) {
     return os.str();
 }
 
-}  // namespace montaduo::project
+}  // namespace manduo::project

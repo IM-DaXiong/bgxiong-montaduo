@@ -140,7 +140,7 @@ def audio_rms_db(mp4: Path) -> float:
 
 def main():
     if len(sys.argv) < 3:
-        print("usage: test_agent_gaps_matrix.py <montaduo-mcp.exe> <out_dir>", file=sys.stderr)
+        print("usage: test_agent_gaps_matrix.py <manduo-mcp.exe> <out_dir>", file=sys.stderr)
         sys.exit(2)
     mcp_exe = str(Path(sys.argv[1]).resolve())
     out = Path(sys.argv[2]).resolve()
@@ -199,14 +199,14 @@ def main():
     p_t02 = out / "proj_t02"
     c = McpClient(mcp_exe)
     try:
-        assert c.call("montaduo_create_project", {"path": str(p_t02), "projectId": "p-t02", "name": "T02", "fpsNum": 24, "fpsDen": 1, "width": 640, "height": 360})["ok"]
+        assert c.call("manduo_create_project", {"path": str(p_t02), "projectId": "p-t02", "name": "T02", "fpsNum": 24, "fpsDen": 1, "width": 640, "height": 360})["ok"]
         for i, src in enumerate([red_mp4, blue_mp4, moving_mp4, portrait_silent, ramp_mp4]):
-            assert c.call("montaduo_import_asset", {"assetVersionId": f"av-{i}", "sourceNodeId": f"sn-{i}", "alias": f"clip-{i}", "mediaPath": str(src), "probeLocal": True})["ok"]
-        pg1 = c.call("montaduo_list_assets", {"limit": 2})
+            assert c.call("manduo_import_asset", {"assetVersionId": f"av-{i}", "sourceNodeId": f"sn-{i}", "alias": f"clip-{i}", "mediaPath": str(src), "probeLocal": True})["ok"]
+        pg1 = c.call("manduo_list_assets", {"limit": 2})
         assert pg1["ok"] and len(pg1["items"]) == 2 and pg1["nextCursor"], pg1
         # Import 6th asset without touching sequence revision!
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-5", "sourceNodeId": "sn-5", "alias": "clip-5", "mediaPath": str(black_mp4), "probeLocal": True})["ok"]
-        stale = c.call("montaduo_list_assets", {"limit": 2, "cursor": pg1["nextCursor"]})
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-5", "sourceNodeId": "sn-5", "alias": "clip-5", "mediaPath": str(black_mp4), "probeLocal": True})["ok"]
+        stale = c.call("manduo_list_assets", {"limit": 2, "cursor": pg1["nextCursor"]})
         assert not stale["ok"] and stale["code"] == "stale_cursor", stale
         # Full re-read reconciliation
         seen = []
@@ -215,7 +215,7 @@ def main():
             args = {"limit": 2}
             if cur:
                 args["cursor"] = cur
-            pg = c.call("montaduo_list_assets", args)
+            pg = c.call("manduo_list_assets", args)
             assert pg["ok"], pg
             seen.extend(x["assetVersionId"] for x in pg["items"])
             cur = pg["nextCursor"]
@@ -225,13 +225,13 @@ def main():
         report["T02_stale_cursor_and_reconcile"] = {"ok": True, "reconciledCount": len(seen)}
 
         # === 2. T03 Portrait 9:16 + Silent Video ===
-        pf = c.call("montaduo_read_source_frames", {"assetVersionId": "av-3", "frames": [12, 36], "contactSheet": False})
+        pf = c.call("manduo_read_source_frames", {"assetVersionId": "av-3", "frames": [12, 36], "contactSheet": False})
         assert pf["ok"] and Path(pf["outputPath"]).is_file(), pf
         pi = probe_json(Path(pf["outputPath"]))
         vs = next(s for s in pi["streams"] if s["codec_type"] == "video")
         # Default maxDimension=640 scales 540x960 portrait down to 360x640 preserving 9:16 ratio (RC24 T06 fix).
         assert vs["width"] == 360 and vs["height"] == 640, vs
-        sa = c.call("montaduo_analyze_source_audio", {"assetVersionId": "av-3"})
+        sa = c.call("manduo_analyze_source_audio", {"assetVersionId": "av-3"})
         # Silent/no-audio video must NOT fabricate speech or fake loud signal
         assert (not sa["ok"]) or (len(sa.get("speechRegions", [])) == 0), sa
         report["T03_portrait_and_silent"] = {"ok": True, "frameSize": [vs["width"], vs["height"]], "silentAudioOk": True}
@@ -243,10 +243,10 @@ def main():
     ca = McpClient(mcp_exe)
     cb = McpClient(mcp_exe)
     try:
-        assert ca.call("montaduo_create_project", {"path": str(p_t04), "projectId": "p-t04", "name": "T04", "fpsNum": 24, "fpsDen": 1, "width": 640, "height": 360})["ok"]
-        assert ca.call("montaduo_import_asset", {"assetVersionId": "av-m", "sourceNodeId": "sn-m", "alias": "m", "mediaPath": str(moving_mp4), "probeLocal": True})["ok"]
-        assert cb.call("montaduo_open_project", {"path": str(p_t04)})["ok"]
-        r1 = ca.call("montaduo_commit_edit", {"batch": {
+        assert ca.call("manduo_create_project", {"path": str(p_t04), "projectId": "p-t04", "name": "T04", "fpsNum": 24, "fpsDen": 1, "width": 640, "height": 360})["ok"]
+        assert ca.call("manduo_import_asset", {"assetVersionId": "av-m", "sourceNodeId": "sn-m", "alias": "m", "mediaPath": str(moving_mp4), "probeLocal": True})["ok"]
+        assert cb.call("manduo_open_project", {"path": str(p_t04)})["ok"]
+        r1 = ca.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t04", "sequenceId": "seq-1", "expectedRevision": 0, "requestId": "req-a1",
             "operations": [{"op": "insertClip", "trackId": "V1", "clipId": "c1", "assetVersionId": "av-m",
                             "timeline": {"begin": 0, "end": 48},
@@ -255,7 +255,7 @@ def main():
         }})
         assert r1["ok"] and r1["revision"] == 1, r1
         tok_a1 = r1["undoToken"]
-        r2 = cb.call("montaduo_commit_edit", {"batch": {
+        r2 = cb.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t04", "sequenceId": "seq-1", "expectedRevision": 1, "requestId": "req-b2",
             "operations": [{"op": "insertClip", "trackId": "V1", "clipId": "c2", "assetVersionId": "av-m",
                             "timeline": {"begin": 48, "end": 96},
@@ -264,18 +264,18 @@ def main():
         }})
         assert r2["ok"] and r2["revision"] == 2, r2
         # Process A tries stale commit (expectedRevision=1)
-        stale_comm = ca.call("montaduo_commit_edit", {"batch": {
+        stale_comm = ca.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t04", "sequenceId": "seq-1", "expectedRevision": 1, "requestId": "req-a-stale",
             "operations": [{"op": "deleteClip", "clipId": "c1"}]
         }})
         assert not stale_comm["ok"] and stale_comm.get("conflictCode") == "revision_conflict", stale_comm
         # Process A tries stale undoToken from rev 1 after Process B committed rev 2!
-        stale_undo = ca.call("montaduo_undo", {"undoToken": tok_a1, "requestId": "req-a-stale-undo"})
+        stale_undo = ca.call("manduo_undo", {"undoToken": tok_a1, "requestId": "req-a-stale-undo"})
         assert not stale_undo["ok"] and stale_undo.get("conflictCode") == "undo_conflict", stale_undo
         # Process B undoes rev 2 -> rev 3, then Process A commits rev 4, then Process B tries stale redo!
-        u_b = cb.call("montaduo_undo", {"undoToken": r2["undoToken"], "requestId": "req-b-undo"})
+        u_b = cb.call("manduo_undo", {"undoToken": r2["undoToken"], "requestId": "req-b-undo"})
         assert u_b["ok"] and u_b["revision"] == 3, u_b
-        r4 = ca.call("montaduo_commit_edit", {"batch": {
+        r4 = ca.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t04", "sequenceId": "seq-1", "expectedRevision": 3, "requestId": "req-a4",
             "operations": [{"op": "insertClip", "trackId": "V1", "clipId": "c3", "assetVersionId": "av-m",
                             "timeline": {"begin": 48, "end": 72},
@@ -283,9 +283,9 @@ def main():
                             "sourceEnd": {"pts": 24, "timeBase": {"num": 1, "den": 24}}}]
         }})
         assert r4["ok"] and r4["revision"] == 4, r4
-        stale_redo = cb.call("montaduo_redo", {"undoToken": u_b["undoToken"], "requestId": "req-b-stale-redo"})
+        stale_redo = cb.call("manduo_redo", {"undoToken": u_b["undoToken"], "requestId": "req-b-stale-redo"})
         assert not stale_redo["ok"], stale_redo
-        seq_now = ca.call("montaduo_dump_sequence", {})["sequence"]
+        seq_now = ca.call("manduo_dump_sequence", {})["sequence"]
         assert seq_now["revision"] == 4 and len(seq_now["videoTracks"][0]["clips"]) == 2, seq_now
         report["T04_cross_process_concurrency"] = {
             "ok": True,
@@ -303,9 +303,9 @@ def main():
     shutil.copy2(moving_mp4, src_copy)
     c = McpClient(mcp_exe)
     try:
-        assert c.call("montaduo_create_project", {"path": str(p_t07), "projectId": "p-t07", "name": "T07", "fpsNum": 24, "fpsDen": 1, "width": 640, "height": 360})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-s", "sourceNodeId": "sn-s", "alias": "s", "mediaPath": str(src_copy), "probeLocal": True})["ok"]
-        assert c.call("montaduo_commit_edit", {"batch": {
+        assert c.call("manduo_create_project", {"path": str(p_t07), "projectId": "p-t07", "name": "T07", "fpsNum": 24, "fpsDen": 1, "width": 640, "height": 360})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-s", "sourceNodeId": "sn-s", "alias": "s", "mediaPath": str(src_copy), "probeLocal": True})["ok"]
+        assert c.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t07", "sequenceId": "seq-1", "expectedRevision": 0, "requestId": "t07-init",
             "operations": [
                 {"op": "insertClip", "trackId": "V1", "clipId": "v1", "assetVersionId": "av-s",
@@ -321,17 +321,17 @@ def main():
 
         # T07b: target_is_source
         src_hash = sha256_file(src_copy)
-        r_tis = c.call("montaduo_export_job", {"outputPath": str(src_copy), "overwrite": True})
+        r_tis = c.call("manduo_export_job", {"outputPath": str(src_copy), "overwrite": True})
         assert not r_tis["ok"] and r_tis["errorCode"] == "target_is_source" and sha256_file(src_copy) == src_hash, r_tis
 
         # Baseline valid export
         deliv = out / "t07_deliverable.mp4"
-        r_ok = c.call("montaduo_export_job", {"outputPath": str(deliv), "overwrite": False})
+        r_ok = c.call("manduo_export_job", {"outputPath": str(deliv), "overwrite": False})
         assert r_ok["ok"] and deliv.is_file(), r_ok
         deliv_hash = sha256_file(deliv)
 
         # T07c: target_exists (overwrite=false)
-        r_te = c.call("montaduo_export_job", {"outputPath": str(deliv), "overwrite": False})
+        r_te = c.call("manduo_export_job", {"outputPath": str(deliv), "overwrite": False})
         assert not r_te["ok"] and r_te["errorCode"] == "target_exists" and sha256_file(deliv) == deliv_hash, r_te
 
         # T07f: Windows exclusive file lock (target occupied!)
@@ -342,7 +342,7 @@ def main():
         hfile = k32.CreateFileW(str(deliv), GENERIC_READ, 0, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
         assert hfile not in (-1, 0), "failed to acquire exclusive lock on deliverable"
         try:
-            r_busy = c.call("montaduo_export_job", {"outputPath": str(deliv), "overwrite": True})
+            r_busy = c.call("manduo_export_job", {"outputPath": str(deliv), "overwrite": True})
             assert not r_busy["ok"] and r_busy["errorCode"] == "promote_failed", r_busy
         finally:
             k32.CloseHandle(hfile)
@@ -351,21 +351,21 @@ def main():
         # T08 negative checks: truncated file & wrong expectation & external deps
         trunc = out / "t08_truncated.mp4"
         trunc.write_bytes(deliv.read_bytes()[:4096])
-        v_trunc = c.call("montaduo_verify_delivery", {"filePath": str(trunc)})
+        v_trunc = c.call("manduo_verify_delivery", {"filePath": str(trunc)})
         assert not v_trunc["ok"], v_trunc
-        v_wrong = c.call("montaduo_verify_delivery", {"filePath": str(deliv), "expectedWidth": 1280, "expectedHeight": 720})
+        v_wrong = c.call("manduo_verify_delivery", {"filePath": str(deliv), "expectedWidth": 1280, "expectedHeight": 720})
         assert not v_wrong["ok"], v_wrong
-        v_good = c.call("montaduo_verify_delivery", {"filePath": str(deliv), "expectedWidth": 640, "expectedHeight": 360, "expectedFrames": 48})
+        v_good = c.call("manduo_verify_delivery", {"filePath": str(deliv), "expectedWidth": 640, "expectedHeight": 360, "expectedFrames": 48})
         assert v_good["ok"] and v_good["manifest"].get("hasExternalDependencies") is True, v_good
     finally:
         c.close()
 
     # T07 fault-injected subprocesses
     def run_fault(fault_name: str, target: Path, overwrite: bool = False):
-        cf = McpClient(mcp_exe, {"MONTADUO_TEST_EXPORT_FAULT": fault_name})
+        cf = McpClient(mcp_exe, {"MANDUO_TEST_EXPORT_FAULT": fault_name})
         try:
-            assert cf.call("montaduo_open_project", {"path": str(p_t07)})["ok"]
-            return cf.call("montaduo_export_job", {"outputPath": str(target), "overwrite": overwrite})
+            assert cf.call("manduo_open_project", {"path": str(p_t07)})["ok"]
+            return cf.call("manduo_export_job", {"outputPath": str(target), "overwrite": overwrite})
         finally:
             cf.close()
 
@@ -384,11 +384,11 @@ def main():
     assert not r_dfull["ok"] and r_dfull["errorCode"] in ("render_failed", "temp_verification_failed") and sha256_file(deliv) == deliv_hash, r_dfull
 
     # Crash before promote + recovery
-    cf_crash = McpClient(mcp_exe, {"MONTADUO_TEST_EXPORT_FAULT": "crash_before_promote"})
-    assert cf_crash.call("montaduo_open_project", {"path": str(p_t07)})["ok"]
+    cf_crash = McpClient(mcp_exe, {"MANDUO_TEST_EXPORT_FAULT": "crash_before_promote"})
+    assert cf_crash.call("manduo_open_project", {"path": str(p_t07)})["ok"]
     crashed = False
     try:
-        cf_crash.call("montaduo_export_job", {"jobId": "job-crash-1", "outputPath": str(deliv), "overwrite": True})
+        cf_crash.call("manduo_export_job", {"jobId": "job-crash-1", "outputPath": str(deliv), "overwrite": True})
     except EOFError:
         crashed = True
     cf_crash.close()
@@ -397,10 +397,10 @@ def main():
     # Reopen in clean MCP and verify recovery: interrupted job is visible and retry succeeds!
     c_rec = McpClient(mcp_exe)
     try:
-        assert c_rec.call("montaduo_open_project", {"path": str(p_t07)})["ok"]
-        jl = c_rec.call("montaduo_job_list", {})
+        assert c_rec.call("manduo_open_project", {"path": str(p_t07)})["ok"]
+        jl = c_rec.call("manduo_job_list", {})
         assert any(j["jobId"] == "job-crash-1" and j["status"] == "running" for j in jl["jobs"]), jl
-        r_retry = c_rec.call("montaduo_export_job", {"jobId": "job-recover-1", "outputPath": str(out / "t07_recovered.mp4"), "overwrite": True})
+        r_retry = c_rec.call("manduo_export_job", {"jobId": "job-recover-1", "outputPath": str(out / "t07_recovered.mp4"), "overwrite": True})
         assert r_retry["ok"] and (out / "t07_recovered.mp4").is_file(), r_retry
     finally:
         c_rec.close()
@@ -426,57 +426,57 @@ def main():
     shutil.copy2(moving_mp4, disappear_src)
     c = McpClient(mcp_exe)
     try:
-        assert c.call("montaduo_create_project", {"path": str(p_t09), "projectId": "p-t09", "name": "T09", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-m", "sourceNodeId": "sn-m", "alias": "m", "mediaPath": str(moving_mp4), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-dis", "sourceNodeId": "sn-dis", "alias": "dis", "mediaPath": str(disappear_src), "probeLocal": True})["ok"]
+        assert c.call("manduo_create_project", {"path": str(p_t09), "projectId": "p-t09", "name": "T09", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-m", "sourceNodeId": "sn-m", "alias": "m", "mediaPath": str(moving_mp4), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-dis", "sourceNodeId": "sn-dis", "alias": "dis", "mediaPath": str(disappear_src), "probeLocal": True})["ok"]
         # Inject GAP [0, 24)
-        assert c.call("montaduo_commit_edit", {"batch": {
+        assert c.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t09", "sequenceId": "seq-1", "expectedRevision": 0, "requestId": "t09-gap",
             "operations": [{"op": "insertClip", "trackId": "V1", "clipId": "c-gap", "assetVersionId": "av-m",
                             "timeline": {"begin": 24, "end": 72},
                             "sourceStart": {"pts": 0, "timeBase": {"num": 1, "den": 24}},
                             "sourceEnd": {"pts": 48, "timeBase": {"num": 1, "den": 24}}}]
         }})["ok"]
-        qc_gap = c.call("montaduo_quality_check", {})
+        qc_gap = c.call("manduo_quality_check", {})
         assert not qc_gap["ok"] and any(i["category"] == "gap" for i in qc_gap["timelineIssues"]), qc_gap
         # Fix the gap and recheck!
-        assert c.call("montaduo_commit_edit", {"batch": {
+        assert c.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t09", "sequenceId": "seq-1", "expectedRevision": 1, "requestId": "t09-fix-gap",
             "operations": [{"op": "insertClip", "trackId": "V1", "clipId": "c-fill", "assetVersionId": "av-dis",
                             "timeline": {"begin": 0, "end": 24},
                             "sourceStart": {"pts": 0, "timeBase": {"num": 1, "den": 24}},
                             "sourceEnd": {"pts": 24, "timeBase": {"num": 1, "den": 24}}}]
         }})["ok"]
-        qc_fixed = c.call("montaduo_quality_check", {})
+        qc_fixed = c.call("manduo_quality_check", {})
         assert qc_fixed["ok"] and len(qc_fixed["timelineIssues"]) == 0, qc_fixed
 
         # Inject MISSING_MEDIA by deleting disappear_src
         disappear_src.unlink()
-        qc_miss = c.call("montaduo_quality_check", {})
+        qc_miss = c.call("manduo_quality_check", {})
         assert not qc_miss["ok"] and any(i["category"] == "missing_media" for i in qc_miss["timelineIssues"]), qc_miss
         # Restore disappear_src for clean timeline
         shutil.copy2(moving_mp4, disappear_src)
 
         # Inject BLACK_FRAME + intentional marking
-        qc_blk = c.call("montaduo_quality_check", {"renderedMediaPath": str(black_mp4)})
+        qc_blk = c.call("manduo_quality_check", {"renderedMediaPath": str(black_mp4)})
         blk_issues = [i for i in qc_blk["mediaIssues"] if i["category"] == "black_frame"]
         assert not qc_blk["ok"] and len(blk_issues) >= 1, qc_blk
-        qc_blk_int = c.call("montaduo_quality_check", {
+        qc_blk_int = c.call("manduo_quality_check", {
             "renderedMediaPath": str(black_mp4),
             "intentionalIds": [i["issueId"] for i in blk_issues],
         })
         assert qc_blk_int["ok"] and any(i["disposition"] == "intentional" for i in qc_blk_int["mediaIssues"]), qc_blk_int
 
         # Inject FREEZE_FRAME
-        qc_frz = c.call("montaduo_quality_check", {"renderedMediaPath": str(freeze_mp4)})
+        qc_frz = c.call("manduo_quality_check", {"renderedMediaPath": str(freeze_mp4)})
         assert not qc_frz["ok"] and any(i["category"] == "freeze_frame" for i in qc_frz["mediaIssues"]), qc_frz
 
         # Inject AUDIO_CHANNEL_BIAS
-        qc_bias = c.call("montaduo_quality_check", {"renderedMediaPath": str(bias_mp4)})
+        qc_bias = c.call("manduo_quality_check", {"renderedMediaPath": str(bias_mp4)})
         assert not qc_bias["ok"] and any(i["category"] == "audio_channel_bias" for i in qc_bias["mediaIssues"]), qc_bias
 
         # Inject AUDIO_CLIPPING
-        qc_clip = c.call("montaduo_quality_check", {"renderedMediaPath": str(clip_mov)})
+        qc_clip = c.call("manduo_quality_check", {"renderedMediaPath": str(clip_mov)})
         assert not qc_clip["ok"] and any(i["category"] == "audio_clipping" for i in qc_clip["mediaIssues"]), qc_clip
 
         report["T09_quality_check_6_classes"] = {
@@ -492,12 +492,12 @@ def main():
     p_s04 = out / "proj_s04"
     c = McpClient(mcp_exe)
     try:
-        assert c.call("montaduo_create_project", {"path": str(p_s04), "projectId": "p-s04", "name": "S04", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-red", "sourceNodeId": "sn-red", "alias": "red", "mediaPath": str(red_mp4), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-blue", "sourceNodeId": "sn-blue", "alias": "blue", "mediaPath": str(blue_mp4), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-ramp", "sourceNodeId": "sn-ramp", "alias": "ramp", "mediaPath": str(ramp_mp4), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-880", "sourceNodeId": "sn-880", "alias": "t880", "mediaPath": str(tone880_wav), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-sil", "sourceNodeId": "sn-sil", "alias": "sil", "mediaPath": str(silence_wav), "probeLocal": True})["ok"]
+        assert c.call("manduo_create_project", {"path": str(p_s04), "projectId": "p-s04", "name": "S04", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-red", "sourceNodeId": "sn-red", "alias": "red", "mediaPath": str(red_mp4), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-blue", "sourceNodeId": "sn-blue", "alias": "blue", "mediaPath": str(blue_mp4), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-ramp", "sourceNodeId": "sn-ramp", "alias": "ramp", "mediaPath": str(ramp_mp4), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-880", "sourceNodeId": "sn-880", "alias": "t880", "mediaPath": str(tone880_wav), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-sil", "sourceNodeId": "sn-sil", "alias": "sil", "mediaPath": str(silence_wav), "probeLocal": True})["ok"]
 
         # T12: >30s decision plan (10 x 96 frames = 960 frames = 40 seconds!)
         long_decs = {
@@ -508,7 +508,7 @@ def main():
                 for i in range(10)
             ],
         }
-        pl_long = c.call("montaduo_plan_decisions", {"decisionsDoc": long_decs, "requestId": "req-long-40s", "trackId": "V1"})
+        pl_long = c.call("manduo_plan_decisions", {"decisionsDoc": long_decs, "requestId": "req-long-40s", "trackId": "V1"})
         assert pl_long["ok"] and len(pl_long["batch"]["operations"]) == 10, pl_long
         last_end = pl_long["batch"]["operations"][-1]["timeline"]["end"]
         assert last_end == 960, f"expected 960 frames (40s), got {last_end}"
@@ -537,7 +537,7 @@ def main():
              "sourceStart": {"pts": 24, "timeBase": {"num": 1, "den": 24}},
              "sourceEnd": {"pts": 72, "timeBase": {"num": 1, "den": 24}}},
         ]
-        r_init = c.call("montaduo_commit_edit", {"batch": {
+        r_init = c.call("manduo_commit_edit", {"batch": {
             "projectId": "p-s04", "sequenceId": "seq-1", "expectedRevision": 0, "requestId": "s04-init",
             "operations": init_ops,
         }})
@@ -545,10 +545,10 @@ def main():
         rev = r_init["revision"]
 
         # SLIDE v2 by +12 frames
-        r_slide = c.call("montaduo_precision_edit", {"clipId": "v2", "mode": "slide", "deltaFrames": 12, "expectedRevision": rev, "requestId": "req-slide"})
+        r_slide = c.call("manduo_precision_edit", {"clipId": "v2", "mode": "slide", "deltaFrames": 12, "expectedRevision": rev, "requestId": "req-slide"})
         assert r_slide["ok"], r_slide
         rev = r_slide["revision"]
-        seq = c.call("montaduo_dump_sequence", {})["sequence"]
+        seq = c.call("manduo_dump_sequence", {})["sequence"]
         vclips = {cl["clipId"]: cl for cl in seq["videoTracks"][0]["clips"]}
         assert vclips["v1"]["timeline"] == {"begin": 0, "end": 60}, vclips["v1"]
         assert vclips["v2"]["timeline"] == {"begin": 60, "end": 108}, vclips["v2"]
@@ -556,17 +556,17 @@ def main():
         assert vclips["v3"]["timeline"] == {"begin": 108, "end": 144}, vclips["v3"]
 
         # LJ_CUT: pull a2 start 12 frames earlier while video v2 stays untouched!
-        r_lj = c.call("montaduo_precision_edit", {"clipId": "a2", "mode": "lj_cut", "edge": "start", "deltaFrames": -12, "expectedRevision": rev, "requestId": "req-lj"})
+        r_lj = c.call("manduo_precision_edit", {"clipId": "a2", "mode": "lj_cut", "edge": "start", "deltaFrames": -12, "expectedRevision": rev, "requestId": "req-lj"})
         assert r_lj["ok"], r_lj
         rev = r_lj["revision"]
-        seq = c.call("montaduo_dump_sequence", {})["sequence"]
+        seq = c.call("manduo_dump_sequence", {})["sequence"]
         aclips = {cl["clipId"]: cl for cl in seq["audioTracks"][0]["clips"]}
         vclips2 = {cl["clipId"]: cl for cl in seq["videoTracks"][0]["clips"]}
         assert aclips["a2"]["timeline"]["begin"] == 36 and aclips["a1"]["timeline"]["end"] == 36, aclips
         assert vclips2["v2"]["timeline"]["begin"] == 60, vclips2["v2"]
 
         # Insufficient headroom refusal on lj_cut
-        r_lj_bad = c.call("montaduo_precision_edit", {"clipId": "a2", "mode": "lj_cut", "edge": "start", "deltaFrames": -40, "expectedRevision": rev, "requestId": "req-lj-bad"})
+        r_lj_bad = c.call("manduo_precision_edit", {"clipId": "a2", "mode": "lj_cut", "edge": "start", "deltaFrames": -40, "expectedRevision": rev, "requestId": "req-lj-bad"})
         assert not r_lj_bad["ok"] and r_lj_bad["code"] == "precision_boundary", r_lj_bad
         report["T13_slide_and_lj_cut"] = {"ok": True, "slideV2Timeline": [60, 108], "slideV2SourcePreserved": [24, 72], "ljA2Begin": 36}
 
@@ -578,13 +578,13 @@ def main():
     p_t14 = out / "proj_t14"
     c = McpClient(mcp_exe)
     try:
-        assert c.call("montaduo_create_project", {"path": str(p_t14), "projectId": "p-t14", "name": "T14", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-red", "sourceNodeId": "sn-red", "alias": "red", "mediaPath": str(red_mp4), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-blue", "sourceNodeId": "sn-blue", "alias": "blue", "mediaPath": str(blue_mp4), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-ramp", "sourceNodeId": "sn-ramp", "alias": "ramp", "mediaPath": str(ramp_mp4), "probeLocal": True})["ok"]
+        assert c.call("manduo_create_project", {"path": str(p_t14), "projectId": "p-t14", "name": "T14", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-red", "sourceNodeId": "sn-red", "alias": "red", "mediaPath": str(red_mp4), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-blue", "sourceNodeId": "sn-blue", "alias": "blue", "mediaPath": str(blue_mp4), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-ramp", "sourceNodeId": "sn-ramp", "alias": "ramp", "mediaPath": str(ramp_mp4), "probeLocal": True})["ok"]
 
         # Case 1: blue has sourceStart=0 (ZERO incoming headroom) -> MUST refuse transition!
-        r_c = c.call("montaduo_commit_edit", {"batch": {
+        r_c = c.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t14", "sequenceId": "seq-1", "expectedRevision": 0, "requestId": "t14-nohead",
             "operations": [
                 {"op": "insertClip", "trackId": "V1", "clipId": "t-red", "assetVersionId": "av-red",
@@ -598,11 +598,11 @@ def main():
             ]
         }})
         assert r_c["ok"], r_c
-        tr_bad = c.call("montaduo_add_transition", {"outgoingClipId": "t-red", "durationFrames": 12, "expectedRevision": 1, "requestId": "tr-bad"})
+        tr_bad = c.call("manduo_add_transition", {"outgoingClipId": "t-red", "durationFrames": 12, "expectedRevision": 1, "requestId": "tr-bad"})
         assert not tr_bad["ok"] and tr_bad["code"] == "insufficient_headroom" and tr_bad["availableFrames"] == 0, tr_bad
 
         # Replace t-blue-0 with t-blue having 24f incoming headroom, add 12f dissolve transition, export & inspect frames!
-        r_c2 = c.call("montaduo_commit_edit", {"batch": {
+        r_c2 = c.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t14", "sequenceId": "seq-1", "expectedRevision": 1, "requestId": "t14-withhead",
             "operations": [
                 {"op": "deleteClip", "clipId": "t-blue-0"},
@@ -617,10 +617,10 @@ def main():
             ]
         }})
         assert r_c2["ok"], r_c2
-        tr_ok = c.call("montaduo_add_transition", {"outgoingClipId": "t-red", "durationFrames": 12, "expectedRevision": 2, "requestId": "tr-ok"})
+        tr_ok = c.call("manduo_add_transition", {"outgoingClipId": "t-red", "durationFrames": 12, "expectedRevision": 2, "requestId": "tr-ok"})
         assert tr_ok["ok"] and tr_ok["durationFrames"] == 12, tr_ok
         tr_mp4 = out / "t14_transition.mp4"
-        r_exp_tr = c.call("montaduo_export_job", {"outputPath": str(tr_mp4), "overwrite": True})
+        r_exp_tr = c.call("manduo_export_job", {"outputPath": str(tr_mp4), "overwrite": True})
         assert r_exp_tr["ok"], r_exp_tr
         rgb_before = extract_rgb_mean(tr_mp4, 20)   # pure red
         rgb_mid = extract_rgb_mean(tr_mp4, 42)      # dissolve mid-point (36..48)
@@ -633,9 +633,9 @@ def main():
         p_rev = out / "proj_t14_rev"
         c2 = McpClient(mcp_exe)
         try:
-            assert c2.call("montaduo_create_project", {"path": str(p_rev), "projectId": "p-rev", "name": "Rev", "fpsNum": 24, "fpsDen": 1, "width": 160, "height": 90})["ok"]
-            assert c2.call("montaduo_import_asset", {"assetVersionId": "av-ramp", "sourceNodeId": "sn-ramp", "alias": "ramp", "mediaPath": str(ramp_mp4), "probeLocal": True})["ok"]
-            assert c2.call("montaduo_commit_edit", {"batch": {
+            assert c2.call("manduo_create_project", {"path": str(p_rev), "projectId": "p-rev", "name": "Rev", "fpsNum": 24, "fpsDen": 1, "width": 160, "height": 90})["ok"]
+            assert c2.call("manduo_import_asset", {"assetVersionId": "av-ramp", "sourceNodeId": "sn-ramp", "alias": "ramp", "mediaPath": str(ramp_mp4), "probeLocal": True})["ok"]
+            assert c2.call("manduo_commit_edit", {"batch": {
                 "projectId": "p-rev", "sequenceId": "seq-1", "expectedRevision": 0, "requestId": "rev-init",
                 "operations": [
                     {"op": "insertClip", "trackId": "V1", "clipId": "c-ramp", "assetVersionId": "av-ramp",
@@ -652,10 +652,10 @@ def main():
             fwd_f45 = extract_rgb_mean(ramp_mp4, 45)[0]
             assert fwd_f45 > fwd_f0 + 120, (fwd_f0, fwd_f45)
 
-            pr = c2.call("montaduo_process_clip", {"clipId": "c-ramp", "action": "reverse", "expectedRevision": 1, "requestId": "req-rev"})
+            pr = c2.call("manduo_process_clip", {"clipId": "c-ramp", "action": "reverse", "expectedRevision": 1, "requestId": "req-rev"})
             assert pr["ok"] and Path(pr["derivedPath"]).is_file(), pr
             rev_mp4 = out / "t14_reversed.mp4"
-            r_exp_rev = c2.call("montaduo_export_job", {"outputPath": str(rev_mp4), "overwrite": True})
+            r_exp_rev = c2.call("manduo_export_job", {"outputPath": str(rev_mp4), "overwrite": True})
             assert r_exp_rev["ok"], r_exp_rev
             rev_f0 = extract_rgb_mean(rev_mp4, 2)[0]
             rev_f45 = extract_rgb_mean(rev_mp4, 45)[0]
@@ -677,14 +677,14 @@ def main():
     c1 = McpClient(mcp_exe)
     c2 = McpClient(mcp_exe)
     try:
-        assert c1.call("montaduo_create_project", {"path": str(p_t15), "projectId": "p-t15", "name": "T15", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
-        assert c1.call("montaduo_music_budget", {"action": "set_budget", "currency": "CNY", "limitCents": 1000})["ok"]
-        assert c2.call("montaduo_open_project", {"path": str(p_t15)})["ok"]
+        assert c1.call("manduo_create_project", {"path": str(p_t15), "projectId": "p-t15", "name": "T15", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
+        assert c1.call("manduo_music_budget", {"action": "set_budget", "currency": "CNY", "limitCents": 1000})["ok"]
+        assert c2.call("manduo_open_project", {"path": str(p_t15)})["ok"]
         results = [None, None]
         barrier = threading.Barrier(2)
         def worker(idx, client, rid):
             barrier.wait()
-            results[idx] = client.call("montaduo_music_budget", {
+            results[idx] = client.call("manduo_music_budget", {
                 "action": "reserve", "reservationId": rid, "provider": "test", "currency": "CNY", "quoteCents": 600
             })
         t1 = threading.Thread(target=worker, args=(0, c1, "conc-1"))
@@ -692,7 +692,7 @@ def main():
         t1.start(); t2.start(); t1.join(); t2.join()
         ok_count = sum(1 for r in results if r and r.get("ok"))
         assert ok_count == 1, results
-        st = c1.call("montaduo_music_budget", {"action": "status"})
+        st = c1.call("manduo_music_budget", {"action": "status"})
         assert st["remainingCents"] == 400, st
         report["T15_concurrent_budget_guard"] = {"ok": True, "succeeded": ok_count, "remainingCents": st["remainingCents"]}
     finally:
@@ -705,11 +705,11 @@ def main():
     shutil.copy2(portrait_silent, tmp_vis)
     c = McpClient(mcp_exe)
     try:
-        assert c.call("montaduo_create_project", {"path": str(p_t16), "projectId": "p-t16", "name": "T16", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-v", "sourceNodeId": "sn-v", "alias": "v", "mediaPath": str(tmp_vis), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-880", "sourceNodeId": "sn-880", "alias": "t880", "mediaPath": str(tone880_wav), "probeLocal": True})["ok"]
-        assert c.call("montaduo_import_asset", {"assetVersionId": "av-sil", "sourceNodeId": "sn-sil", "alias": "sil", "mediaPath": str(silence_wav), "probeLocal": True})["ok"]
-        r = c.call("montaduo_commit_edit", {"batch": {
+        assert c.call("manduo_create_project", {"path": str(p_t16), "projectId": "p-t16", "name": "T16", "fpsNum": 24, "fpsDen": 1, "width": 320, "height": 180})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-v", "sourceNodeId": "sn-v", "alias": "v", "mediaPath": str(tmp_vis), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-880", "sourceNodeId": "sn-880", "alias": "t880", "mediaPath": str(tone880_wav), "probeLocal": True})["ok"]
+        assert c.call("manduo_import_asset", {"assetVersionId": "av-sil", "sourceNodeId": "sn-sil", "alias": "sil", "mediaPath": str(silence_wav), "probeLocal": True})["ok"]
+        r = c.call("manduo_commit_edit", {"batch": {
             "projectId": "p-t16", "sequenceId": "seq-1", "expectedRevision": 0, "requestId": "t16-init",
             "operations": [
                 {"op": "insertClip", "trackId": "V1", "clipId": "v1", "assetVersionId": "av-v",
@@ -735,19 +735,19 @@ def main():
         assert r["ok"], r
         # T16: Export with A2 muted -> must be silent (< -60 dBFS)!
         muted_mp4 = out / "t16_muted.mp4"
-        assert c.call("montaduo_export_job", {"outputPath": str(muted_mp4), "overwrite": True})["ok"]
+        assert c.call("manduo_export_job", {"outputPath": str(muted_mp4), "overwrite": True})["ok"]
         rms_db = audio_rms_db(muted_mp4)
         assert rms_db < -60.0, f"muted track leaked audio: {rms_db:.2f} dBFS"
         report["T16_muted_track_zero_leak"] = {"ok": True, "rmsDb": round(rms_db, 2)}
 
         # T17: Patch 1 proper noun + range export offset [24, 48) -> starts at 00:00:00,000 and excludes title!
-        p_cap = c.call("montaduo_patch_captions", {
+        p_cap = c.call("manduo_patch_captions", {
             "expectedRevision": 1, "requestId": "cap-patch-1",
             "patches": [{"index": 0, "text": "蒙太双专名"}],
         })
         assert p_cap["ok"], p_cap
         srt_range = out / "t17_range.srt"
-        ex_cap = c.call("montaduo_export_captions", {
+        ex_cap = c.call("manduo_export_captions", {
             "format": "srt", "outputPath": str(srt_range),
             "rangeBeginFrame": 24, "rangeEndFrame": 48,
         })
@@ -758,7 +758,7 @@ def main():
 
         # T18: Delete tmp_vis -> inspect_visual MUST explicitly report missing media dependency for clip v1!
         tmp_vis.unlink()
-        iv = c.call("montaduo_inspect_visual", {})
+        iv = c.call("manduo_inspect_visual", {})
         assert (not iv["ok"]) and any(d["clipId"] == "v1" for d in iv.get("missingDependencies", [])), iv
         report["T18_missing_dep_reported"] = {"ok": True, "missingDependencies": iv["missingDependencies"]}
     finally:

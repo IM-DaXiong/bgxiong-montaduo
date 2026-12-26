@@ -12,7 +12,7 @@
 #include <filesystem>
 #include <iostream>
 
-using namespace montaduo;
+using namespace manduo;
 
 #define CHECK(cond) do { if (!(cond)) { std::cerr << "CHECK failed: " #cond << "\n"; return 1; } } while (0)
 
@@ -211,8 +211,8 @@ int main() {
 
         CHECK(isSupportedProjectRate(Rational{24000, 1001}));
 
-        using montaduo::application::authorizeMusic;
-        using montaduo::application::MusicRequest;
+        using manduo::application::authorizeMusic;
+        using manduo::application::MusicRequest;
         CHECK(authorizeMusic(MusicRequest{"local", false, 0, 0}).ok);
         CHECK(authorizeMusic(MusicRequest{"paid", true, 0, 100}).code == "no_budget");
         CHECK(!authorizeMusic(MusicRequest{"paid", true, 0, 100}).ok);
@@ -222,7 +222,7 @@ int main() {
         const auto tokens = project::shortTokens(project::normalizeText("压抑"));
         CHECK(std::find(tokens.begin(), tokens.end(), project::normalizeText("压抑")) != tokens.end() || tokens.size() >= 2);
 
-        const auto dir = std::filesystem::temp_directory_path() / ("montaduo-domain-test-" + std::to_string(std::time(nullptr)));
+        const auto dir = std::filesystem::temp_directory_path() / ("manduo-domain-test-" + std::to_string(std::time(nullptr)));
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         {
@@ -302,7 +302,7 @@ int main() {
             CHECK(!findClip(un.sequence, "a-link")->linkGroupId);
         }
         {
-            const auto aliasDir = std::filesystem::temp_directory_path() / "montaduo-alias-undo";
+            const auto aliasDir = std::filesystem::temp_directory_path() / "manduo-alias-undo";
             std::filesystem::remove_all(aliasDir, ec);
             auto store = project::ProjectStore::create(aliasDir, "alias-demo", "Alias");
             project::AssetVersionRecord asset;
@@ -531,7 +531,7 @@ int main() {
             CHECK(leftC->sourceEnd.pts == rightC->sourceStart.pts);
 
             // 5. Persistence, Undo/Redo, Schema v4->v5 upgrade & backup, Framerate copy
-            const auto k1Dir = std::filesystem::temp_directory_path() / ("montaduo-k1-test-" + std::to_string(std::time(nullptr)));
+            const auto k1Dir = std::filesystem::temp_directory_path() / ("manduo-k1-test-" + std::to_string(std::time(nullptr)));
             std::error_code ec;
             std::filesystem::remove_all(k1Dir, ec);
             {
@@ -606,7 +606,7 @@ int main() {
             // Simulate schema v4 project -> reopen upgrades to v5 and creates pre-v5 backup
             {
                 sqlite3* raw = nullptr;
-                CHECK(sqlite3_open((k1Dir / "project.montaduo").string().c_str(), &raw) == SQLITE_OK);
+                CHECK(sqlite3_open((k1Dir / "project.manduo").string().c_str(), &raw) == SQLITE_OK);
                 CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=4; UPDATE schema_version SET version=4; DROP TABLE clip_speed;", nullptr, nullptr, nullptr) == SQLITE_OK);
                 sqlite3_close(raw);
 
@@ -620,7 +620,7 @@ int main() {
             // Simulate future schema v6 -> open must refuse
             {
                 sqlite3* raw = nullptr;
-                CHECK(sqlite3_open((k1Dir / "project.montaduo").string().c_str(), &raw) == SQLITE_OK);
+                CHECK(sqlite3_open((k1Dir / "project.manduo").string().c_str(), &raw) == SQLITE_OK);
                 CHECK(sqlite3_exec(raw, "UPDATE project SET schema_version=7; UPDATE schema_version SET version=7;", nullptr, nullptr, nullptr) == SQLITE_OK);
                 sqlite3_close(raw);
 
@@ -692,7 +692,7 @@ int main() {
             CHECK(std::abs(midLegacy.scale - 1.5) < 1e-6 && std::abs(midLegacy.x - 50.0) < 1e-6);
 
             // D4 #4: Ripple markers & captions follow + undo/redo + locked track protection
-            const auto d4Dir = std::filesystem::temp_directory_path() / "montaduo_d4_test";
+            const auto d4Dir = std::filesystem::temp_directory_path() / "manduo_d4_test";
             std::error_code d4Ec;
             std::filesystem::remove_all(d4Dir, d4Ec);
             {
@@ -805,7 +805,7 @@ int main() {
         CHECK(planned.value("timelineEnd", int64_t{0}) == 300);
 
         // 3. Default ProjectStore::create rate is 25/1; layered intent, editor notes lock, episode_context pagination
-        const auto p1Dir = std::filesystem::temp_directory_path() / "montaduo-p1-metadata-test";
+        const auto p1Dir = std::filesystem::temp_directory_path() / "manduo-p1-metadata-test";
         std::filesystem::remove_all(p1Dir);
         {
         auto st = project::ProjectStore::create(p1Dir, "p1-meta", "P1 Meta");
@@ -878,7 +878,7 @@ int main() {
         }
         CHECK(threwConflict);
 
-        const auto vecPath = std::filesystem::path("D:/00Dev/bgxiong-montaduo/tests/fixtures/canvas/metadata-digest-vectors.json");
+        const auto vecPath = std::filesystem::path("D:/00Dev/bgxiong-manduo/tests/fixtures/canvas/metadata-digest-vectors.json");
         if (std::filesystem::exists(vecPath)) {
             std::ifstream vf(vecPath);
             const auto vdoc = nlohmann::json::parse(vf);

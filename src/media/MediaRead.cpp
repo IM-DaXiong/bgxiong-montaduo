@@ -15,7 +15,7 @@ extern "C" {
 #include <libavutil/samplefmt.h>
 }
 
-namespace montaduo::media {
+namespace manduo::media {
 namespace {
 
 bool writePpm(const std::filesystem::path& path, int w, int h, const std::vector<uint8_t>& rgb) {
@@ -613,4 +613,4 @@ nlohmann::json reviewProgramRange(const Sequence& sequence,
     };
 }
 
-}  // namespace montaduo::media
+}  // namespace manduo::media

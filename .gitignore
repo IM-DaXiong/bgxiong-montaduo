@@ -4,8 +4,8 @@
 /out/
 /.cache/
 *.user
-*.montaduo-wal
-*.montaduo-shm
+*.manduo-wal
+*.manduo-shm
 __pycache__/
 
 aqtinstall.log

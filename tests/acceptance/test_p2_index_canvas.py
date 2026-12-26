@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-CLI = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-cli")
+CLI = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-cli")
 import subprocess
 
 
@@ -29,7 +29,7 @@ def main():
     if not media.exists():
         # This case tests byte-preserving collect/relink, independent of GOP.
         media = here.parents[2] / "prototype/media/lake.mp4"
-    with tempfile.TemporaryDirectory(prefix="montaduo-p2-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-p2-") as raw:
         root = Path(raw)
         proj = root / "proj"
         proj.mkdir()

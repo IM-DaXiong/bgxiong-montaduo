@@ -22,7 +22,7 @@ PROBE = r"""
 #include <iostream>
 #include <stdexcept>
 
-using namespace montaduo;
+using namespace manduo;
 void check(bool pass, const char* what) {
     if (!pass) throw std::runtime_error(what);
 }

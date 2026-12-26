@@ -4,7 +4,7 @@
 #include <QVariantMap>
 #include <memory>
 
-namespace montaduo::application { class Session; }
+namespace manduo::application { class Session; }
 
 class AgentRunMonitor : public QObject {
     Q_OBJECT
@@ -17,7 +17,7 @@ class AgentRunMonitor : public QObject {
     Q_PROPERTY(qint64 revision READ revision NOTIFY changed)
 public:
     explicit AgentRunMonitor(QObject* parent = nullptr);
-    void setSession(const std::shared_ptr<montaduo::application::Session>& session);
+    void setSession(const std::shared_ptr<manduo::application::Session>& session);
     void poll();
 
     bool active() const { return active_; }
@@ -37,7 +37,7 @@ signals:
     void committedRevision(qint64 revision);
 
 private:
-    std::shared_ptr<montaduo::application::Session> session_;
+    std::shared_ptr<manduo::application::Session> session_;
     bool active_{false};
     bool followLive_{true};
     QString runId_;

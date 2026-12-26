@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-CLI = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-cli")
+CLI = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-cli")
 
 
 def run(args):
@@ -19,7 +19,7 @@ def run(args):
 
 def main():
     contract = {
-        "kind": "montaduo.export-contract.v1",
+        "kind": "manduo.export-contract.v1",
         "sequenceId": "seq-1",
         "revisionFrozen": True,
         "music": {
@@ -34,7 +34,7 @@ def main():
             "audioSampleRate": 48000,
         },
     }
-    with tempfile.TemporaryDirectory(prefix="montaduo-p5-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-p5-") as raw:
         root = Path(raw)
         proj = root / "proj"
         proj.mkdir()
@@ -43,7 +43,7 @@ def main():
         dest = Path(proj / "exports" / "export-contract.json")
         dest.write_text(json.dumps(contract, ensure_ascii=False, indent=2), encoding="utf-8")
         loaded = json.loads(dest.read_text(encoding="utf-8"))
-        assert loaded["kind"] == "montaduo.export-contract.v1"
+        assert loaded["kind"] == "manduo.export-contract.v1"
         assert loaded["revisionFrozen"] is True
         assert loaded["music"]["source"] == "fixture"
         assert created["ok"]

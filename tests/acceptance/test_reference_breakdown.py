@@ -106,12 +106,12 @@ def main():
         proj_b01 = out_dir / "proj_b01"
         if proj_b01.exists():
             shutil.rmtree(proj_b01)
-        r = cli.call("montaduo_create_project", {"path": str(proj_b01), "projectId": "p-b01", "name": "B01", "frameRate": {"num": 24, "den": 1}})
+        r = cli.call("manduo_create_project", {"path": str(proj_b01), "projectId": "p-b01", "name": "B01", "frameRate": {"num": 24, "den": 1}})
         assert r["ok"], r
-        imp = cli.call("montaduo_import_asset", {"assetVersionId": "av-rwb", "mediaPath": str(rwb_mp4), "alias": "rwb"})
+        imp = cli.call("manduo_import_asset", {"assetVersionId": "av-rwb", "mediaPath": str(rwb_mp4), "alias": "rwb"})
         assert imp["ok"], imp
         av = imp["assetVersionId"]
-        c = cli.call("montaduo_commit_edit", {"batch": {
+        c = cli.call("manduo_commit_edit", {"batch": {
             "projectId": "p-b01", "sequenceId": "seq-1", "requestId": "ins-b01", "expectedRevision": 0,
             "operations": [{"op": "insertClip", "trackId": "V1", "clipId": "c1", "assetVersionId": av,
                             "timeline": {"begin": 0, "end": 72},
@@ -119,31 +119,31 @@ def main():
                             "sourceEnd": {"pts": 72, "timeBase": {"num": 1, "den": 24}}}]
         }})
         assert c["ok"], c
-        det = cli.call("montaduo_detect_cuts", {"assetVersionId": av, "threshold": 0.35})
+        det = cli.call("manduo_detect_cuts", {"assetVersionId": av, "threshold": 0.35})
         assert det["ok"] and det["revisionUnchanged"], det
         frames = [x["sourceFrame"] for x in det["candidates"]]
         assert frames == [24, 48], f"B01 expected [24, 48], got {frames}"
-        prev = cli.call("montaduo_apply_cuts", {"analysisId": det["analysisId"], "mode": "preview", "sequenceId": "seq-1", "targetClipId": "c1"})
+        prev = cli.call("manduo_apply_cuts", {"analysisId": det["analysisId"], "mode": "preview", "sequenceId": "seq-1", "targetClipId": "c1"})
         assert prev["ok"] and prev.get("previewDigest"), prev
         # Test explicit empty candidateIds -> no-op
-        noop = cli.call("montaduo_apply_cuts", {"analysisId": det["analysisId"], "mode": "commit", "sequenceId": "seq-1", "targetClipId": "c1", "candidateIds": []})
+        noop = cli.call("manduo_apply_cuts", {"analysisId": det["analysisId"], "mode": "commit", "sequenceId": "seq-1", "targetClipId": "c1", "candidateIds": []})
         assert noop["ok"] and noop["applied"] == 0, noop
         # Test stale previewDigest rejection
-        stale = cli.call("montaduo_apply_cuts", {"analysisId": det["analysisId"], "mode": "commit", "sequenceId": "seq-1", "targetClipId": "c1", "previewDigest": "deadbeef"})
+        stale = cli.call("manduo_apply_cuts", {"analysisId": det["analysisId"], "mode": "commit", "sequenceId": "seq-1", "targetClipId": "c1", "previewDigest": "deadbeef"})
         assert not stale["ok"] and stale.get("code") == "stale_preview", stale
         # Commit with valid previewDigest
-        app = cli.call("montaduo_apply_cuts", {"analysisId": det["analysisId"], "mode": "commit", "sequenceId": "seq-1", "targetClipId": "c1", "requestId": "app-b01", "previewDigest": prev["previewDigest"]})
+        app = cli.call("manduo_apply_cuts", {"analysisId": det["analysisId"], "mode": "commit", "sequenceId": "seq-1", "targetClipId": "c1", "requestId": "app-b01", "previewDigest": prev["previewDigest"]})
         assert app["ok"] and app["applied"] == 2, app
-        dump = cli.call("montaduo_dump_sequence", {"sequenceId": "seq-1"})
+        dump = cli.call("manduo_dump_sequence", {"sequenceId": "seq-1"})
         clips = dump["sequence"]["videoTracks"][0]["clips"]
         ranges = [(x["timeline"]["begin"], x["timeline"]["end"]) for x in clips]
         assert ranges == [(0, 24), (24, 48), (48, 72)], f"B01 ranges {ranges}"
         print("PASS B01 + empty-selection + stale-preview:", ranges)
 
         # === B02: Red/Green/Blue (same luminance red vs green) ===
-        imp2 = cli.call("montaduo_import_asset", {"assetVersionId": "av-rgb", "mediaPath": str(rgb_mp4), "alias": "rgb"})
+        imp2 = cli.call("manduo_import_asset", {"assetVersionId": "av-rgb", "mediaPath": str(rgb_mp4), "alias": "rgb"})
         assert imp2["ok"], imp2
-        det2 = cli.call("montaduo_detect_cuts", {"assetVersionId": imp2["assetVersionId"], "threshold": 0.35})
+        det2 = cli.call("manduo_detect_cuts", {"assetVersionId": imp2["assetVersionId"], "threshold": 0.35})
         assert det2["ok"], det2
         frames2 = [x["sourceFrame"] for x in det2["candidates"]]
         assert frames2 == [24, 48], f"B02 expected [24, 48], got {frames2} ({det2})"
@@ -153,12 +153,12 @@ def main():
         proj_b03 = out_dir / "proj_b03"
         if proj_b03.exists():
             shutil.rmtree(proj_b03)
-        r3 = cli.call("montaduo_create_project", {"path": str(proj_b03), "projectId": "p-b03", "name": "B03", "frameRate": {"num": 25, "den": 1}})
+        r3 = cli.call("manduo_create_project", {"path": str(proj_b03), "projectId": "p-b03", "name": "B03", "frameRate": {"num": 25, "den": 1}})
         assert r3["ok"], r3
-        imp3 = cli.call("montaduo_import_asset", {"assetVersionId": "av-rwb24", "mediaPath": str(rwb_mp4), "alias": "rwb24"})
+        imp3 = cli.call("manduo_import_asset", {"assetVersionId": "av-rwb24", "mediaPath": str(rwb_mp4), "alias": "rwb24"})
         av3 = imp3["assetVersionId"]
         # Put TWO instances of the SAME asset on v1 to also test M04 targetClipId isolation!
-        c3 = cli.call("montaduo_commit_edit", {"batch": {
+        c3 = cli.call("manduo_commit_edit", {"batch": {
             "projectId": "p-b03", "sequenceId": "seq-1", "requestId": "ins-b03", "expectedRevision": 0,
             "operations": [
                 {"op": "insertClip", "trackId": "V1", "clipId": "inst-A", "assetVersionId": av3,
@@ -172,14 +172,14 @@ def main():
             ]
         }})
         assert c3["ok"], c3
-        det3 = cli.call("montaduo_detect_cuts", {"assetVersionId": av3, "threshold": 0.35})
+        det3 = cli.call("manduo_detect_cuts", {"assetVersionId": av3, "threshold": 0.35})
         assert det3["ok"], det3
-        app3 = cli.call("montaduo_apply_cuts", {
+        app3 = cli.call("manduo_apply_cuts", {
             "analysisId": det3["analysisId"], "mode": "commit", "sequenceId": "seq-1",
             "targetClipId": "inst-A", "requestId": "app-b03"
         })
         assert app3["ok"] and app3["applied"] == 2, app3
-        dump3 = cli.call("montaduo_dump_sequence", {"sequenceId": "seq-1"})
+        dump3 = cli.call("manduo_dump_sequence", {"sequenceId": "seq-1"})
         clips3 = dump3["sequence"]["videoTracks"][0]["clips"]
         ranges3 = [(x["clipId"], x["timeline"]["begin"], x["timeline"]["end"]) for x in clips3]
         assert ranges3[0][1:] == (0, 25) and ranges3[1][1:] == (25, 50) and ranges3[2][1:] == (50, 75), f"B03 inst-A ranges {ranges3}"
@@ -187,10 +187,10 @@ def main():
         print("PASS B03 (24->25fps cuts at 25,50) + M04 multi-instance isolation:", ranges3)
 
         # === B04: EventSearch motionThreshold cache isolation ===
-        e1 = cli.call("montaduo_index_events", {"assetVersionId": av3, "motionThreshold": 1.0})
-        e2 = cli.call("montaduo_index_events", {"assetVersionId": av3, "motionThreshold": 10000.0})
-        e3 = cli.call("montaduo_index_events", {"assetVersionId": av3, "motionThreshold": 10000.0, "forceRecompute": True})
-        e4 = cli.call("montaduo_index_events", {"assetVersionId": av3, "motionThreshold": 10000.0})
+        e1 = cli.call("manduo_index_events", {"assetVersionId": av3, "motionThreshold": 1.0})
+        e2 = cli.call("manduo_index_events", {"assetVersionId": av3, "motionThreshold": 10000.0})
+        e3 = cli.call("manduo_index_events", {"assetVersionId": av3, "motionThreshold": 10000.0, "forceRecompute": True})
+        e4 = cli.call("manduo_index_events", {"assetVersionId": av3, "motionThreshold": 10000.0})
         assert e1["ok"] and e2["ok"] and e3["ok"] and e4["ok"], (e1, e2, e3, e4)
         assert e1["analysisId"] != e2["analysisId"], "B04: different motionThreshold must produce different analysisId"
         assert e2["cacheHit"] is False, "B04: second call with new threshold must NOT hit old cache"
@@ -199,15 +199,15 @@ def main():
         print("PASS B04 (EventSearch parameter isolation):", e1["analysisId"], e2["analysisId"], "counts:", e1["eventCount"], e2["eventCount"])
 
         # === Short flash & dissolve ===
-        imp_f = cli.call("montaduo_import_asset", {"assetVersionId": "av-flash", "mediaPath": str(flash_mp4), "alias": "flash"})
-        det_f = cli.call("montaduo_detect_cuts", {"assetVersionId": imp_f["assetVersionId"], "threshold": 0.35})
+        imp_f = cli.call("manduo_import_asset", {"assetVersionId": "av-flash", "mediaPath": str(flash_mp4), "alias": "flash"})
+        det_f = cli.call("manduo_detect_cuts", {"assetVersionId": imp_f["assetVersionId"], "threshold": 0.35})
         hard_f = [x for x in det_f["candidates"] if x.get("type") == "hard"]
         low_f = [x for x in det_f.get("lowConfidenceCandidates", []) if x.get("type") == "flash_candidate"]
         assert len(hard_f) == 0 and len(low_f) >= 1, f"Flash should be flash_candidate, not hard cut: {det_f}"
         print("PASS short-flash classification:", low_f)
 
-        imp_d = cli.call("montaduo_import_asset", {"assetVersionId": "av-dissolve", "mediaPath": str(dissolve_mp4), "alias": "dissolve"})
-        det_d = cli.call("montaduo_detect_cuts", {"assetVersionId": imp_d["assetVersionId"], "threshold": 0.35})
+        imp_d = cli.call("manduo_import_asset", {"assetVersionId": "av-dissolve", "mediaPath": str(dissolve_mp4), "alias": "dissolve"})
+        det_d = cli.call("manduo_detect_cuts", {"assetVersionId": imp_d["assetVersionId"], "threshold": 0.35})
         diss = [x for x in det_d["candidates"] if x.get("type") == "dissolve"]
         assert len(diss) >= 1, f"Dissolve should be detected: {det_d}"
         print("PASS dissolve classification:", diss)

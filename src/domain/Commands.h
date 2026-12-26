@@ -5,7 +5,7 @@
 #include <variant>
 #include <vector>
 
-namespace montaduo {
+namespace manduo {
 
 struct InsertClip {
     Id trackId;
@@ -177,4 +177,4 @@ struct CommitResult {
     Id undoToken;
 };
 
-}  // namespace montaduo
+}  // namespace manduo

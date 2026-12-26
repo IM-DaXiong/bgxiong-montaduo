@@ -6,7 +6,7 @@
 #include <charconv>
 #include <unordered_set>
 
-namespace montaduo {
+namespace manduo {
 namespace {
 
 std::string failMsg(const std::string& code, const std::string& detail) { return code + ": " + detail; }
@@ -892,4 +892,4 @@ ApplyOutcome applyBatch(Sequence sequence, const std::vector<Command>& operation
     return all;
 }
 
-}  // namespace montaduo
+}  // namespace manduo

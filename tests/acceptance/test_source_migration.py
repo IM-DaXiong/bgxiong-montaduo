@@ -4,13 +4,13 @@ with tempfile.TemporaryDirectory() as d:
  def cli(*args):
   return subprocess.run([sys.argv[1],args[0],p,*args[1:]],check=True,capture_output=True,timeout=15)
  cli("create","old","old")
- db=p/"project.montaduo"
+ db=p/"project.manduo"
  c=sqlite3.connect(db)
  c.executescript("alter table clip drop column picture_only;update project set schema_version=3;update schema_version set version=3;")
  c.close()
  cli('open')
  cli('open')
- old=list(p.glob('pre-v6-*.montaduo'))
+ old=list(p.glob('pre-v6-*.manduo'))
  assert len(old)==1
  for f,v in [(db,6),(old[0],3)]:
   c=sqlite3.connect(f)

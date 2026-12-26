@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "product": "bgxiong-manduo",
+  "platform": "windows-x64",
+  "cdnBase": "https://r.bgxiong.com/client/ai-story/",
+  "directory": "bgxiong-manduo",
+  "manifest": "latest.json",
+  "signatureSuffix": ".sig",
+  "installer": "bgxiong-manduo_{version}_x64-setup.exe",
+  "checksums": "SHA256SUMS.txt",
+  "stageDir": "cdn-bgxiong-manduo",
+  "releaseDir": "release-bgxiong-manduo"
+}

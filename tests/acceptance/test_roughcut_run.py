@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "montaduo-mcp")
+MCP = Path(sys.argv[1] if len(sys.argv) > 1 else "manduo-mcp")
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMAS = ROOT / "contracts" / "roughcut" / "v1"
 
@@ -43,7 +43,7 @@ def main():
         assert (SCHEMAS / name).is_file(), name
         json.loads((SCHEMAS / name).read_text(encoding="utf-8"))
 
-    with tempfile.TemporaryDirectory(prefix="montaduo-run-") as raw:
+    with tempfile.TemporaryDirectory(prefix="manduo-run-") as raw:
         root = Path(raw)
         proj = root / "proj"
         other = root / "other"
@@ -53,13 +53,13 @@ def main():
                                                          "clientInfo": {"name": "roughcut-run", "version": "1"}}},
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/list"},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_create_project",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_create_project",
                                                          "arguments": {"path": str(proj), "projectId": "run-p1", "name": "Run"}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **skill}}},
-            {"id": 5, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 5, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **skill}}},
-            {"id": 6, "method": "tools/call", "params": {"name": "montaduo_run_observe",
+            {"id": 6, "method": "tools/call", "params": {"name": "manduo_run_observe",
                                                          "arguments": {"runId": "PLACEHOLDER",
                                                                        "observation": {"note": "view B 3-6s"}}}},
         ]
@@ -68,8 +68,8 @@ def main():
         replies = rpc(first, cwd=MCP.parent)
         by_id = {r["id"]: r for r in replies if "id" in r}
         names = [t["name"] for t in by_id[2]["result"]["tools"]]
-        for required in ("montaduo_run_start", "montaduo_run_status", "montaduo_run_observe",
-                         "montaduo_run_stop", "montaduo_run_finish"):
+        for required in ("manduo_run_start", "manduo_run_status", "manduo_run_observe",
+                         "manduo_run_stop", "manduo_run_finish"):
             assert required in names, names
         created = payload(by_id[3])
         assert created["ok"]
@@ -84,8 +84,8 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "roughcut-run", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **skill}}},
         ], cwd=MCP.parent)
         dup_body = payload({r["id"]: r for r in dup if "id" in r}[3])
@@ -97,12 +97,12 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "roughcut-run", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_observe",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_observe",
                                                          "arguments": {"runId": run_id, "observation": {"view": "B", "in": 3, "out": 6}}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_run_status",
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_status",
                                                          "arguments": {"runId": run_id, "afterEventSeq": 0}}},
-            {"id": 5, "method": "tools/call", "params": {"name": "montaduo_project_status", "arguments": {}}},
+            {"id": 5, "method": "tools/call", "params": {"name": "manduo_project_status", "arguments": {}}},
         ], cwd=MCP.parent)
         by = {r["id"]: r for r in obs if "id" in r}
         observed = payload(by[3])
@@ -116,9 +116,9 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "roughcut-run", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": run_id}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_run_stop", "arguments": {"runId": run_id}}},
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_stop", "arguments": {"runId": run_id}}},
         ], cwd=MCP.parent)
         by = {r["id"]: r for r in stop1 if "id" in r}
         s1 = payload(by[3]); s2 = payload(by[4])
@@ -128,8 +128,8 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "roughcut-run", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(proj)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_commit_edit", "arguments": {
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(proj)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_commit_edit", "arguments": {
                 "runId": run_id,
                 "batch": {
                     "requestId": "after-stop",
@@ -148,11 +148,11 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "roughcut-run", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_create_project",
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_create_project",
                                                          "arguments": {"path": str(other), "projectId": "run-p2", "name": "Other"}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_start",
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_start",
                                                          "arguments": {"sequenceId": "seq-1", **skill}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_run_finish",
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_run_finish",
                                                          "arguments": {"runId": "WILLSET"}}},
         ], cwd=MCP.parent)
         # fix finish with actual run id from start
@@ -164,11 +164,11 @@ def main():
             {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                                          "clientInfo": {"name": "roughcut-run", "version": "1"}}},
             {"method": "notifications/initialized"},
-            {"id": 2, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(other)}}},
-            {"id": 3, "method": "tools/call", "params": {"name": "montaduo_run_finish", "arguments": {"runId": other_run}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "montaduo_save_as", "arguments": {"path": str(root / "copy")}}},
-            {"id": 5, "method": "tools/call", "params": {"name": "montaduo_open_project", "arguments": {"path": str(root / "copy")}}},
-            {"id": 6, "method": "tools/call", "params": {"name": "montaduo_run_status", "arguments": {"runId": other_run}}},
+            {"id": 2, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(other)}}},
+            {"id": 3, "method": "tools/call", "params": {"name": "manduo_run_finish", "arguments": {"runId": other_run}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "manduo_save_as", "arguments": {"path": str(root / "copy")}}},
+            {"id": 5, "method": "tools/call", "params": {"name": "manduo_open_project", "arguments": {"path": str(root / "copy")}}},
+            {"id": 6, "method": "tools/call", "params": {"name": "manduo_run_status", "arguments": {"runId": other_run}}},
         ], cwd=MCP.parent)
         by = {r["id"]: r for r in finish if "id" in r}
         assert payload(by[3])["ok"] and payload(by[3])["run"]["status"] == "completed"
