@@ -8,6 +8,9 @@
 
 namespace manduo::application {
 
+// Read-only model discovery. Does not open a project, extract audio or start inference.
+nlohmann::json listSpeechModels();
+
 struct SpeechAnalysisOptions {
     std::string assetVersionId;
     int audioStreamIndex{0};       // H02: explicit audio stream selection (0:a:<index>)

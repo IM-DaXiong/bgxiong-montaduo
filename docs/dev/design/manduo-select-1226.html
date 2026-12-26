@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>漫朵 · 选材工作区设计稿</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.6 "Microsoft YaHei UI",sans-serif;background:#101113;color:#f3f1ee;--accent:#ffac77;color-scheme:dark}
+body>header,main,footer{max-width:1280px;margin:auto;padding:22px 3vw}header,nav,.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}header strong{letter-spacing:.14em}small,.muted,footer{color:#b1b4bc}nav{margin-left:auto}h1,h2,p{margin:0}h1{font-size:26px;line-height:1.45}h2{font-size:16px}main{padding-top:5px}button,select{background:#272a2f;color:inherit;font:inherit;cursor:pointer;border:1px solid transparent;padding:7px 13px;border-radius:7px}button:focus-visible,select:focus-visible{outline:2px solid var(--accent)}button:hover{background:#3b3f45}button[aria-pressed=true],.primary{color:#1c120b;background:var(--accent);font-weight:600}button:disabled{opacity:.5;cursor:default}.push{margin-left:auto}section{margin-top:18px}.work{display:grid;grid-template-columns:1.45fr 1fr;gap:14px;align-items:start}.panel{border:1px solid #313338;border-radius:13px;padding:16px;background:#1a1c20}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:16px}.tile{padding:5px;text-align:left;background:#121316;border:2px solid transparent;overflow:hidden}.tile[aria-pressed=true]{border-color:var(--accent);background:#282422;color:#fff}.tile span{display:block;padding:4px 6px}svg{display:block;width:100%;border-radius:4px}.hero{margin:12px 0}article{margin-top:13px;padding:12px;background:#101114;border-radius:7px}article b,em{font-style:normal;color:var(--accent)}.rail{position:relative;margin:15px 0;background:#34373d;height:6px;border-radius:3px}.rail div{width:27%;height:100%;background:var(--accent);border-radius:3px}.rail:after{content:"";position:absolute;width:2px;height:16px;top:-5px;left:19%;background:#fff}.actions{margin-top:15px}.flow{display:grid;grid-template-columns:repeat(4,1fr);gap:15px}.flow>article{padding:18px;border-top:2px solid #805639}.flow span{font:12px monospace;color:var(--accent)}.flow h2{margin:10px 0}.flow p{color:#c4c6cd}.bridge{margin:18px 0;padding:12px;background:#302720;color:#ffd6bb;border-radius:6px;text-align:center}.status{min-height:25px;color:#ffbd91;margin-top:10px}.brand{color:var(--accent)}[hidden]{display:none!important}footer{font-size:12px;padding-top:6px}
+@media(max-width:840px){.work{grid-template-columns:1fr}.flow{grid-template-columns:1fr 1fr}nav{margin:0}body>header{gap:18px}}@media(max-width:480px){.flow{grid-template-columns:1fr}button,select{padding:6px 8px;font-size:13px}.panel{padding:11px}.tile span{padding:3px;font-size:12px}h1{font-size:22px}.push{margin-left:0}}
+</style>
+<header><strong><span class="brand">✿</span> 漫朵</strong><small>MS26　交互设计稿　·　演示数据</small><nav><button aria-pressed="true">选材工作区</button><button>模块分工</button><button>处理流程</button></nav></header>
+<main>
+<div id="edit">
+<div class="row"><h1>板桥　/　镜头候选</h1><select id="choice" class="push" aria-label="模型状态"><option>跟随比格熊 · Qwen3-ASR</option><option>手选 · Whisper</option><option>默认模型缺件</option><option>未设本地默认</option></select></div>
+<section class="work"><div class="panel"><div class="row"><h2>候选画面</h2><span class="muted push">4 个片段　·　待核 1</span></div><div id="tiles" class="grid"></div>
+<div class="row actions"><b>预演顺序</b><span class="muted" id="draft">尚未选入</span><button class="push" id="undo" disabled>撤销选择</button></div></div>
+<div class="panel"><div class="row"><h2 id="label"></h2><small id="time" class="push"></small></div><div id="monitor" class="hero"></div><div class="rail"><div></div></div>
+<div class="row" id="tabs"><button aria-pressed="true">画面依据</button><button>同期声</button></div><article id="evidence"></article><div role="status" id="issue" class="status"></div>
+<div class="row actions"><button class="primary" id="add">加入预演</button><button id="next">下一条</button></div></div></section></div>
+<div hidden id="arch"><h1>一次选择，四个职责</h1><section class="flow">
+<article><span>01 / HOST</span><h2>比格熊</h2><p>保存默认模型，发布可用性。只在实际接到识别任务后准备本地引擎。</p></article>
+<article><span>02 / ASR</span><h2>Any2Text</h2><p>读取默认或接受精确选择，锁定一次批次。结果来源不一致则停止写入。</p></article>
+<article><span>03 / MEDIA</span><h2>漫朵</h2><p>提取选定区间，核对批次，保留语音、帧、源时间与人工校订。</p></article>
+<article><span>04 / EDIT</span><h2>用户与智能体</h2><p>解释选材，回看原声原画，接受、替换或否决候选，先预演再提交。</p></article></section>
+<div class="bridge">默认设置 → 模型目录 → 精确绑定 → 来源回执 → 工程证据</div><p>模型缺件时，保留画面和已完成的编辑。只有实际调用且获得用户确认后才能安装。</p></div>
+<div hidden id="flow"><h1>从原片找到可剪的瞬间</h1><section class="flow">
+<article><span>01</span><h2>浏览 · P1</h2><p>跨机位代表帧、覆盖率、失败空位。点格回看原片，按需补帧。</p></article>
+<article><span>02</span><h2>转写 · P0 / P2</h2><p>查询默认 → 选择音轨和范围 → 复用或转写 → 保留时间与人工修订。</p></article>
+<article><span>03</span><h2>取证 · P3</h2><p>结合动作、对白和前后画面。证据不足标为待核，可以补看或排除。</p></article>
+<article><span>04</span><h2>预演 · P4</h2><p>同一素材多版引用。检查禁用区间、锁定原声与版本冲突，再写时间线。</p></article></section>
+<div class="bridge">失败 → 只补未完成项　　取消 → 拒收迟到结果　　改选 → 重算受影响的决定</div>
+<p>实片复验 · P5　比较首批候选耗时、人工返工、漏句、命中率与完成验片的总耗时。</p></div>
+</main><footer>本页仅演示拟议交互。画面和对白均为示意，切换模型不会启动识别，加入预演不会写入工程。</footer>
+<script>
+const $=id=>document.getElementById(id)
+const items=[['A01','全景 · 桥面','00:51.00','可见桥体与远山，适合作为环境交代。','风声，无可核对白。'],['B03','近景 · 桥栏','00:57.20','前后帧可见桥栏细节。','“沿着这条路走。”'],['A08','中景 · 水面','01:06.12','水面出现波纹，无法仅据这一帧判断成因。','“看那边。”'],['C02','远景 · 日落','01:32.10','构图与 A01 相似，光线不同。','原声较弱，建议回听。']]
+const art=i=>'<svg viewBox="0 0 320 174" aria-label="示意图"><rect width="320" height="174" fill="'+['#a7bec9','#95b2ac','#9eabad','#d99d77'][i]+'"/><circle cx="'+(230-40*i)+'" cy="41" r="20" fill="#f9dfa9"/><path fill="#526b6b" d="M0 28L100 89 193 55 269 89 320 69V140H0Z"/><path fill="#354945" d="M0 66L72 91 132 76 200 107 320 80V145H0Z"/><path fill="#426470" d="M0 118H320V174H0Z"/><g transform="translate('+[0,-180,-32,27][i]+' '+[0,-88,-74,10][i]+') scale('+[1,2.1,1.2,.86][i]+')"><path fill="#251f1c" fill-rule="evenodd" d="M-40 93H360V142H-40ZM48 144C51 88 265 88 274 144Z"/><path stroke="#2d2723" stroke-width="4" d="M-40 81H360M25 81V96M65 81V96M105 81V96M145 81V96M185 81V96M225 81V96M265 81V96M305 81V96"/></g><path stroke="#b9d1d4" d="M112 146h66m-57 7h82m-52 9h45m25-12h22"/></svg>'
+let i=0,voice=false,queue=[]
+function draw(){
+ $('label').textContent=items[i][1];$('time').textContent=items[i][0]+' · '+items[i][2];$('monitor').innerHTML=art(i)
+ ;[...$('tiles').children].forEach((b,j)=>b.setAttribute('aria-pressed',i===j))
+ ;[...$('tabs').children].forEach((b,j)=>b.setAttribute('aria-pressed',+voice===j))
+ const mode=$('choice').selectedIndex
+ $('issue').textContent=['','','默认模型缺少资源，画面可继续使用。','请在比格熊设置默认或手动选择。'][mode]
+ $('evidence').textContent=voice?(mode>1?'本次未识别':items[i][4]):items[i][3]
+ $('draft').textContent=queue.map(j=>items[j][0]).join(' → ')||'尚未选入'
+ $('add').disabled=queue.includes(i);$('undo').disabled=!queue.length
+}
+items.forEach((x,j)=>{const b=document.createElement('button');b.className='tile';b.innerHTML=art(j)+'<span>'+x[0]+'　'+x[1]+'</span>';b.onclick=()=>{i=j;draw()};$('tiles').appendChild(b)})
+document.querySelectorAll('nav button').forEach((b,j,all)=>b.onclick=()=>{['edit','arch','flow'].forEach((id,k)=>{$(id).hidden=j!==k;all[k].setAttribute('aria-pressed',j===k)})})
+$('add').onclick=()=>{queue.push(i);draw()};$('undo').onclick=()=>{queue.pop();draw()};$('next').onclick=()=>{i=(i+1)%items.length;draw()};$('choice').onchange=draw
+;[...$('tabs').children].forEach((b,j)=>b.onclick=()=>{voice=!!j;draw()});draw()
+</script></html>

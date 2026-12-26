@@ -245,7 +245,8 @@ public:
                                                    const std::string& editorNotes,
                                                    const std::string& author = "user");
 
-    void upsertAnalysis(const AnalysisRecord& record);
+    // With replaceExisting=false, an existing row is kept atomically and the call returns false.
+    bool upsertAnalysis(const AnalysisRecord& record, bool replaceExisting = true);
     std::optional<AnalysisRecord> getAnalysis(const Id& analysisId) const;
     std::vector<AnalysisRecord> listAnalysis(const Id& assetVersionId = {}, const std::string& kind = {}) const;
 

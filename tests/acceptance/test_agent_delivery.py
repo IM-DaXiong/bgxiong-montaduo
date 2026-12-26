@@ -103,9 +103,9 @@ for line in sys.stdin:
                 "2\n00:00:02,000 --> 00:00:03,800\n第二次拉花成功了\n\n",
                 encoding="utf-8",
             )
-            res = {"isError": False, "content": [{"type": "text", "text": json.dumps({"batchId": "b1", "total": 1, "running": False, "files": [{"status": "saved"}]})}]}
+            res = {"isError": False, "content": [{"type": "text", "text": json.dumps({"batchId": "b1", "modelId": "default-id", "modelName": "Test", "modelSelection": "default", "timing": "unitTimed", "total": 1, "running": False, "files": [{"status": "saved"}]})}]}
         else:
-            res = {"isError": False, "content": [{"type": "text", "text": json.dumps({"batchId": "b1", "running": False, "files": [{"status": "saved"}]})}]}
+            res = {"isError": False, "content": [{"type": "text", "text": json.dumps({"batchId": "b1", "modelId": "default-id", "modelName": "Test", "modelSelection": "default", "timing": "unitTimed", "running": False, "files": [{"status": "saved"}]})}]}
     else:
         res = {}
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
@@ -208,6 +208,18 @@ def main():
             "revisedText": "第一次拉花失败了（笑声保留）", "speaker": "咖啡师"
         })
         assert rev_tr["ok"] and rev_tr["segment"]["manualOverride"] is True and rev_tr["segment"]["originalText"] == "第一次拉花失败了哈哈", rev_tr
+
+        again = client.call("manduo_transcribe_source", {
+            "assetVersionId": "av-coffee", "audioStreamIndex": 1, "startSec": 0.0, "durationSec": 4.0,
+            "asrCommand": sys.executable, "asrArgs": [str(mock_asr)], "modelId": "default-id"
+        })
+        assert not again["ok"] and again["code"] == "asr_protocol_error", again
+        again = client.call("manduo_transcribe_source", {
+            "assetVersionId": "av-coffee", "audioStreamIndex": 1, "startSec": 0.0, "durationSec": 4.0,
+            "asrCommand": sys.executable, "asrArgs": [str(mock_asr)]
+        })
+        assert again["ok"] and again["reusedAnalysis"] and again["analysisId"] == asr_ok["analysisId"], again
+        assert again["segments"][0] == rev_tr["segment"] and again["modelSelection"] == "default", again
 
         # T11 EventSearch (continuous shot + cacheHit + annotation merge + search)
         ev1 = client.call("manduo_index_events", {"assetVersionId": "av-coffee", "sampleFps": 2.0, "motionThreshold": 2.0})

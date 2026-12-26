@@ -24,5 +24,6 @@ elif __name__ == "__main__":
                 assert params["name"]=="any2text_status" and params["arguments"]["batchId"]=="local"
                 (dst/"clip.wav.srt").write_text("1\n00:00:00,500 --> 00:00:01,500\nTest line\n",encoding="utf8")
                 status=dict(batchId="local",total=1,running=False,files=[{"status":"saved"}])
+            status.update(modelId="fixture",modelName="Test",modelSelection="default",timing="unitTimed")
             result=dict(isError=False,content=[dict(type="text",text=json.dumps(status))])
         print(json.dumps(dict(jsonrpc="2.0",id=req["id"],result=result)),flush=True)

@@ -52,7 +52,7 @@ def serve(model_dir):
                     assert params["name"] == "any2text_status" and params["arguments"]["batchId"] == "local"
                 done = pending.done()
                 data = dict(batchId="local", running=not done, files=[pending.result()] if done else [],
-                            modelId="fixture-faster-whisper-small", total=1)
+                            modelId="fixture-faster-whisper-small", modelName="Test", modelSelection="explicit", timing="segmentTimed", total=1)
                 result = dict(isError=False, content=[dict(type="text", text=json.dumps(data))])
             print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
 

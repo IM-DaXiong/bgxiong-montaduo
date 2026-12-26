@@ -1,4 +1,5 @@
 #include "SpeechAnalysis.h"
+#include "application/AsrBatch.h"
 #include "common/PathUtf8.h"
 #include "project/Sha256.h"
 #include <algorithm>
@@ -154,6 +155,8 @@ struct RpcResult {
     std::string code;
     std::string message;
     std::string modelId;
+    std::string modelName;
+    std::string timing;
 };
 
 // Each child gets isolated roots. Concurrent jobs never mutate process-wide state.
@@ -182,7 +185,8 @@ RpcResult runAny2TextRpc(const std::string& command,
                          const std::filesystem::path& outDir,
                          const std::string& language,
                          const std::string& modelId,
-                         const std::atomic_bool* cancel) {
+                         const std::atomic_bool* cancel,
+                         nlohmann::json* catalog = nullptr) {
     auto environment=asrEnvironment(inDir,outDir);
     if (environment.empty()) return {false,false,false,"asr_environment_error","无法准备转写进程环境"};
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -259,6 +263,7 @@ RpcResult runAny2TextRpc(const std::string& command,
                 char tmp[4096];
                 DWORD got = 0;
                 if (!ReadFile(childStdoutR, tmp, std::min<DWORD>(avail, sizeof(tmp)), &got, nullptr) || got == 0) break;
+                if (readBuf.size() + got > 8*1024*1024) return {};
                 readBuf.append(tmp, got);
             } else {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -287,12 +292,26 @@ RpcResult runAny2TextRpc(const std::string& command,
         const auto text=rep["content"][0]["text"].get<std::string>();
         if (rep["isError"]!=false) return {{"error",text}};
         auto parsed=nlohmann::json::parse(text,nullptr,false);
+        if (tool=="models" && parsed.is_array()) return parsed;
         return parsed.is_object()?parsed:nlohmann::json::object();
     };
     auto detail=[](const nlohmann::json& result,const std::string& fallback) {
         return result.contains("error") && result["error"].is_string() && result["error"]!="" ?
             result["error"].get<std::string>():fallback;
     };
+
+    if (catalog) {
+        auto rows = callTool("models", nlohmann::json::object());
+        const bool term = shutdown(true);
+        if (!rows.is_array() || !std::all_of(rows.begin(), rows.end(), [](const auto& m) {
+                return m.is_object() && m.contains("id") && m["id"].is_string() && m["id"] != "" &&
+                    m.contains("name") && m["name"].is_string() && m.contains("isDefault") && m["isDefault"].is_boolean() &&
+                    m.contains("canPrepare") && m["canPrepare"].is_boolean() && m.contains("languages") &&
+                    m["languages"].is_array() && m.contains("timings") && m["timings"].is_array();
+            })) return {false,false,term,"asr_catalog_error",detail(rows,"比格熊识别模型列表不完整")};
+        *catalog = std::move(rows);
+        return {true,false,term,"ok","ok"};
+    }
 
     nlohmann::json params={{"inputDir","."},{"outputDir","."},{"language",language}};
     if (!modelId.empty()) params["modelId"]=modelId;
@@ -302,8 +321,17 @@ RpcResult runAny2TextRpc(const std::string& command,
         bool term = shutdown(true);
         return {false, false, term, "asr_start_failed", detail(startRes,"请启动比格熊并检查已安装的本地转写模型")};
     }
-    const std::string batchId=startRes["batchId"];
-    const auto activeModel=startRes["modelId"].is_string()?startRes["modelId"].get<std::string>():std::string{};
+    const auto identity = [](const nlohmann::json& row) {
+        auto text = [&](const char* name) {
+            const auto entry = row.find(name);
+            return entry!=row.end() && entry->is_string() ? entry->get<std::string>() : std::string{};
+        };
+        return AsrBatch{text("batchId"),text("modelId"),text("modelName"),text("modelSelection"),text("timing")};
+    };
+    const auto batch = identity(startRes);
+    const auto& activeModel = batch.modelId;
+    if (!batch.validFor(modelId))
+        return {false,false,shutdown(true),"asr_protocol_error","识别模型回执不完整或选择方式不符",activeModel};
     if (!modelId.empty() && modelId!=activeModel)
         return {false,false,shutdown(true),"asr_model_mismatch","转写服务返回了其他模型，请核对所选模型。",activeModel};
 
@@ -321,9 +349,8 @@ RpcResult runAny2TextRpc(const std::string& command,
             return {false, true, term, "timeout", "ASR polling timed out"};
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        res = callTool("status", {{"batchId", batchId}});
-        if (res["batchId"]!=batchId || !res["running"].is_boolean() ||
-            (res.contains("modelId") && res["modelId"]!=activeModel)) {
+        res = callTool("status", {{"batchId", batch.batchId}});
+        if (!res["running"].is_boolean() || identity(res)!=batch) {
             bool term = shutdown(true);
             return {false, false, term, "asr_disconnected", detail(res,"转写连接中断，请检查比格熊后重试。"),activeModel};
         }
@@ -344,11 +371,34 @@ RpcResult runAny2TextRpc(const std::string& command,
     if (item.contains("output") && (!item["output"].is_string() ||
         !std::filesystem::equivalent(srt,pathFromUtf8(item["output"].get<std::string>()),ec)))
         return {false,false,term,"asr_output_mismatch","转写字幕与本次任务不匹配。",activeModel};
-    return {true, false, term, "ok", "ok",activeModel};
+    return {true, false, term, "ok", "ok", activeModel, batch.modelName, batch.timing};
 }
 #endif
 
+std::string configuredAny2Text() {
+#ifdef _WIN32
+    if (const auto* command = _wgetenv(L"MANDUO_ANY2TEXT"); command && *command) return pathToUtf8(command);
+#else
+    if (const auto* command = std::getenv("MANDUO_ANY2TEXT"); command && *command) return command;
+#endif
+    return {};
+}
+
 }  // namespace
+
+nlohmann::json listSpeechModels() {
+#ifdef _WIN32
+    const auto command = configuredAny2Text();
+    if (command.empty()) return {{"ok",false},{"code","asr_service_unavailable"},{"message","请配置比格熊 Any2Text 入口"}};
+    nlohmann::json models;
+    const auto result = runAny2TextRpc(command, {"--mcp"}, pathFromUtf8(command).parent_path(),
+        {}, {}, {}, {}, nullptr, &models);
+    if (!result.ok) return {{"ok",false},{"code",result.code},{"message",result.message}};
+    return {{"ok",true},{"models",std::move(models)}};
+#else
+    return {{"ok",false},{"code","unsupported_platform"}};
+#endif
+}
 
 nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
                                  const SpeechAnalysisOptions& opts,
@@ -361,14 +411,7 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     if (!std::filesystem::exists(mediaPath)) {
         return {{"ok", false}, {"code", "media_offline"}, {"message", "media file does not exist"}};
     }
-    std::string resolvedCommand = opts.asrCommand;
-    if (resolvedCommand.empty()) {
-#ifdef _WIN32
-        if (const auto* envCmd = _wgetenv(L"MANDUO_ANY2TEXT"); envCmd && *envCmd) resolvedCommand=pathToUtf8(envCmd);
-#else
-        if (const char* envCmd = std::getenv("MANDUO_ANY2TEXT"); envCmd && *envCmd) resolvedCommand=envCmd;
-#endif
-    }
+    const auto resolvedCommand = opts.asrCommand.empty() ? configuredAny2Text() : opts.asrCommand;
     if (resolvedCommand.empty()) {
         return {{"ok", false}, {"code", "asr_service_unavailable"},
                 {"message", "no ASR service command configured (user-initiated Any2Text endpoint required)"}};
@@ -467,10 +510,9 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     capabilityGaps.push_back("word_alignment");
     capabilityGaps.push_back("speaker_diarization");
 
-    const std::string keyInput = opts.assetVersionId + "|" + std::to_string(opts.audioStreamIndex) + "|" +
-                                 std::to_string(static_cast<int64_t>(s0 * 1000)) + "|" +
-                                 std::to_string(static_cast<int64_t>(opts.durationSec * 1000)) + "|" + opts.language +
-                                 (opts.modelId.empty()?std::string{}:"|"+opts.modelId);
+    // A different model or recognition result is a distinct take. Identical takes retain human edits.
+    const auto keyInput = nlohmann::json::array({opts.assetVersionId, opts.audioStreamIndex,
+        s0, opts.durationSec, opts.language, rpcRes.modelId, segments}).dump();
     const std::string analysisId = "speech-" + project::sha256Bytes(keyInput).substr(0, 16);
 
     nlohmann::json payload = {
@@ -479,6 +521,9 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
         {"audioStreamIndex", opts.audioStreamIndex},
         {"language", opts.language},
         {"modelId",rpcRes.modelId},
+        {"modelName",rpcRes.modelName},
+        {"modelSelection",opts.modelId.empty() ? "default" : "explicit"},
+        {"requestedTiming",rpcRes.timing},
         {"startSec", s0},
         {"durationSec", opts.durationSec},
         {"transcript", fullText},
@@ -499,7 +544,17 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
         const double endSec = segments.back().value("endSec", s0 + opts.durationSec);
         rec.endPts = static_cast<int64_t>(endSec * 1000.0);
         rec.payload = payload.dump();
-        store.upsertAnalysis(rec);
+        if (!store.upsertAnalysis(rec, false)) {
+            auto saved = store.getAnalysis(analysisId);
+            if (!saved || saved->kind!="speech_transcript" || saved->assetVersionId!=opts.assetVersionId)
+                return {{"ok",false},{"code","analysis_conflict"},{"message","无法读取已有转写"}};
+            auto existing = nlohmann::json::parse(saved->payload, nullptr, false);
+            if (!existing.is_object() || !existing["segments"].is_array() || !existing["transcript"].is_string())
+                return {{"ok",false},{"code","invalid_payload"},{"message","已有转写内容不可用"}};
+            payload["segments"] = std::move(existing["segments"]);
+            payload["transcript"] = std::move(existing["transcript"]);
+            payload["reusedAnalysis"] = true;
+        }
     }
 
     payload["ok"] = true;

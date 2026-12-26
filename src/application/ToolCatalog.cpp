@@ -1094,6 +1094,8 @@ Json handle(const Json& request, ServerState& state) {
                {"endFrame", {{"type", "integer"}, {"minimum", 1}}}}},
              {"required", Json::array({"beginFrame", "endFrame"})}},
             true);
+        add("manduo_asr_models", "List BGXiong local ASR models, isDefault and canPrepare without loading a model.",
+            emptyObjectSchema(), true);
         add("manduo_transcribe_source", "T10: Extract a selected audio stream & range and run user-initiated Any2Text ASR, saving transcript/segments to analysis.",
             {{"type", "object"},
              {"properties",
@@ -1102,7 +1104,7 @@ Json handle(const Json& request, ServerState& state) {
                {"startSec", {{"type", "number"}, {"minimum", 0}}},
                {"durationSec", {{"type", "number"}, {"minimum", 0}}},
                {"language", {{"type", "string"}}},
-               {"modelId", {{"type", "string"}, {"minLength", 1}, {"description", "Optional installed model ID from any2text_models."}}},
+               {"modelId", {{"type", "string"}, {"minLength", 1}, {"description", "Omit for the BGXiong default. An explicit ID from manduo_asr_models must match exactly."}}},
                {"asrCommand", {{"type", "string"}}},
                {"asrArgs", {{"type", "array"}, {"items", {{"type", "string"}}}}},
                {"saveToAnalysis", {{"type", "boolean"}}},
@@ -3013,6 +3015,8 @@ Json handle(const Json& request, ServerState& state) {
                                            seq.revision, arguments, res);
                 res["jobId"] = jid;
                 result = okCall(res);
+            } else if (name == "manduo_asr_models") {
+                result = okCall(manduo::application::listSpeechModels());
             } else if (name == "manduo_transcribe_source") {
                 auto& store = requireSession(state)->store();
                 manduo::application::SpeechAnalysisOptions opts;

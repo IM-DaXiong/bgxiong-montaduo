@@ -1,4 +1,5 @@
 #pragma once
+#include "application/AsrBatch.h"
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -67,17 +68,25 @@ inline QString run(const QString& service,const QStringList& arguments,const QSt
     auto call=[&](QString name,QJsonObject args) {
         auto reply=rpc("tools/call",{{"name","any2text_"+name},{"arguments",args}});
         auto rows=reply["content"].toArray();
-        if (reply["isError"].toBool(true) || rows.isEmpty()) return QJsonObject{};
+        if (rows.isEmpty()) return QJsonObject{};
+        if (reply["isError"].toBool(true)) return QJsonObject{{"error", rows.first().toObject()["text"]}};
         return QJsonDocument::fromJson(rows.first().toObject()["text"].toString().toUtf8()).object();
     };
     auto result=call("start",{{"inputDir","."},{"outputDir","."},{"language",language}});
-    auto id=result["batchId"].toString();
-    if (id.isEmpty() || result["total"].toInt()!=1) return "请启动比格熊并检查该语言的本地转写模型";
+    auto identity=[](const QJsonObject& row) {
+        return application::AsrBatch{row["batchId"].toString().toStdString(),row["modelId"].toString().toStdString(),
+            row["modelName"].toString().toStdString(),row["modelSelection"].toString().toStdString(),
+            row["timing"].toString().toStdString()};
+    };
+    const auto batch=identity(result);
+    if (!result["error"].toString().isEmpty()) return result["error"].toString();
+    if (!batch.validFor({}) || result["total"].toInt()!=1 || !result["running"].isBool())
+        return "请启动比格熊并检查该语言的本地默认识别模型";
     clock.restart();
     while (!cancel && result["running"].toBool() && clock.elapsed()<3600000) {
         for (int i=0;i<10 && !cancel;++i) QThread::msleep(100);
-        result=call("status",{{"batchId",id}});
-        if (result["batchId"].toString()!=id) return "转写连接中断，请检查比格熊后重试";
+        result=call("status",{{"batchId",QString::fromStdString(batch.batchId)}});
+        if (!result["running"].isBool() || identity(result)!=batch) return "转写连接中断，请检查比格熊后重试";
     }
     auto files=result["files"].toArray();
     const QFileInfo srt(out+"/clip.wav.srt");

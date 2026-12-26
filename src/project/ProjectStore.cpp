@@ -2173,7 +2173,7 @@ std::vector<SearchHit> ProjectStore::search(const SearchQuery& query) const {
 }
 
 
-void ProjectStore::upsertAnalysis(const AnalysisRecord& record) {
+bool ProjectStore::upsertAnalysis(const AnalysisRecord& record, bool replaceExisting) {
     std::lock_guard lock(*mutex_);
     Transaction tx(db_.get());
     auto stmt = prepare(db_.get(),
@@ -2182,7 +2182,7 @@ void ProjectStore::upsertAnalysis(const AnalysisRecord& record) {
                         "ON CONFLICT(analysis_id) DO UPDATE SET asset_version_id=excluded.asset_version_id, "
                         "kind=excluded.kind, algorithm_version=excluded.algorithm_version, confidence=excluded.confidence, "
                         "start_pts=excluded.start_pts, end_pts=excluded.end_pts, time_base_num=excluded.time_base_num, "
-                        "time_base_den=excluded.time_base_den, payload=excluded.payload");
+                        "time_base_den=excluded.time_base_den, payload=excluded.payload WHERE ?");
     bindText(stmt.get(), 1, record.analysisId);
     bindText(stmt.get(), 2, record.assetVersionId);
     bindText(stmt.get(), 3, record.kind);
@@ -2193,8 +2193,11 @@ void ProjectStore::upsertAnalysis(const AnalysisRecord& record) {
     bindInt64(stmt.get(), 8, record.timeBase.num);
     bindInt64(stmt.get(), 9, record.timeBase.den);
     bindText(stmt.get(), 10, record.payload);
+    bindInt64(stmt.get(), 11, replaceExisting ? 1 : 0);
     check(sqlite3_step(stmt.get()), db_.get(), "analysis upsert");
+    const bool written = sqlite3_changes(db_.get()) != 0;
     tx.commit();
+    return written;
 }
 
 static AnalysisRecord readAnalysisRow(sqlite3_stmt* stmt) {
