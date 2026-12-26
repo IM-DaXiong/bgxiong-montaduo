@@ -81,6 +81,7 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
         out.channels = codec->ch_layout.nb_channels;
     }
     auto* stream = raw->streams[out.video ? v : a];
+    out.streamBitRate = stream->codecpar->bit_rate;
     out.fps = projectRate;
     if (out.video) {
         const auto* codec = stream->codecpar;
@@ -102,6 +103,9 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
             return out;
         }
         AVRational rate = av_guess_frame_rate(raw,stream,nullptr);
+        const auto average = stream->avg_frame_rate;
+        if (average.num>0 && average.den>0) out.measuredFps=av_q2d(average);
+        else if (rate.num>0 && rate.den>0) out.measuredFps=av_q2d(rate);
         if (rate.num>0 && rate.den>0 && av_q2d(rate)>=1 && av_q2d(rate)<=240)
             out.fps=Rational::reduced(rate.num,rate.den);
         out.variable = stream->avg_frame_rate.num>0 && stream->r_frame_rate.num>0 &&

@@ -340,9 +340,12 @@ Rectangle {
                 objectName: "binAsset"
                 property string assetId: modelData.assetVersionId || ""
                 HoverHandler { id: nameHover }
-                MdToolTip { anchorItem: parent; text: modelData.displayName || ""; interested: nameHover.hovered && !ghost.visible; pressed: false }
+                property string probedDetails: ""
+                readonly property string description: [modelData.versionLabel, probedDetails || modelData.mediaDetails, modelData.mood]
+                    .filter(value => !!value).join(" · ")
+                MdToolTip { anchorItem: parent; text: (modelData.displayName || "") + "\n" + row.description; interested: nameHover.hovered && !ghost.visible; pressed: false }
                 width: ListView.view.width
-                height: 52
+                height: Math.max(52, details.implicitHeight + 32)
                 color: (root.selected.length ? root.selected.includes(row.assetId) : backend.selectedAssetId === row.assetId) ? backend.displaySkin.selectedRow : (index % 2 ? backend.displaySkin.bgTrack : backend.displaySkin.bgSunken)
                 Row {
                     anchors.fill: parent
@@ -366,15 +369,26 @@ Rectangle {
                             property string requested:""
                             function updateDemand() {
                                 if (wanted===requested || !backend) return
-                                if (requested) backend.requestThumb(requested,false)
+                                if (requested) {
+                                    backend.requestThumb(requested,false)
+                                    backend.requestBinInfo(requested,false)
+                                }
+                                row.probedDetails=""
                                 requested=wanted
-                                if (requested) backend.requestThumb(requested,true)
+                                if (requested) {
+                                    backend.requestThumb(requested,true)
+                                    backend.requestBinInfo(requested,true)
+                                }
                             }
                             Component.onCompleted:updateDemand()
                             onWantedChanged:updateDemand()
-                            Component.onDestruction:if (backend && requested) backend.requestThumb(requested,false)
+                            Component.onDestruction:if (backend && requested) {
+                                backend.requestThumb(requested,false)
+                                backend.requestBinInfo(requested,false)
+                            }
                             Connections {
                                 target: backend
+                                function onBinInfoReady(id,info) { if (id===thumb.wanted) row.probedDetails=info }
                                 function onThumbReady(id,url) { if (id===thumb.key) thumb.source=url }
                             }
                             fillMode: Image.PreserveAspectCrop
@@ -421,7 +435,17 @@ Rectangle {
                             Keys.onEscapePressed: { text = modelData.alias || ""; visible = false }
                             onFocusChanged: if (!focus) visible = false
                         }
-                        Text { text: (modelData.versionLabel || "") + "  " + (modelData.assetVersionId || "") + (modelData.mood ? (" · " + modelData.mood) : ""); color: backend.displaySkin.textMuted; font.pixelSize: 10; elide: Text.ElideRight; width: parent.width }
+                        Text {
+                            id: details
+                            objectName: "binMediaDetails"
+                            width: parent.width
+                            text: row.description.replace(/ · /g, "   ").replace(/ (fps|[Mk]b\/s)/g, "\u00a0$1")
+                            color: backend.displaySkin.textMuted
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                        }
                     }
                 }
                 AssetDragArea {

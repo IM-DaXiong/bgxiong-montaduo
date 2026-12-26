@@ -2,6 +2,7 @@
 #include "application/Session.h"
 #include "AgentRunMonitor.h"
 #include "project/ProjectStore.h"
+#include <QCache>
 #include <QImage>
 #include <QProcess>
 #include <QQueue>
@@ -240,6 +241,7 @@ public:
     Q_INVOKABLE QString assetThumbUrl(const QString& assetVersionId);
     Q_INVOKABLE QString assetThumbPath(const QString& assetVersionId) const;
     Q_INVOKABLE QString ensureBinThumbs();
+    Q_INVOKABLE void requestBinInfo(const QString& id, bool visible);
     Q_INVOKABLE void requestThumb(const QString& id, bool visible);
     Q_INVOKABLE void minimizeMainWindow();
     Q_INVOKABLE QVariantMap beginSourceDrag();
@@ -360,6 +362,7 @@ public:
 
 signals:
     void stripReady(const QString& id);
+    void binInfoReady(const QString& id, const QString& info);
     void thumbReady(const QString& id,const QString& url);
     void projectChanged();
     void playingChanged();
@@ -408,6 +411,10 @@ private:
     QString cachedThumbUrl(const montaduo::project::AssetVersionRecord& rec) const;
     QHash<QString,int> thumbUsers_;
     QStringList thumbQueue_;
+    QCache<QString,QString> binInfoCache_{512};
+    QStringList binInfoQueue_;
+    bool binInfoRunning_{};
+    void nextBinInfo();
     QSet<QString> pendingStrips_;
     const montaduo::Sequence& viewSequence() const;
     int labelRevision_{};

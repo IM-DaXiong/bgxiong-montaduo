@@ -1083,6 +1083,8 @@ static int runThumbCacheSelfTest(Backend& backend) {
     return 0;
 }
 
+static bool waitUntil(Backend&, const std::function<bool()>&, int);
+
 static int runBinSelfTest(Backend& backend) {
     const QString dir = QDir::temp().filePath(QStringLiteral("montaduo-self-test-bin"));
     QDir(dir).removeRecursively();
@@ -1115,6 +1117,24 @@ static int runBinSelfTest(Backend& backend) {
     auto page=[&](QString filters,int limit=50,int offset=0,QString text={}) {
         return QJsonDocument::fromJson(backend.binJson("current",text,limit,offset,filters).toUtf8()).array();
     };
+    QHash<QString,QString> details;
+    QObject receiver;
+    QObject::connect(&backend,&Backend::binInfoReady,&receiver,
+                     [&](const QString& id,const QString& info){ details.insert(id,info); });
+    for (const auto& value:current) {
+        const auto asset=value.toObject();
+        const auto id=asset["assetVersionId"].toString();
+        const auto name=QFileInfo(asset["path"].toString()).fileName();
+        if (name!="lake.mp4" && name!="air.wav") continue;
+        if (!asset["mediaDetails"].toString().startsWith("00:08")) return 142;
+        backend.requestBinInfo(id,true);
+        if (!waitUntil(backend,[&]{return details.contains(id);},5000)) return 142;
+        const auto info=details.value(id);
+        std::cout << name.toStdString() << " " << info.toStdString() << std::endl;
+        if (name=="lake.mp4" && info!=QStringLiteral("00:08 · 768×432 · 24 fps · 282 kb/s")) return 142;
+        if (name=="air.wav" && info!=QStringLiteral("00:08 · 353 kb/s")) return 142;
+    }
+    if (details.isEmpty()) return 142;
     QStringList pair;
     for (int i:{0,1}) pair<<current.at(i).toObject().value("assetVersionId").toString();
     if (page("{}",1,1).first()!=current.at(1) || !page("{}",1,999).empty()

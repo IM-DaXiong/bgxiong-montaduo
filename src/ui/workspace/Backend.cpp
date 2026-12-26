@@ -4692,6 +4692,79 @@ bool Backend::writeAssetThumb(const montaduo::project::AssetVersionRecord& rec) 
     return generateThumb(rec,thumbCacheDir(),{session_->store().frameRateNum(),session_->store().frameRateDen()},skinToken("accent"));
 }
 
+namespace {
+QString binDetails(double seconds, int width, int height, double fps, qint64 bitrate, qint64 bytes) {
+    QStringList parts;
+    if (seconds>0 && seconds<1e12) {
+        const auto cs=qMax<qint64>(1,qRound64(seconds*100));
+        QString time=QStringLiteral("%1:%2").arg(cs/6000%60,2,10,QChar('0')).arg(cs/100%60,2,10,QChar('0'));
+        if (cs>=360000) time=QString::number(cs/360000)+":"+time;
+        if (cs%100) time+=QStringLiteral(".%1").arg(cs%100,2,10,QChar('0'));
+        parts << time;
+    }
+    if (width>0 && height>0) parts << QStringLiteral("%1×%2").arg(width).arg(height);
+    if (fps>0) parts << QString::number(fps,'g',5)+" fps";
+    const double rate=bitrate>0 ? double(bitrate) : seconds>0 ? bytes*8.0/seconds : 0;
+    if (rate>0) {
+        const auto label=rate>=1e6 ? QString::number(rate/1e6,'g',3)+" Mb/s"
+                                   : QString::number(rate/1e3,'g',3)+" kb/s";
+        parts << (bitrate>0 ? label : QStringLiteral("总约 ")+label);
+    }
+    return parts.join(QStringLiteral(" · "));
+}
+}
+
+void Backend::requestBinInfo(const QString& id,bool visible) {
+    binInfoQueue_.removeAll(id);
+    if (!visible || id.isEmpty()) return;
+    binInfoQueue_.append(id);
+    QTimer::singleShot(0,this,&Backend::nextBinInfo);
+}
+
+void Backend::nextBinInfo() {
+#ifdef MONTADUO_HAS_MEDIA
+    if (binInfoRunning_ || !session_) return;
+    while (!binInfoQueue_.isEmpty()) {
+        const auto id=binInfoQueue_.takeFirst();
+        const auto rec=session_->store().getAsset(id.toStdString());
+        if (!rec || !rec->originalPath || rec->kind==montaduo::project::MediaKind::Image) continue;
+        const auto path=QString::fromStdString(*rec->originalPath);
+        const QFileInfo file(path);
+        if (!file.isFile()) continue;
+        const auto bytes=file.size();
+        const auto key=path+"|"+QString::number(bytes)+"|"+QString::number(file.lastModified().toMSecsSinceEpoch());
+        if (const auto cached=binInfoCache_.object(key)) {
+            emit binInfoReady(id,*cached);
+            continue;
+        }
+        binInfoRunning_=true;
+        auto* task=new QFutureWatcher<QString>(this);
+        connect(task,&QFutureWatcher<QString>::finished,this,[this,task,id,key,rec,session=session_] {
+            binInfoRunning_=false;
+            task->deleteLater();
+            const auto info=task->result();
+            if (!info.isEmpty() && session==session_) {
+                binInfoCache_.insert(key,new QString(info));
+                const auto latest=session_->store().getAsset(id.toStdString());
+                if (latest && latest->originalPath==rec->originalPath && latest->sha256==rec->sha256)
+                    emit binInfoReady(id,info);
+            }
+            nextBinInfo();
+        });
+        task->setFuture(QtConcurrent::run([path,bytes]()->QString {
+            try {
+                auto info=montaduo::media::probeLocal(std::filesystem::path(path.toStdWString()));
+                if (!info.video && !info.audio) return {};
+                if (std::abs(info.rotation)%180==90) std::swap(info.width,info.height);
+                return binDetails(info.duration*info.timeBase.toDouble(),info.width,info.height,
+                                  info.measuredFps,info.streamBitRate,bytes);
+            } catch (...) { return {}; }
+        }));
+        break;
+    }
+#endif
+}
+
 void Backend::requestThumb(const QString& id,bool visible) {
     if (id.isEmpty()) return;
     if (!visible) {
@@ -4908,6 +4981,10 @@ QString Backend::binJson(const QString& scope, const QString& text,int limit,int
             if (rec->mood) o.insert("mood", QString::fromStdString(*rec->mood));
             if (rec->intent) o.insert("intent", QString::fromStdString(*rec->intent));
             o.insert("durationFrames", rec->frames(fps));
+            const double seconds=rec->kind && rec->kind!=montaduo::project::MediaKind::Image
+                ? rec->durationTicks*rec->timeBase.toDouble() : 0;
+            o.insert("mediaDetails",binDetails(seconds,rec->width.value_or(0),rec->height.value_or(0),
+                                               0,0,rec->byteSize.value_or(0)));
             const auto thumb = cachedThumbUrl(*rec);
             if (!thumb.isEmpty()) o.insert("thumbUrl", thumb);
         }

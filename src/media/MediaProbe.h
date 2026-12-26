@@ -10,6 +10,8 @@ struct SourceInfo {
     int64_t start{}, duration{};
     int frames{}, width{}, height{}, rotation{}, sampleRate{}, channels{};
     bool video{}, audio{}, still{}, variable{};
+    double measuredFps{};
+    int64_t streamBitRate{};
 };
 std::vector<int64_t> presentationTimes(const std::filesystem::path&, const SourceInfo&);
 struct AudioStreamInfo {
