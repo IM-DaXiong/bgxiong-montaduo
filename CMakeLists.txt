@@ -154,7 +154,7 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
   target_include_directories(manduo_media PRIVATE "${MD_AV_HEADERS}")
   target_link_libraries(manduo_media PUBLIC manduo_project PRIVATE SDL2::SDL2 "${MD_avformat}" "${MD_avcodec}" "${MD_avutil}")
   if(MANDUO_HAVE_QT)
-    target_sources(manduo_media PRIVATE src/application/MotionCards.cpp)
+    target_sources(manduo_media PRIVATE src/application/MotionCards.cpp src/application/MotionProjectBridge.cpp)
     target_compile_definitions(manduo-mcp PRIVATE MANDUO_MOTION_CARDS)
     target_link_libraries(manduo_media PRIVATE Qt6::Gui)
     target_link_libraries(manduo-cli PRIVATE Qt6::Gui)
@@ -222,6 +222,7 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdEpisodeContext.qml
       src/ui/shared/qml/MdDialog.qml
       src/ui/shared/qml/MdCaptions.qml
+      src/ui/shared/qml/MdMotionProject.qml
       src/ui/shared/qml/MdMenu.qml
       src/ui/shared/qml/MdTransportButton.qml
       src/ui/shared/qml/MdIconButton.qml

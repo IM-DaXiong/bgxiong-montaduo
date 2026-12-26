@@ -7,6 +7,7 @@
 #ifdef MANDUO_HAS_MEDIA
 #include "media/CutWriteback.h"
 #include "application/ShotAnalysis.h"
+#include "application/MotionProjectClient.h"
 #include "media/Engine.h"
 #endif
 #include <fstream>
@@ -79,7 +80,7 @@ int main(int argc, char** argv) {
 
     try {
         if (argc < 2) {
-            std::cerr << "manduo-cli create|open|status|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|package|collect|relink|import-canvas|episode-context|asset-detail|set-asset-intent|seed-index|detect-cuts|apply-cuts|list-analysis\n";
+            std::cerr << "manduo-cli create|open|status|motion|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|package|collect|relink|import-canvas|episode-context|asset-detail|set-asset-intent|seed-index|detect-cuts|apply-cuts|list-analysis\n";
             return 1;
         }
         const std::string cmd = argv[1];
@@ -191,6 +192,14 @@ int main(int argc, char** argv) {
         require(3, cmd + " <dir> ...");
         auto session = SessionRegistry::instance().openExisting(manduo::pathFromUtf8(argv[2]));
         auto& store = session->store();
+#ifdef MANDUO_CAPTIONS
+        if (cmd == "motion") {
+            if (argc != 4) return fail("motion_usage", "manduo-cli motion <project> <request.json|->");
+            const auto out = manduo::MotionProjectClient::request(store, Json::parse(slurp(argv[3])));
+            std::cout << out.dump() << "\n";
+            return out.value("ok",false) ? 0 : 2;
+        }
+#endif
         if (cmd == "open" || cmd == "status") {
             Json out = {{"ok", true},
                         {"projectId", session->projectId()},

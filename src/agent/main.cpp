@@ -11,6 +11,7 @@
 #ifdef MANDUO_HAS_MEDIA
 #include "media/CutWriteback.h"
 #include "application/MotionCards.h"
+#include "application/MotionProjectClient.h"
 #include "media/MediaRead.h"
 #include "media/QualityCheck.h"
 #include "application/DeliveryCheck.h"
@@ -60,7 +61,10 @@ constexpr auto motionInstructions =
     "模板由单独连接的比格熊 Creator 提供；先在其可用工具中查 motion.library.list，"
     "按模板字段改图卡，用 motion.scene.save 保存，预览、渲染并用 motion.bundle.export 导出。"
 #ifdef MANDUO_MOTION_CARDS
-    "使用本机 manduo_import_motion_card 导入图卡，预演后再提交。"
+    "打开工程后，先用 manduo_motion_project 的 capabilities 查可用权限和操作。"
+    "local.media 查本地素材，local.references 查已有卡，混搭和视频截取可选。"
+    "先查 motion.project.get 或已有方案，再预演，不默认收费或重复选片。"
+    "使用本机 manduo_import_motion_card 导入图卡，预演后再提交，motion.storage.reconcile 核对保护。"
 #endif
     "未连接 Creator 时可以继续独立剪辑。";
 
@@ -68,6 +72,7 @@ Json motionCapabilities() {
     Json info{{"optional", true}, {"provider", "BGXiong Creator"}, {"providerConnection", "check_in_client"},
               {"instructions", motionInstructions}, {"guide", "manduo://docs/connect"}};
 #ifdef MANDUO_MOTION_CARDS
+    info["projectTool"] = "manduo_motion_project";
     info["importTool"] = "manduo_import_motion_card";
     info["inputProfile"] = "transparent-png-sequence";
     info["editTools"] = {"manduo_preview_edit", "manduo_commit_edit", "manduo_dump_sequence", "manduo_undo"};
@@ -487,6 +492,20 @@ Json handle(const Json& request, ServerState& state) {
             false);
         add("manduo_capabilities", "List compile-time and runtime capabilities and the optional BGXiong motion template workflow.", emptyObjectSchema(), true);
 #ifdef MANDUO_MOTION_CARDS
+        add("manduo_motion_project",
+            "Inspect capabilities or local.media/local.references in the open project. "
+            "For a discovered motion.* action pass its Creator input as params, plus the current "
+            "Manduo projectId, sequenceId and expectedRevision outside params. motion.project.open "
+            "binds the current sequence. motion.storage.reconcile derives references locally. "
+            "Select existing Manduo assetIds for motion.packaging.media.index. For motion.packaging.preview "
+            "supply motionProjectId/sourceId/packagingPlanId/planRevision/draftRevision. Target comes from "
+            "the open sequence. Only after confirmation, call local.place with the same params and confirmedBundleId. "
+            "Retry reconciliation after reconnect, never replay a delivery.",
+            {{"type","object"},{"properties",{
+                {"action",{{"type","string"},{"minLength",1}}},
+                {"projectId",{{"type","string"}}},{"sequenceId",{{"type","string"}}},
+                {"expectedRevision",{{"type","integer"},{"minimum",0}}},{"params",{{"type","object"}}}}},
+             {"required",Json::array({"action"})},{"additionalProperties",false}},false);
         add("manduo_import_motion_card",
             "Optional BGXiong motion template. In the connected Creator service, discover motion.library.list, "
             "edit a scene, render a silent transparent PNG sequence at matching dimensions and frame rate, "
@@ -1584,6 +1603,14 @@ Json handle(const Json& request, ServerState& state) {
                                  {"cutWriteback", compiledMedia ? Json::array({"detect_cuts", "apply_cuts_preview", "apply_cuts_commit"})
                                                                 : Json::array()}});
 #ifdef MANDUO_MOTION_CARDS
+            } else if (name == "manduo_motion_project") {
+                auto& session = requireSession(state);
+                const auto action = arguments.value("action", "");
+                const bool edit = action=="local.place" || (manduo::MotionProjectClient::isAllowedHostAction(action)
+                                  && !manduo::MotionProjectClient::readOnlyAction(action));
+                if (auto blocked = managedBlock(*session, "", "", false); edit && blocked.is_object())
+                    result = blocked;
+                else result = okCall(manduo::MotionProjectClient::request(session->store(), arguments));
             } else if (name == "manduo_import_motion_card") {
                 auto& session = requireSession(state);
                 if (Json blocked = managedBlock(*session, "", "", false); blocked.is_object()) {

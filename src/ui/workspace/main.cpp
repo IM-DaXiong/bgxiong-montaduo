@@ -3035,7 +3035,7 @@ int main(int argc, char* argv[]) {
     }
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
 
-    const bool anySelfTest = selfTest || selfTestLaunch || selfTestEdits || selfTestActions || selfTestSkin
+    const bool anySelfTest = selfTest || selfTestLaunch || arguments.contains("--self-test-motion") || selfTestEdits || selfTestActions || selfTestSkin
         || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch || selfTestCanvasSync || selfTestTimeline || selfTestTooltip || selfTestMove;
     if (!openPath.isEmpty()) {
         if (backend.openProject(openPath)
@@ -3049,6 +3049,43 @@ int main(int argc, char* argv[]) {
     else if (!hostCanvas.isEmpty()) QTimer::singleShot(0, &backend, [&backend, hostCanvas]() {
         backend.openHostCanvas(hostCanvas);
     });
+    // Drive the real QML and Creator transport on an explicitly opened project.
+    // This probe only reads. It never creates a draft or performs a delivery.
+    if (arguments.contains("--self-test-motion")) {
+        const int i = arguments.indexOf("--self-test-motion");
+        if (backend.projectPath().isEmpty() || engine.rootObjects().isEmpty() || i+1>=arguments.size()) return 410;
+        auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());
+        if (!win) return 411;
+        win->resize(1024,700);
+        win->show();
+        auto* dialog=win->findChild<QObject*>("motionProjectDialog");
+        if (!dialog || !QMetaObject::invokeMethod(dialog,"open")) return 412;
+        auto settled=[&]{
+            return waitUntil(backend,[&]{
+                return dialog->property("opened").toBool() && dialog->property("busy").toString().isEmpty()
+                       && !dialog->property("status").toString().isEmpty();
+            },65000);
+        };
+        if (!settled()) return 413;
+        if (i+3<arguments.size()) {
+            auto* project=dialog->findChild<QObject*>("motionProjectId");
+            auto* source=dialog->findChild<QObject*>("motionSourceId");
+            auto* read=dialog->findChild<QObject*>("readMotionDraft");
+            if (!project || !source || !read) return 414;
+            project->setProperty("text",arguments.at(i+2));
+            source->setProperty("text",arguments.at(i+3));
+            if (!read->property("enabled").toBool() || !QMetaObject::invokeMethod(read,"click") || !settled()) return 415;
+        }
+        auto* title=dialog->findChild<QObject*>("motionTitle");
+        auto* save=dialog->findChild<QObject*>("saveMotionDraft");
+        if (!title || !save) return 416;
+        std::cout << nlohmann::json({{"status",dialog->property("status").toString().toStdString()},
+            {"title",title->property("text").toString().toStdString()},
+            {"revision",dialog->property("draftRevision").toInt()},
+            {"canSave",save->property("enabled").toBool()}}).dump() << std::endl;
+        app.processEvents();
+        return win->grabWindow().save(arguments.at(i+1)) ? 0 : 417;
+    }
     if (arguments.contains("--self-test-sync-dialog")) {
         CanvasActivity idle;
         if (idle.expired(599999) || !idle.advance({{"phase","probe"},{"done",3}},599999)

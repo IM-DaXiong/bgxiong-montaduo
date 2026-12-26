@@ -8,6 +8,7 @@ import Manduo
 ApplicationWindow {
     id: root
     objectName: "mainWindow"
+    MdMotionProject { id: motion; anchors.centerIn: parent; width: Math.min(root.width-32,700) }
     MdCaptions { id: subtitles; anchors.centerIn: parent; width: Math.min(root.width-32,930); height: Math.min(root.height-32,590) }
     MdDialog {
         id: syncDialog
@@ -368,6 +369,7 @@ ApplicationWindow {
                         Action { text: "新建工程"; onTriggered: projectFormat.open() }
                         Action { text: "更改帧率并另存"; enabled: !backend.canvasBusy && backend.projectPath.length>0; onTriggered: rateDialog.open() }
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
+                        Action { text: "动态模板…"; enabled: backend.projectPath.length > 0; onTriggered: motion.open() }
                         Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
                         Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
                         Action { text: "另存工程副本"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt() }

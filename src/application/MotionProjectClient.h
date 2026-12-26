@@ -7,6 +7,8 @@
 
 namespace manduo {
 
+namespace project { class ProjectStore; }
+
 struct MotionProjectSummary {
     std::string motionProjectId;
     std::string sourceId;
@@ -25,6 +27,9 @@ struct QueuedMotionReceipt {
 
 class MotionProjectClient {
 public:
+    // Available on Qt builds that can import motion media.
+    static nlohmann::json request(project::ProjectStore& store, const nlohmann::json& args);
+    static bool readOnlyAction(const std::string& action);
     static bool isAllowedOfflineAction(const std::string& action);
     static bool isAllowedHostAction(const std::string& action);
     bool enqueueOfflineReceipt(const QueuedMotionReceipt& receipt);

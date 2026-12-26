@@ -60,6 +60,13 @@ static void copySnapshot(const std::filesystem::path& root_, const std::filesyst
         std::filesystem::weakly_canonical(root_ / "media"));
     if (!relative.empty() && *relative.begin() != "..")
         throw std::runtime_error("Cannot save inside the source media directory");
+    if (media) {
+        const auto cards=std::filesystem::weakly_canonical(root_/"motion-cards");
+        const auto overlap=std::filesystem::weakly_canonical(dest).lexically_relative(cards);
+        if ((!overlap.empty() && *overlap.begin()!="..") || std::filesystem::exists(dest/"motion-cards")
+            || std::filesystem::is_symlink(root_/"motion-cards"))
+            throw std::runtime_error("Cannot copy linked or overlapping motion media");
+    }
     if (std::filesystem::exists(target) ||
         (std::filesystem::exists(dest / "media") && !std::filesystem::is_empty(dest / "media")))
         throw std::runtime_error("Destination already contains a project or media");
@@ -91,6 +98,14 @@ static void copySnapshot(const std::filesystem::path& root_, const std::filesyst
         check(rc,output.get(),"copy project snapshot");
         check(finished,output.get(),"finish project snapshot");
         reader.reset();
+        // Save-as keeps the Manduo edit history and projectId, but its motion
+        // draft and reference scope must never overwrite the original's.
+        if (media) {
+            check(sqlite3_exec(output.get(),
+                "CREATE TABLE IF NOT EXISTS motion_instance(id INTEGER PRIMARY KEY, uid TEXT NOT NULL);"
+                "INSERT OR REPLACE INTO motion_instance VALUES(1,lower(hex(randomblob(16))))",
+                nullptr,nullptr,nullptr),output.get(),"bind copied motion workspace");
+        }
         auto verify = prepare(output.get(),"PRAGMA quick_check");
         if (sqlite3_step(verify.get())!=SQLITE_ROW || columnText(verify.get(),0)!="ok")
             throw std::runtime_error("Copied project failed integrity check");
@@ -101,7 +116,10 @@ static void copySnapshot(const std::filesystem::path& root_, const std::filesyst
             check(sqlite3_exec(output.get(),"PRAGMA journal_mode=DELETE",nullptr,nullptr,nullptr),
                   output.get(),"finalize recovery database");
         output.reset();
-        if (media) copyTree(root_ / "media",dest / "media");
+        if (media) {
+            copyTree(root_ / "media",dest / "media");
+            copyTree(root_ / "motion-cards",dest / "motion-cards");
+        }
         if (std::filesystem::exists(target)) throw std::runtime_error("Project destination changed");
         std::filesystem::rename(copy,target);
     } catch (...) {

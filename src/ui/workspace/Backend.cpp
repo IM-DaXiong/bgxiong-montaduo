@@ -1,4 +1,5 @@
 #include "Backend.h"
+#include "application/MotionProjectClient.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "application/ShotAnalysis.h"
 #endif
@@ -827,6 +828,31 @@ bool Backend::createProject(const QString& path, const QString& id, const QStrin
         refresh(mapProjectError(QString::fromUtf8(ex.what())));
         return false;
     }
+}
+
+void Backend::requestMotion(int token,const QString& request) {
+#ifdef MANDUO_HAS_MEDIA
+    if (session_) {
+        auto session = session_;
+        auto watcher = new QFutureWatcher<QString>(this);
+        connect(watcher,&QFutureWatcher<QString>::finished,this,[this,session,watcher,token] {
+            watcher->deleteLater();
+            const auto result = QJsonDocument::fromJson(watcher->result().toUtf8()).object();
+            if (session_ == session && result.value("timelineChanged").toBool()) {
+                refresh(QStringLiteral("已添加动态模板"));
+                rebuildEngine();
+            }
+            emit motionFinished(token,session_ == session ? watcher->result()
+                : QStringLiteral(R"({"ok":false,"code":"motion_project_changed"})"));
+        });
+        watcher->setFuture(QtConcurrent::run([session,request] {
+            const auto input = nlohmann::json::parse(request.toStdString(),nullptr,false);
+            return QString::fromStdString(manduo::MotionProjectClient::request(session->store(),input).dump());
+        }));
+        return;
+    }
+#endif
+    emit motionFinished(token,QStringLiteral(R"({"ok":false,"code":"motion_no_project"})"));
 }
 
 bool Backend::openProject(const QString& path) {

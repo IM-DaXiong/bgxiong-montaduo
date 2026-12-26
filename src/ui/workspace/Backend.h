@@ -362,7 +362,9 @@ public:
     Q_INVOKABLE QString planRulePackSwitchJson(const QString& activeJson, const QString& incomingJson, bool compileOk);
     bool grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm);
 
+    Q_INVOKABLE void requestMotion(int token,const QString& request);
 signals:
+    void motionFinished(int token,const QString& response);
     void stripReady(const QString& id);
     void binInfoReady(const QString& id, const QString& info);
     void thumbReady(const QString& id,const QString& url);
