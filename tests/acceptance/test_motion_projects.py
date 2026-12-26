@@ -315,6 +315,69 @@ def on_host(runtime, work, mode, isolated_root):
     def mcp_action(action,params=None):
         return invoke("motion_project",**target,action=action,params=params or {})
     project=target=None
+    if mode=="short-thermal":
+        root=isolated_root/"motion"
+        sha=digest(work/"thermal-sample.mp4")
+        other_sha=digest(work/"sample.mp4")
+        rel=f"preview-cache/preview-{sha}.mp4"
+        sample=root/rel
+        other=root/"preview-cache"/f"preview-{other_sha}.mp4"
+        assert digest(sample)==sha and digest(other)==other_sha
+        policy=creator("motion.storage.policy.get",{})
+        assert policy["minAgeHoursForCache"]==24 and policy["maxTemplateSampleBytes"]==256*1024*1024
+        assert policy["physicalDeleteEnabled"] is False
+        version=policy["policyVersion"]
+        temporary=creator("motion.storage.policy.update",dict(policy={"minAgeHoursForCache":0,
+            "maxTemplateSampleBytes":0},expectedPolicyVersion=version,requestId="short-preview-"+str(version)))
+        try:
+            plan=creator("motion.storage.preview",{})
+            candidate=next(i for i in plan["items"] if i["relPath"]==rel)
+            assert candidate["action"]=="quarantine" and candidate["sizeBytes"]==sample.stat().st_size
+            assert all(i["action"]=="skip" for i in plan["items"] if i["relPath"].startswith("bundles/"))
+            result=creator("motion.storage.apply",dict(previewToken=plan["previewToken"],
+                objectIds=[candidate["objectId"]],requestId=("verify-"+plan["previewToken"]).ljust(128,"a")))
+            run_id=result["cleanupRunId"]
+            try:
+                assert len(run_id)==34 and run_id.startswith("crun_")
+                assert result["quarantinedCount"]==1 and result["quarantinedBytes"]==candidate["sizeBytes"]
+                assert not sample.exists() and digest(other)==other_sha
+                held=[d/run_id/rel for d in (root/"quarantine").iterdir() if (d/run_id/rel).is_file()]
+                assert len(held)==1 and digest(held[0])==sha
+            finally:
+                undo=creator("motion.storage.undo",dict(cleanupRunId=run_id,requestId="restore-"+run_id))
+                assert undo["restoredCount"]==1 and undo["cleanupRunId"]==run_id
+            assert not held[0].exists() and digest(sample)==sha and digest(other)==other_sha
+        finally:
+            creator("motion.storage.policy.update",dict(policy={k:policy[k] for k in
+                ("minAgeHoursForCache","maxTemplateSampleBytes")},expectedPolicyVersion=temporary["policyVersion"],
+                requestId="short-reset-"+str(version)))
+        restored=creator("motion.storage.policy.get",{})
+        assert restored=={**policy,"policyVersion":version+2}
+        print("new run restored",run_id,sha,restored["policyVersion"])
+        return
+    if mode=="recover-thermal":
+        # Resume the original, unmodified run (old host IDs may exceed 64 chars).
+        record_on_disk=json.loads((work/"thermal-selected.json").read_text(encoding="utf8"))
+        run_id=record_on_disk["quarantineRun"]
+        sha=digest(work/"thermal-sample.mp4")
+        assert record_on_disk["digest"]==sha and len(run_id)<=163
+        rel=f"preview-cache/preview-{sha}.mp4"
+        root=isolated_root/"motion"
+        sample=root/rel
+        assert not sample.exists()
+        matches=[d/run_id/rel for d in (root/"quarantine").iterdir() if (d/run_id/rel).is_file()]
+        assert len(matches)==1 and digest(matches[0])==sha
+        policy=creator("motion.storage.policy.get",{})
+        assert policy["minAgeHoursForCache"]==24 and policy["maxTemplateSampleBytes"]==256*1024*1024
+        assert policy["physicalDeleteEnabled"] is False
+        undo=creator("motion.storage.undo",dict(cleanupRunId=run_id,requestId="undo-"+run_id))
+        assert undo["cleanupRunId"]==run_id and undo["restoredCount"]==1
+        assert sample.is_file() and digest(sample)==sha and not matches[0].exists()
+        assert creator("motion.storage.policy.get",{})==policy
+        preview=creator("motion.storage.preview",{})
+        assert next(i for i in preview["items"] if i["relPath"]==rel)["action"]=="skip"
+        print("original run restored",run_id,sha,policy["policyVersion"])
+        return
     if mode in ("storage","thermal-storage"):
         real=mode=="thermal-storage"
         prefix="thermal-" if real else ""
