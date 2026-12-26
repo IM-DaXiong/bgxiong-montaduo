@@ -385,7 +385,7 @@ ApplicationWindow {
                         Action { text: "导入目录…"; enabled: !backend.importing && !backend.canvasBusy; onTriggered: backend.importDirectoryPrompt() }
                         Action { text: "修改记录…"; enabled: backend.projectPath.length > 0; onTriggered: reviewDialog.open() }
                         Action { text: "多机位剪辑…"; enabled: backend.projectPath.length > 0; onTriggered: multicamDialog.open() }
-                        Action { text: "动态模板…"; enabled: backend.projectPath.length > 0; onTriggered: motion.open() }
+                        Action { text: motion.label("动态模板…", "Motion templates…"); enabled: backend.projectPath.length > 0; onTriggered: motion.open() }
                         Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
                         Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
                         Action { text: "另存工程副本"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt() }

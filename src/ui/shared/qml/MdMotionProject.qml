@@ -6,10 +6,16 @@ import Manduo
 MdDialog {
     id: panel
     objectName: "motionProjectDialog"
-    heading: "动态模板"
+    property bool english: false
+    function label(zh, en) { return english ? en : zh }
+    heading: label("动态模板", "Motion templates")
+    closeLabel: label("关闭", "Close ") + heading
     property int token: 0
     property string busy: ""
-    property string status: ""
+    // Keep both messages for the same response. Switching language never
+    // submits another project action or reopens the current draft.
+    property var notice: ["", ""]
+    readonly property string status: notice[english ? 1 : 0]
     property var caps: ({})
     property var draft: null
     property var rows: []
@@ -55,9 +61,9 @@ MdDialog {
     function run(action, params) {
         if (busy) return
         busy = action
-        status = action === "local.place" ? "正在添加…" :
-            action === "motion.packaging.preview" ? "正在制作预览…" :
-            action.endsWith(".save") || action.endsWith(".update") ? "正在保存…" : "正在读取…"
+        notice = action === "local.place" ? ["正在添加…", "Adding to timeline…"] :
+            action === "motion.packaging.preview" ? ["正在制作预览…", "Preparing preview…"] :
+            action.endsWith(".save") || action.endsWith(".update") ? ["正在保存…", "Saving…"] : ["正在读取…", "Loading…"]
         let input = {action:action,params:params || {}}
         if (action !== "capabilities") {
             input.projectId = caps.projectId
@@ -80,7 +86,7 @@ MdDialog {
     }
     function readDraft(data) {
         if (!data.project?.motionProjectId || !data.source?.sourceId || !data.draft) {
-            status = "没有可用草稿，请核对项目和来源"
+            notice = ["没有可用草稿，请核对项目和来源", "No draft available. Check the project and source."]
             return
         }
         resetPreview()
@@ -95,7 +101,8 @@ MdDialog {
         rows = Object.keys(draft.state?.cards || {})
         selected = rows.includes(selected) ? selected : (rows[0] || "")
         titleInput.text = draft.state?.cards?.[selected]?.props?.title || ""
-        status = "草稿版本 " + draftRevision + " · " + rows.length + " 张图卡"
+        notice = ["草稿版本 " + draftRevision + " · " + rows.length + " 张图卡",
+                  "Draft " + draftRevision + " · Cards: " + rows.length]
         if (activePlan && can("motion.packaging.plan.get")) loadPlan()
     }
     function getDraft() {
@@ -117,37 +124,43 @@ MdDialog {
             panel.busy = ""
             const r = JSON.parse(response)
             if (!r.ok) {
-                panel.status = r.code === "motion_revision_changed" ? "工程已变化，请刷新" :
-                               r.code === "motion_read_only" ? "当前为只读" :
-                               r.code === "motion_outcome_unknown" ? "结果待确认，请重新读取" :
-                               r.pending ? "素材待核对，请连接比格熊后重试" : "未完成，请核对连接和项目版本"
+                panel.notice = r.code === "motion_revision_changed" ? ["工程已变化，请刷新", "Project changed. Refresh to continue."] :
+                               r.code === "motion_read_only" ? ["当前为只读", "Read-only access"] :
+                               r.code === "motion_outcome_unknown" ? ["结果待确认，请重新读取", "Result unconfirmed. Load again to check."] :
+                               r.pending ? ["素材待核对，请连接比格熊后重试", "Connect to BGXiong and retry the media check."] : ["未完成，请核对连接和项目版本", "Check your connection and project version."]
                 return
             }
             if (action === "capabilities") {
                 panel.caps = r
                 panel.run("local.references")
             } else if (action === "local.references") {
-                panel.status = (!panel.caps.hostConnected ? "离线" : panel.caps.readOnly ? "只读" : "已连接")
-                        + " · " + r.data.references.length + " 项素材关联" + (r.pending ? "待核对" : "")
+                const state = !panel.caps.hostConnected ? ["离线", "Offline"]
+                            : panel.caps.readOnly ? ["只读", "Read-only"] : ["已连接", "Connected"]
+                const count = r.data.references.length
+                panel.notice = [state[0] + " · " + count + " 项素材关联" + (r.pending ? "待核对" : ""),
+                                state[1] + " · Media links: " + count + (r.pending ? " (pending)" : "")]
                 refresh.forceActiveFocus()
                 if (panel.can("motion.project.open") && !projectInput.text)
                     panel.run("motion.project.open",{createIfMissing:false})
             } else if (action === "motion.storage.reconcile") {
-                panel.status = "已核对 " + r.data.references.length + " 项素材关联"
+                panel.notice = ["已核对 " + r.data.references.length + " 项素材关联",
+                                "Media links checked: " + r.data.references.length]
             } else if (action === "motion.project.save" || action === "motion.packaging.plan.update") {
                 panel.getDraft()
             } else if (action === "motion.project.open" || action === "motion.project.get") {
-                if (r.data.status === "notFound") panel.status = "当前工程暂无草稿"
+                if (r.data.status === "notFound") panel.notice = ["当前工程暂无草稿", "No draft for this project yet."]
                 else panel.readDraft(r.data)
             } else if (action === "local.media") {
                 panel.media = r.data.items.filter(x => x.readability === "ready" && !x.assetId.startsWith("motion-"))
-                panel.status = "本地可用素材 " + panel.media.length
+                panel.notice = ["本地可用素材 " + panel.media.length,
+                                "Local media available: " + panel.media.length]
                 if (panel.media.length) mediaMenu.popup()
             } else if (action === "motion.packaging.media.index") {
-                panel.status = "可用素材 " + r.data.items.filter(x => x.readability === "ready").length
+                const count = r.data.items.filter(x => x.readability === "ready").length
+                panel.notice = ["可用素材 " + count, "Media available: " + count]
             } else if (action === "motion.packaging.plan.get") {
                 if (r.data.draftRevision !== panel.draftRevision) {
-                    panel.status = "方案版本已变化，请重新读取"
+                    panel.notice = ["方案版本已变化，请重新读取", "Plan changed. Load it again."]
                     return
                 }
                 panel.planRevision = r.data.planRevision
@@ -158,19 +171,21 @@ MdDialog {
                     panel.selected = panel.rows[0]
                     titleInput.text = r.data.plan.cards[panel.selected]?.props?.title || ""
                 }
-                panel.status = "草稿版本 " + panel.draftRevision + " · 方案版本 " + panel.planRevision
+                panel.notice = ["草稿版本 " + panel.draftRevision + " · 方案版本 " + panel.planRevision,
+                                "Draft " + panel.draftRevision + " · Plan " + panel.planRevision]
             } else if (action === "motion.packaging.preview") {
                 if (r.data.status === "ready") {
                     panel.ready = r.data
-                    panel.status = r.data.scenes.length + " 张图卡可添加"
+                    panel.notice = [r.data.scenes.length + " 张图卡可添加",
+                                "Cards ready to add: " + r.data.scenes.length]
                 } else if (r.data.status === "rendering" && ++panel.attempts < 90) {
-                    panel.status = "正在制作预览…"
+                    panel.notice = ["正在制作预览…", "Preparing preview…"]
                     poll.restart()
-                } else panel.status = "预览尚未完成，请稍后再查"
+                } else panel.notice = ["预览尚未完成，请稍后再查", "Preview not ready. Check again later."]
             } else if (action === "local.place") {
                 panel.resetPreview()
                 panel.caps.expectedRevision = r.revision
-                panel.status = "已添加到时间线"
+                panel.notice = ["已添加到时间线", "Added to timeline"]
                 if (panel.can("motion.storage.reconcile")) panel.run("motion.storage.reconcile")
             }
         }
@@ -186,16 +201,19 @@ MdDialog {
     ColumnLayout {
         width: panel.availableWidth
         spacing: 12
-        RowLayout {
-            MdButton { id:refresh; text:"刷新"; enabled:!panel.busy; onClicked:panel.reload() }
+        Flow {
+            Layout.fillWidth: true
+            Layout.preferredHeight: implicitHeight
+            spacing: 6
+            MdButton { id:refresh; text:panel.label("刷新", "Refresh"); enabled:!panel.busy; onClicked:panel.reload() }
             MdButton {
-                text:panel.draft && panel.can("motion.packaging.media.index") ? "添加本地素材" : "本地素材"
+                text:panel.draft && panel.can("motion.packaging.media.index") ? panel.label("添加本地素材", "Add local media") : panel.label("本地素材", "Local media")
                 enabled:!panel.busy
                 onClicked:panel.run("local.media")
                 MdMenu {
                     id:mediaMenu
                     MenuItem {
-                        text:"添加全部可用素材"
+                        text:panel.label("添加全部可用素材", "Add all available media")
                         enabled:!!panel.draft && panel.can("motion.packaging.media.index")
                         visible:panel.media.length > 1
                         height:visible ? implicitHeight : 0
@@ -215,24 +233,29 @@ MdDialog {
                     }
                 }
             }
-            MdButton { text:"核对素材"; enabled:panel.can("motion.storage.reconcile"); onClicked:panel.run("motion.storage.reconcile") }
-            MdButton { text:"打开当前工程草稿"; enabled:panel.can("motion.project.open")
+            MdButton { text:panel.label("核对素材", "Check media"); enabled:panel.can("motion.storage.reconcile"); onClicked:panel.run("motion.storage.reconcile") }
+            MdButton { text:panel.label("打开当前工程草稿", "Open project draft"); enabled:panel.can("motion.project.open")
                 onClicked:panel.run("motion.project.open",{createIfMissing:true,displayName:panel.caps.projectId}) }
+            MdButton {
+                objectName: "motionLanguage"
+                text: panel.label("English", "中文")
+                onClicked: panel.english = !panel.english
+            }
         }
         RowLayout {
-            Field { id:projectInput; objectName:"motionProjectId"; placeholderText:"动态模板项目 ID"; onTextEdited:{panel.draft=null;panel.resetPreview()} }
-            Field { id:sourceInput; objectName:"motionSourceId"; placeholderText:"来源 ID"; onTextEdited:{panel.draft=null;panel.resetPreview()} }
-            MdButton { objectName:"readMotionDraft"; text:"读取"; enabled:panel.can("motion.project.get") && projectInput.text.trim().length>0 && sourceInput.text.trim().length>0
+            Field { id:projectInput; objectName:"motionProjectId"; placeholderText:panel.label("动态模板项目 ID", "Motion project ID"); onTextEdited:{panel.draft=null;panel.resetPreview()} }
+            Field { id:sourceInput; objectName:"motionSourceId"; placeholderText:panel.label("来源 ID", "Source ID"); onTextEdited:{panel.draft=null;panel.resetPreview()} }
+            MdButton { objectName:"readMotionDraft"; text:panel.label("读取", "Load"); enabled:panel.can("motion.project.get") && projectInput.text.trim().length>0 && sourceInput.text.trim().length>0
                 onClicked:panel.getDraft() }
         }
         RowLayout {
             visible:!!panel.draft
-            Field { id:card; text:panel.selected; placeholderText:"图卡 ID"
+            Field { id:card; text:panel.selected; placeholderText:panel.label("图卡 ID", "Card ID")
                 onTextEdited: { panel.edited=false; panel.resetPreview(); panel.selected=text; titleInput.text=panel.draft?.state?.cards?.[text]?.props?.title || "" } }
-            Field { id:titleInput; objectName:"motionTitle"; placeholderText:"图卡标题"
+            Field { id:titleInput; objectName:"motionTitle"; placeholderText:panel.label("图卡标题", "Card title")
                 onTextEdited:{panel.edited=true; panel.resetPreview()}
             }
-            MdButton { objectName:"saveMotionDraft"; text:"保存"; primary:true
+            MdButton { objectName:"saveMotionDraft"; text:panel.label("保存", "Save"); primary:true
                 enabled:(panel.activePlan ? (panel.planRevision>0 && panel.can("motion.packaging.plan.update"))
                                          : panel.can("motion.project.save")) && panel.selected.trim().length>0 && !!panel.draft
                 onClicked:panel.saveTitle()
@@ -240,9 +263,9 @@ MdDialog {
         }
         RowLayout {
             visible:!!panel.draft && !!panel.caps.actions?.includes("motion.packaging.plan.get")
-            Field { id:plan; placeholderText:"包装方案 ID"; onTextEdited:{panel.planRevision=0; panel.resetPreview()} }
-            MdButton { text:"读取方案"; enabled:!panel.busy && plan.text.trim().length>0; onClicked:panel.loadPlan() }
-            MdButton { objectName:"previewMotionPlan"; text:"预演"; enabled:!panel.edited && panel.can("motion.packaging.preview") && panel.planRevision>0 && !poll.running
+            Field { id:plan; placeholderText:panel.label("包装方案 ID", "Plan ID"); onTextEdited:{panel.planRevision=0; panel.resetPreview()} }
+            MdButton { text:panel.label("读取方案", "Load plan"); enabled:!panel.busy && plan.text.trim().length>0; onClicked:panel.loadPlan() }
+            MdButton { objectName:"previewMotionPlan"; text:panel.label("预演", "Preview"); enabled:!panel.edited && panel.can("motion.packaging.preview") && panel.planRevision>0 && !poll.running
                 onClicked:{
                     panel.resetPreview()
                     panel.previewParams={motionProjectId:projectInput.text,sourceId:sourceInput.text,packagingPlanId:plan.text.trim(),
@@ -251,7 +274,7 @@ MdDialog {
                 }
             }
             MdButton {
-                primary:true; text:"添加到时间线"
+                primary:true; text:panel.label("添加到时间线", "Add to timeline")
                 enabled:!!panel.ready && !panel.edited && !!panel.draft
                         && panel.can("motion.packaging.preview") && panel.can("motion.packaging.preflight")
                 onClicked:panel.run("local.place",Object.assign({},panel.previewParams,{confirmedBundleId:panel.ready.bundleId}))

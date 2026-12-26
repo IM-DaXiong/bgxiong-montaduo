@@ -14,6 +14,7 @@ Dialog {
     spacing: 0
     margins: 0
     property string heading: ""
+    property string closeLabel: "关闭" + heading
     title: heading
     standardButtons: Dialog.NoButton
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -44,7 +45,7 @@ Dialog {
             padding: 0
             pixelSize: 20
             text: "×"
-            Accessible.name: "关闭" + root.heading
+            Accessible.name: root.closeLabel
             onClicked: root.close()
         }
         Text {
