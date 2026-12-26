@@ -4,11 +4,72 @@ from __future__ import annotations
 import json, os, shutil, subprocess, sys, tempfile, time, hashlib
 from pathlib import Path
 
+def reopen(app, repo, media):
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture = Path(tmp) / "canvas.json"
+        video = Path(tmp) / "clip.mp4"
+        shutil.copyfile(media, video)
+        canvas = json.loads((repo / "tests/fixtures/canvas/mixed-canvas-v2.json").read_text(encoding="utf8"))
+        project = hashlib.sha256(os.urandom(32)).hexdigest()
+        row = canvas["versions"][0]
+        row.update(mediaPath=str(video), width=768, height=432, hasAudio=False,
+                   durationPts=98304, timeBase={"num": 1, "den": 12288})
+        canvas.update(projectId=project, versions=[row], unavailable=[])
+
+        def launch(*options):
+            fixture.write_text(json.dumps(canvas), encoding="utf8")
+            p = subprocess.run([app, "--self-test-canvas-reopen", *options, fixture], cwd=app.parent,
+                               capture_output=True, text=True, encoding="utf8", errors="replace", timeout=45)
+            assert not p.returncode, (p.returncode, p.stdout, p.stderr[-1500:])
+            result = json.loads(next(line[7:] for line in p.stdout.splitlines() if line.startswith("reopen ")))
+            print("segment", {k: result[k] for k in ("prompts", "coldHits", "sourceHashes", "cacheHashes", "importCalls", "mediaCopyBytes")})
+            assert result["mediaSha"] == hashlib.sha256(video.read_bytes()).hexdigest(), result
+            return result
+
+        first = launch()
+        cache = Path(first["cache"])
+        assert cache.name == project and cache.parent.name == "canvas-sync-cache"
+        try:
+            assert first["prompts"] == first["fullSyncs"] == first["mediaCopyFiles"] == 1, first
+            row["x"] = 42
+            cold = launch()
+            assert cold["coldHits"] == 1 and cold["prompts"] == cold["importCalls"] == 0, cold
+            if os.name == "nt":
+                assert cold["mediaCopyBytes"] == cold["sourceHashes"] == cold["cacheHashes"] == 0, cold
+                again = launch()
+                assert again["coldHits"] == 1 and again["cacheHashes"] == 0, again
+            row["alias"] = "updated"
+            renamed = launch()
+            assert renamed["title"] == "updated" and renamed["mediaCopyFiles"] == 0, renamed
+            original_time = video.stat().st_mtime_ns
+            time.sleep(.03)
+            data = video.read_bytes()
+            video.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            os.utime(video, ns=(original_time, original_time))
+            changed = launch()
+            assert changed["fullSyncs"] == changed["mediaCopyFiles"] == 1, changed
+            gen = (cache / "current").read_text().strip()
+            blob = next((cache / gen / "media").glob("*.mp4"))
+            blob.write_bytes(data)
+            rebuilt = launch()
+            assert rebuilt["fullSyncs"] == rebuilt["mediaCopyFiles"] == 1, rebuilt
+            if os.name == "nt":
+                assert launch("--save-test-edit")["savedEdit"]
+                saved = launch()
+                assert saved["coldHits"] == 1 and saved["savedEdit"] and saved["mediaCopyBytes"] == 0, saved
+        finally:
+            if cache.is_dir() and not cache.is_symlink():
+                shutil.rmtree(cache)
+            saves = cache.parent.parent / "projects" / "canvas-saves" / project
+            if saves.is_dir() and not saves.is_symlink() and saves.name == project and "qttest" in saves.parts:
+                shutil.rmtree(saves)
+
 def main() -> int:
     app = Path(sys.argv[1]).resolve(strict=True)
     repo = Path(__file__).resolve().parents[2]
     media = repo / "prototype" / "media" / "lake.mp4"
     assert media.is_file(), media
+    reopen(app, repo, media)
 
     # 1) Built-in self-test (full -> hot -> change)
     t0 = time.perf_counter()

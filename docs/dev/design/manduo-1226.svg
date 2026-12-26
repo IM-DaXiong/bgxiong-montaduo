@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="536" viewBox="0 0 1060 536">
+<title>画布重开与独立安装 · R2</title>
+<rect width="1060" height="536" fill="#f3f6fa"/>
+<g font-family="Microsoft YaHei" font-size="17" fill="#143558">
+<g transform="translate(0 0)">
+<text x="30" y="50" font-size="21" font-weight="bold">画布重开 · T00 / A0</text><text x="1030" y="50" font-size="15" text-anchor="end">D04　R2　2026-12-26　开发版定向验证</text>
+<g text-anchor="middle">
+<g transform="translate(30 78)"><rect width="232" height="90" rx="12" fill="white" stroke="#b8c9d9"/>
+<text x="116" y="36" font-weight="bold">片段 / 自由画布</text><text x="116" y="65" fill="#456180" font-size="15">确认画布与剧集</text><path d="M235 45h16m-6-6 6 6-6 6" fill="none" stroke="#426587" stroke-width="2"/></g>
+<g transform="translate(285 78)"><rect width="232" height="90" rx="12" fill="white" stroke="#b8c9d9"/>
+<text x="116" y="36" font-weight="bold">宿主核对文件身份</text><text x="116" y="65" fill="#456180" font-size="15">复用探测结果，发完整清单</text><path d="M235 45h16m-6-6 6 6-6 6" fill="none" stroke="#426587" stroke-width="2"/></g>
+<g transform="translate(540 78)"><rect width="232" height="90" rx="12" fill="white" stroke="#b8c9d9"/>
+<text x="116" y="36" font-weight="bold">剪辑台核对缓存</text><text x="116" y="65" fill="#456180" font-size="15">内容、保存版本与媒体</text><path d="M235 45h16m-6-6 6 6-6 6" fill="none" stroke="#426587" stroke-width="2"/></g>
+<g transform="translate(795 78)"><rect width="232" height="90" rx="12" fill="#dcf5e7" stroke="#b8c9d9"/>
+<text x="116" y="36" font-weight="bold">打开工作副本</text><text x="116" y="65" fill="#456180" font-size="15">保留已保存的剪辑</text></g>
+<rect x="30" y="189" width="487" height="50" fill="#e5edf6" rx="8"/><text x="273" y="220">首次取消 → 不导入，保留原工程</text>
+<rect x="540" y="189" width="487" height="50" fill="#e5edf6" rx="8"/><text x="783" y="220">内容变化或损坏 → 校验并补齐媒体 → 更新缓存</text>
+</g></g>
+<g transform="translate(0 260)">
+<text x="30" y="50" font-size="21" font-weight="bold">Manduo 独立分发 · T04–T06 / A5–A7</text><text x="1030" y="50" font-size="15" text-anchor="end">审核设计，待实施</text>
+<g text-anchor="middle">
+<g transform="translate(30 78)"><rect width="232" height="90" rx="12" fill="white" stroke="#b8c9d9"/>
+<text x="116" y="36" font-weight="bold">统一分发配置</text><text x="116" y="65" fill="#456180" font-size="15">宿主与发布器同批读取</text><path d="M235 45h16m-6-6 6 6-6 6" fill="none" stroke="#426587" stroke-width="2"/></g>
+<g transform="translate(285 78)"><rect width="232" height="90" rx="12" fill="white" stroke="#b8c9d9"/>
+<text x="116" y="36" font-weight="bold">构建与发布</text><text x="116" y="65" fill="#456180" font-size="15">先传包，后切换签名索引</text><path d="M235 45h16m-6-6 6 6-6 6" fill="none" stroke="#426587" stroke-width="2"/></g>
+<g transform="translate(540 78)"><rect width="232" height="90" rx="12" fill="white" stroke="#b8c9d9"/>
+<text x="116" y="36" font-weight="bold">宿主验签与发现</text><text x="116" y="65" fill="#456180" font-size="15">用户选中并确认</text><path d="M235 45h16m-6-6 6 6-6 6" fill="none" stroke="#426587" stroke-width="2"/></g>
+<g transform="translate(795 78)"><rect width="232" height="90" rx="12" fill="#dcf5e7" stroke="#b8c9d9"/>
+<text x="116" y="36" font-weight="bold">下载与静默安装</text><text x="116" y="65" fill="#456180" font-size="15">验签、安装、回读后可用</text></g>
+<rect x="30" y="189" width="487" height="50" fill="#e5edf6" rx="8"/><text x="273" y="220">暂不安装 → 不下载，可从设置重新发起</text>
+<rect x="540" y="189" width="487" height="50" fill="#e5edf6" rx="8"/><text x="783" y="220">失败 → 原位重试，保留原安装与用户工程</text>
+</g></g>
+</g></svg>

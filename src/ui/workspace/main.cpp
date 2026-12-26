@@ -1,4 +1,5 @@
 #include "Backend.h"
+#include "CanvasSyncCache.h"
 #include "CaptionAsr.h"
 #include <QDir>
 #include <QUuid>
@@ -2032,7 +2033,44 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    const bool reopen = arguments.contains("--self-test-canvas-reopen");
+    if (reopen || selfTestCanvasSync) QStandardPaths::setTestModeEnabled(true);
     Backend backend;
+    if (reopen) {
+        QFile file(arguments.last());
+        QTemporaryDir bridge;
+        if (!bridge.isValid() || !file.open(QIODevice::ReadOnly)) return 381;
+        const auto canvas = QJsonDocument::fromJson(file.readAll()).object();
+        const auto id = canvas["projectId"].toString();
+        backend.setSettingsFileForTest(QFileInfo(file).absolutePath() + "/test.ini");
+        int prompts = 0;
+        QObject::connect(&backend, &Backend::confirmFirstSync, &backend, [&](const QString&) {
+            ++prompts;
+            backend.answerSync(true);
+        });
+        backend.startCanvasBridge(bridge.path());
+        QFile request(bridge.filePath("request"));
+        if (!request.open(QIODevice::ReadOnly)) return 382;
+        const auto token = QString::fromLatin1(request.readAll()).trimmed();
+        if (writeBridgeReply(bridge.path(), token, canvas).isEmpty()
+            || !waitUntil(backend, [&] { return !backend.canvasBusy(); }, 30000)) return 383;
+        const auto version = canvas["versions"].toArray().first().toObject()["assetVersionId"].toString();
+        if (arguments.contains("--save-test-edit")) {
+            if (!backend.renameAsset(version, "saved-edit")) return 385;
+            backend.saveCanvas();
+            if (!waitUntil(backend, [&] { return !backend.canvasBusy(); })
+                || !backend.statusText().contains(QStringLiteral("已保存"))) return 386;
+        }
+        auto diag = QJsonDocument::fromJson(backend.syncDiagJson().toUtf8()).object();
+        diag["prompts"] = prompts;
+        diag["cache"] = montaduo::canvas_sync::projectCachePath(id);
+        diag["title"] = backend.assetDisplayName(version);
+        diag["savedEdit"] = backend.binJson().contains("saved-edit");
+        const auto media = QDir(backend.projectPath() + "/media").entryInfoList(QDir::Files);
+        if (!media.isEmpty()) diag["mediaSha"] = montaduo::canvas_sync::sha256HexFile(media.first().absoluteFilePath());
+        std::cout << "reopen " << QJsonDocument(diag).toJson(QJsonDocument::Compact).toStdString() << std::endl;
+        return diag["liveCanvasId"].toString() == id && !media.isEmpty() ? 0 : 384;
+    }
     if (arguments.contains("--self-test-source-paths")) {
         QTemporaryDir tmp;
         if (!tmp.isValid()) return 180;

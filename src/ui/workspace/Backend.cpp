@@ -136,7 +136,7 @@ static std::vector<montaduo::Clip> linkGroupCopies(const montaduo::Sequence& seq
     return out;
 }
 
-Backend::Backend(QObject* parent) : QObject(parent) {
+Backend::Backend(QObject* parent) : QObject(parent), canvasScratch_(montaduo::canvas_sync::scratchTemplate()) {
     connect(&voiceTimer_,&QTimer::timeout,this,&Backend::voiceTick);
     agentPoll_.setInterval(200);
     connect(&agentPoll_, &QTimer::timeout, this, [this]() { agentMonitor_.poll(); });
@@ -5374,7 +5374,7 @@ LiveImportResult importLiveCanvasCached(const CanvasSession& session, const QJso
         }
     }
 
-    auto retained = montaduo::canvas_sync::retainLiveMediaContentAddressed(snapshot, project);
+    auto retained = montaduo::canvas_sync::retainLiveMediaContentAddressed(snapshot, project, signature);
     if (!retained.error.isEmpty()) {
         out.error = retained.error;
         return out;
@@ -5398,9 +5398,9 @@ LiveImportResult importLiveCanvasCached(const CanvasSession& session, const QJso
 }
 
 bool sessionMediaMatchesFingerprint(const CanvasSession& session, const QJsonObject& snapshot,
-                                    const QString& appliedFingerprint) {
+                                    const QString& appliedFingerprint,
+                                    const montaduo::canvas_sync::SnapshotSignature& signature) {
     if (!session || appliedFingerprint.isEmpty()) return false;
-    const auto signature = montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
     if (signature.contentFingerprint != appliedFingerprint) return false;
     for (const auto& value : snapshot.value(QStringLiteral("versions")).toArray()) {
         const auto row = value.toObject();
@@ -5413,8 +5413,8 @@ bool sessionMediaMatchesFingerprint(const CanvasSession& session, const QJsonObj
         if (mediaPath.isEmpty()) continue;
         if (!asset->originalPath || !QFileInfo(QString::fromStdString(*asset->originalPath)).isFile())
             return false;
-        const auto expected = montaduo::canvas_sync::sampleSourceIdentity(mediaPath, true);
-        if (!expected.readable || expected.sha256.isEmpty()) continue;
+        const auto& expected = signature.byVersion.at(id.toStdString());
+        if (!expected.readable || expected.sha256.isEmpty()) return false;
         if (!asset->sha256 || QString::fromStdString(*asset->sha256) != expected.sha256) return false;
     }
     return true;
@@ -5445,6 +5445,8 @@ bool Backend::canvasDirty() const {
 QString Backend::syncDiagJson() const {
     QJsonObject o;
     o.insert(QStringLiteral("importCalls"), syncImportCalls_);
+    o.insert("sourceHashes", syncSourceHashes_);
+    o.insert("cacheHashes", syncCacheHashes_);
     o.insert(QStringLiteral("mediaCopyFiles"), syncMediaCopyFiles_);
     o.insert(QStringLiteral("mediaCopyBytes"), syncMediaCopyBytes_);
     o.insert(QStringLiteral("rebuildCalls"), syncRebuildCalls_);
@@ -5459,6 +5461,8 @@ QString Backend::syncDiagJson() const {
 
 void Backend::resetSyncDiagCounters() {
     syncImportCalls_ = 0;
+    syncSourceHashes_ = 0;
+    syncCacheHashes_ = 0;
     syncMediaCopyFiles_ = 0;
     syncMediaCopyBytes_ = 0;
     syncRebuildCalls_ = 0;
@@ -5671,13 +5675,18 @@ void Backend::switchToPendingCanvas() {
         QString summary;
         enum class Branch { Hot, Cold, Full } branch{Branch::Full};
         int mediaCopyFiles{0};
+        int sourceHashes{0};
+        int cacheHashes{0};
+        std::shared_ptr<montaduo::canvas_sync::MediaLinks> links;
         qint64 mediaCopyBytes{0};
         bool skipRebuild{false};
         bool activatedNew{false};
     };
     auto* job = new QFutureWatcher<Result>(this);
     connect(job, &QFutureWatcher<Result>::finished, this, [this, job, same, id, name, jobSerial, legacy=snapshot.value("schemaVersion").toInt()==1] {
-        const auto result = job->result();
+        // Deferred deletion of the watcher can outlive canvasScratch_ on exit.
+        // Transfer its session and links to the backend before that happens.
+        const auto result = job->future().takeResult();
         job->deleteLater();
         showSyncProgress({});
         if (jobSerial != syncJobExpected_) {
@@ -5691,14 +5700,17 @@ void Backend::switchToPendingCanvas() {
             refresh(result.error);
             return;
         }
+        syncSourceHashes_ += result.sourceHashes;
+        syncCacheHashes_ += result.cacheHashes;
+        if (result.links) canvasLinks_.push_back(result.links);
+        syncMediaCopyFiles_ += result.mediaCopyFiles;
+        syncMediaCopyBytes_ += result.mediaCopyBytes;
         if (result.branch == Result::Branch::Hot) {
             ++syncHotHits_;
         } else if (result.branch == Result::Branch::Cold) {
             ++syncColdHits_;
         } else {
             ++syncFullSyncs_;
-            syncMediaCopyFiles_ += result.mediaCopyFiles;
-            syncMediaCopyBytes_ += result.mediaCopyBytes;
             ++syncImportCalls_;
         }
         if (!same || result.activatedNew) {
@@ -5739,7 +5751,7 @@ void Backend::switchToPendingCanvas() {
         if (!message.isEmpty()) showSyncProgress(message);
     });
     timer->start(120);
-    showSyncProgress(QStringLiteral("核对源文件 0/%1").arg(snapshot["versions"].toArray().size()));
+    showSyncProgress(QStringLiteral("正在打开画布…"));
     const QString applied = appliedContentFingerprint_;
     job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, graph=appliedGraphFingerprint_, same, progress]() -> Result {
         montaduo::canvas_sync::ProgressScope scope([progress](const QString& message) {
@@ -5749,6 +5761,7 @@ void Backend::switchToPendingCanvas() {
         try {
             Result result;
             const auto signature = montaduo::canvas_sync::buildSnapshotSignature(snapshot, true);
+            result.sourceHashes = signature.sourceHashes;
             result.fingerprint = signature.contentFingerprint;
             result.graphFingerprint=signature.graphFingerprint;
 
@@ -5777,7 +5790,7 @@ void Backend::switchToPendingCanvas() {
                 result.count = snapshot.value(QStringLiteral("versions")).toArray().size();
             };
 
-            if (same && current && sessionMediaMatchesFingerprint(current, snapshot, applied)) {
+            if (same && current && sessionMediaMatchesFingerprint(current, snapshot, applied, signature)) {
                 result.session = current;
                 result.branch = Result::Branch::Hot;
                 result.skipRebuild = true;
@@ -5802,23 +5815,29 @@ void Backend::switchToPendingCanvas() {
                     baseGeneration = generation;
                 } else if (QFileInfo::exists(QDir(savedDirectory).filePath(QStringLiteral("project.montaduo")))) {
                     // Legacy projects/<id> — no immutable generation; cold cache only accelerates empty seeds.
-                    baseKind = QStringLiteral("empty");
+                    baseKind = QStringLiteral("legacy");
                 }
             }
 
-            auto cache = montaduo::canvas_sync::readValidatedCache(id, result.fingerprint, baseKind, baseGeneration);
-            if (!same && cache.ok) {
-                if (!montaduo::canvas_sync::restoreGenerationToScratch(cache, target).isEmpty()) {
+            if (!same && baseKind != "legacy") {
+                const auto cache = montaduo::canvas_sync::readValidatedCache(
+                    id, result.fingerprint, baseKind, baseGeneration, target, savedDirectory);
+                result.cacheHashes = cache.cacheHashes;
+                if (cache.ok) {
+                    result.links = cache.links;
                     auto& registry = montaduo::application::SessionRegistry::instance();
                     auto next = registry.openExisting(montaduo::pathFromUtf8(target.toStdString()));
                     result.session = next;
                     result.activatedNew = true;
                     result.branch = Result::Branch::Cold;
+                    result.mediaCopyFiles = cache.copiedFiles;
+                    result.mediaCopyBytes = cache.copiedBytes;
                     result.skipRebuild = false; // cold needs one engine init after activate
                     fillAvailability(next);
                     result.status = QStringLiteral("已恢复画布素材 · 复用 %1 个文件").arg(result.count);
                     return result;
                 }
+                qInfo() << "canvas-cache miss" << cache.reason;
             }
 
             auto next = current;
@@ -5867,15 +5886,17 @@ void Backend::switchToPendingCanvas() {
             // (no prior dirty timeline). For same-session updates, seed from an isolated copy of the
             // authoritative save baseline + live import — skip if that would be too expensive; try
             // publishing the just-imported project when it was a new scratch with no prior edits.
-            if (result.activatedNew) {
+            if (result.activatedNew && baseKind != "legacy") {
                 try {
                     next->store().checkpoint();
                     const auto publish = montaduo::canvas_sync::publishCacheGeneration(
                         id, result.fingerprint, baseKind, baseGeneration,
                         QString::fromStdString(montaduo::pathToUtf8(next->root())),
-                        montaduo::canvas_sync::mediaManifestFromMap(imported.map));
-                    Q_UNUSED(publish);
-                } catch (...) {
+                        montaduo::canvas_sync::mediaManifestFromMap(imported.map, signature));
+                    if (!publish.ok) qWarning() << "canvas-cache publish" << publish.error;
+                    else result.links = publish.links;
+                } catch (const std::exception& error) {
+                    qWarning() << "canvas-cache publish" << error.what();
                 }
             }
             return result;
@@ -5949,6 +5970,8 @@ void Backend::saveCanvas() {
                     manifest.insert(QStringLiteral("contentFingerprint"), applied);
                     manifest.insert(QStringLiteral("baseKind"), QStringLiteral("saved"));
                     manifest.insert(QStringLiteral("baseGeneration"), generation);
+                    manifest.insert("databaseSha256", montaduo::canvas_sync::sha256HexFile(stage.filePath("project.montaduo")));
+                    manifest.insert("mediaStamps", montaduo::canvas_sync::savedMediaStamps(stage.path()));
                     QSaveFile mf(QDir(stage.path()).filePath(QStringLiteral("canvas-sync-manifest.json")));
                     if (mf.open(QIODevice::WriteOnly)) {
                         const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);

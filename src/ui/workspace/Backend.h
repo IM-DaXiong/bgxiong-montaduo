@@ -26,6 +26,8 @@
 #include "media/Engine.h"
 #endif
 
+namespace montaduo::canvas_sync { struct MediaLinks; }
+
 struct CanvasActivity {
     qint64 lastMs = 0;
     int phase = 0;
@@ -475,6 +477,7 @@ private:
     void finishCanvasChange();
     bool canvasDirty() const;
     QTemporaryDir canvasScratch_;
+    std::vector<std::shared_ptr<montaduo::canvas_sync::MediaLinks>> canvasLinks_;
     std::shared_ptr<montaduo::application::Session> session_;
     AgentRunMonitor agentMonitor_;
     std::shared_ptr<std::atomic_bool> recognition_;
@@ -512,6 +515,8 @@ private:
     QString appliedContentFingerprint_;
     QString appliedGraphFingerprint_;
     int syncImportCalls_{0};
+    int syncSourceHashes_{0};
+    int syncCacheHashes_{0};
     int syncMediaCopyFiles_{0};
     qint64 syncMediaCopyBytes_{0};
     int syncRebuildCalls_{0};
