@@ -605,6 +605,9 @@ void Backend::rebuildEngine(bool deferProgram) {
     }
     ensureProgramGraph();
     updateSourceLength();
+    // An empty program has nothing to play. Arm the source without autoplay.
+    if (!playing_ && !programLength_ && sourceLength_ > 0 && !selectedAssetId_.isEmpty())
+        activateMonitor(QStringLiteral("source"));
     const bool hasTimelineClips = maxFrames > 0 || std::any_of(scrubGraph_->sequence.audioTracks.begin(), scrubGraph_->sequence.audioTracks.end(),
         [](const auto& track) { return !track.clips.empty(); });
     if (!programGraphReady_ && hasTimelineClips)
@@ -1069,6 +1072,7 @@ void Backend::applyShuttleTimer() {
     auditionTimer_.stop();
     playTimer_.stop();
 #ifdef MANDUO_HAS_MEDIA
+    if (media_) media_->stopPreview();
     listener_.reset();
     busPeak_=0;busLufs_=-200;
     peaks_[0] = peaks_[1] = 0;
@@ -1107,6 +1111,10 @@ void Backend::applyShuttleTimer() {
     playedSamples_ = 0;
 #ifdef MANDUO_HAS_MEDIA
     if (shuttleRate_ == 1 && scrubGraph_ && (program || (!sourceMedia_.empty() && selectedMediaKind()!="image"))) {
+        if (program && !scrubGraph_->videoRanges.empty()) {
+            ensureProgramGraph();
+            if (programGraphReady_) media_->startPreview(pos+1,clockEnd_,960);
+        }
         auto engine = std::make_unique<manduo::media::Engine>();
         auto seq = scrubGraph_->sequence;
         if (program) engine->setMediaInputs(scrubGraph_->originals);

@@ -5,6 +5,7 @@
 #include <QQmlContext>
 #include <QQuickWindow>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QSet>
 
 static QList<QQuickItem *> namedItems(QQuickItem *parent, const QString &name) {
@@ -52,7 +53,7 @@ int main(int argc, char **argv) {
                 for(let i = 0; i < 12; ++i)
                     rows.push({kind: ["video","image","audio","caption"][i%4], thumbUrl: fixture, label: "Scene " + i})
                 flow.play(rows, batchTotal)
-                sampledRate = flow.playbackRate
+                sampledRate = flow.launchRate
             }
             function cancel() { flow.prepare(2); run(); flow.stop() }
         }
@@ -61,10 +62,13 @@ int main(int argc, char **argv) {
     auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     const auto cards = namedItems(window->contentItem(), "motionBurst");
     const auto beams = namedItems(window->contentItem(), "motionBeam");
-    if (cards.size() != 7 || beams.size() != 7) return 4;
+    if (cards.size() != 8 || beams.size() != 8) return 4;
     QTimer::singleShot(250, window, [window] { QMetaObject::invokeMethod(window, "run"); });
     QTimer::singleShot(15000, window, [] { QCoreApplication::exit(5); });
     int maxBeams = 0;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    qint64 popStart=-1, lineStart=-1, lineEnd=-1, shrinkEnd=-1;
     QSet<QPoint> starts;
     bool intact = true, sawPop = false, sawShrink = false;
     QTimer observe;
@@ -75,6 +79,7 @@ int main(int argc, char **argv) {
             ++links;
             auto *burst = qobject_cast<QQuickItem *>(beam->parent());
             if (!burst || burst->objectName() != "motionBurst") { intact = false; continue; }
+            if (burst->property("indexInQueue").toInt()==0 && lineStart<0) lineStart=elapsed.elapsed();
             const auto origin = QPointF(burst->property("originX").toReal(), burst->property("originY").toReal());
             starts.insert(origin.toPoint());
             auto *card = namedItems(burst, "motionCard").first();
@@ -83,11 +88,17 @@ int main(int argc, char **argv) {
                 QLineF(origin, center).length() < .01 && burst->property("indexInQueue").toInt() != 4;
         }
         for (auto *burst : cards) {
+            if (burst->property("indexInQueue").toInt()==0 && burst->isVisible()) {
+                if (popStart<0) popStart=elapsed.elapsed();
+                if (burst->property("tail").toReal()>0 && lineEnd<0) lineEnd=elapsed.elapsed();
+            }
             if (!burst->isVisible()) continue;
             const auto scale = namedItems(burst, "motionCard").first()->scale();
             sawPop |= scale > 1.04;
             sawShrink |= burst->property("tail").toReal() > 0 && scale < .99;
         }
+        if (lineEnd>=0 && shrinkEnd<0 && cards.first()->property("indexInQueue").toInt()!=0)
+            shrinkEnd=elapsed.elapsed();
         if (links > maxBeams) {
             maxBeams = links;
             window->grabWindow().save(dir + "/active.png");
@@ -97,11 +108,13 @@ int main(int argc, char **argv) {
         const auto rate = window->property("sampledRate").toReal();
         const bool ok = (total > 20 ? rate > 1. : rate == 1.) &&
                         window->property("started").toInt() == 12 && window->property("shown").toInt() == 12 &&
-                        window->property("ends").toInt() == 1 && maxBeams == 3 && intact &&
+                        window->property("ends").toInt() == 1 && maxBeams >= 3 && maxBeams <= 4 && intact &&
+                        lineStart-popStart >= 340 && lineEnd-lineStart >= 730 && shrinkEnd-lineEnd >= 180 &&
                         starts.size() == 11 && sawPop && sawShrink;
         qInfo() << "started" << window->property("started") << "landed" << window->property("shown")
                 << "ends" << window->property("ends") << "links" << maxBeams << "origins" << starts.size()
-                << "pinned" << intact << "pop" << sawPop << "shrink" << sawShrink << "rate" << rate;
+                << "pinned" << intact << "pop" << sawPop << "shrink" << sawShrink << "rate" << rate
+                << "pop/beam/shrink ms" << lineStart-popStart << lineEnd-lineStart << shrinkEnd-lineEnd;
         QMetaObject::invokeMethod(window, "cancel");
         QTimer::singleShot(600, window, [window,ok] {
             QCoreApplication::exit(ok && window->property("ends").toInt() == 1 ? 0 : 1);

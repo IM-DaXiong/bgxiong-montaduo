@@ -1,6 +1,7 @@
 #include "Engine.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
 }
 #include "domain/SpeedMap.h"
 #include <mutex>
@@ -38,6 +39,8 @@ extern "C" {
 #include <sstream>
 #include <vector>
 #include <thread>
+#include <condition_variable>
+#include <deque>
 #include <cstdarg>
 #include <cstring>
 #include <limits>
@@ -936,6 +939,76 @@ std::filesystem::path defaultMltPrefix() {
     return {};
 }
 
+// One reader owns the prepared program tractor until stopPreview joins it.
+// Position is the audio clock's next request, not a second playback clock.
+struct Engine::Preview {
+    struct Picture {
+        int width=0, height=0;
+        std::vector<uint8_t> rgb;
+    };
+    Engine& engine;
+    int64_t first, end;
+    const int limit;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<Picture> frames;
+    bool stopping=false;
+    std::thread worker;
+
+    Preview(Engine& owner,int begin,int last,int dimension)
+        : engine(owner),first(begin),end(last),limit(dimension),worker(&Preview::fill,this) {}
+    ~Preview() {
+        {
+            std::lock_guard lock(mutex);
+            stopping=true;
+        }
+        ready.notify_one();
+        worker.join();
+    }
+    int64_t next() const { return first + static_cast<int64_t>(frames.size()); }
+    void fill() {
+        std::unique_lock lock(mutex);
+        while (true) {
+            ready.wait(lock,[&]{return stopping || (frames.size()<5 && next()<end);});
+            if (stopping) return;
+            const auto frame=next();
+            lock.unlock();
+            Picture picture;
+            try {
+                if (!engine.renderFrameRgb(frame,picture.width,picture.height,picture.rgb,limit)) picture={};
+            } catch (const std::exception&) { picture={}; }
+            lock.lock();
+            // Seeking, looping or a late UI tick can supersede an in-flight frame.
+            if (frame==next()) frames.push_back(std::move(picture));
+            ready.notify_one();
+        }
+    }
+    bool take(int64_t frame,int& width,int& height,std::vector<uint8_t>& rgb) {
+        std::unique_lock lock(mutex);
+        if (frame<first || frame>=next()) frames.clear();
+        else while (first<frame) {frames.pop_front(); ++first;}
+        first=frame;
+        ready.notify_one();
+        ready.wait(lock,[&]{return !frames.empty();});
+        auto& picture=frames.front();
+        width=picture.width;
+        height=picture.height;
+        rgb=std::move(picture.rgb);
+        frames.pop_front();
+        ++first;
+        ready.notify_one();
+        return !rgb.empty();
+    }
+};
+
+void Engine::startPreview(int first,int end,int maxDimension) {
+    stopPreview();
+    if (tractor_ && first>=0 && first<end && maxDimension>0)
+        preview_=std::make_unique<Preview>(*this,first,end,maxDimension);
+}
+
+void Engine::stopPreview() { preview_.reset(); }
+
 Engine::Engine(std::filesystem::path mltPrefix)
     : prefix_(mltPrefix.empty() ? defaultMltPrefix() : std::move(mltPrefix)) {
     std::filesystem::path repo;
@@ -1279,7 +1352,10 @@ bool Engine::listen(int start, int begin, int end, bool loop, double volume, con
 }
 
 Engine::~Engine() {
+    stopPreview();
     stopListening();
+    sws_freeContext(previewScaler_);
+    sws_freeContext(sourceScaler_);
     closeSourceProducer();
     if (tractor_) mlt_tractor_close(reinterpret_cast<mlt_tractor>(tractor_));
     if (profile_) mlt_profile_close(reinterpret_cast<mlt_profile>(profile_));
@@ -1288,6 +1364,7 @@ Engine::~Engine() {
 
 bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio) {
     if (!ok_) return false;
+    stopPreview();
     stopListening();
     closeSourceProducer();
     if (tractor_) {
@@ -2028,7 +2105,7 @@ ExportReport Engine::exportRange(const std::filesystem::path& output, int64_t be
 void Engine::setMinFrames(int64_t frames) { minFrames_ = frames; }
 
 static bool readRgb(mlt_frame frame, mlt_profile profile, int& width, int& height,
-                    std::vector<uint8_t>& rgb) {
+                    std::vector<uint8_t>& rgb, SwsContext*& scaler, int maxW, int maxH) {
     if (!mlt_frame_has_convert_image(frame)) {
         if (const auto converter = mlt_factory_filter(profile, "imageconvert", nullptr)) {
             mlt_filter_process(converter, frame);
@@ -2044,39 +2121,37 @@ static bool readRgb(mlt_frame frame, mlt_profile profile, int& width, int& heigh
     int bufferedBytes = 0;
     const auto stored = mlt_properties_get_data(MLT_FRAME_PROPERTIES(frame), "image", &bufferedBytes);
     if (stored == image && bufferedBytes > 0 && static_cast<size_t>(bufferedBytes) < bytes) return false;
-    rgb.assign(image, image + bytes);
-    return true;
-}
-
-static void downscaleRgbBilinear(const std::vector<uint8_t>& src, int sw, int sh,
-                                 std::vector<uint8_t>& dst, int dw, int dh) {
-    dst.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh) * 3);
-    for (int y = 0; y < dh; ++y) {
-        const double fy = (static_cast<double>(y) + 0.5) * sh / dh - 0.5;
-        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
-        const int y1 = std::min(y0 + 1, sh - 1);
-        const double wy = std::clamp(fy - y0, 0.0, 1.0);
-        for (int x = 0; x < dw; ++x) {
-            const double fx = (static_cast<double>(x) + 0.5) * sw / dw - 0.5;
-            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
-            const int x1 = std::min(x0 + 1, sw - 1);
-            const double wx = std::clamp(fx - x0, 0.0, 1.0);
-            const size_t i00 = (static_cast<size_t>(y0) * sw + x0) * 3;
-            const size_t i10 = (static_cast<size_t>(y0) * sw + x1) * 3;
-            const size_t i01 = (static_cast<size_t>(y1) * sw + x0) * 3;
-            const size_t i11 = (static_cast<size_t>(y1) * sw + x1) * 3;
-            const size_t di = (static_cast<size_t>(y) * dw + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                const double top = src[i00 + c] * (1.0 - wx) + src[i10 + c] * wx;
-                const double bot = src[i01 + c] * (1.0 - wx) + src[i11 + c] * wx;
-                dst[di + c] = static_cast<uint8_t>(std::clamp(std::lround(top * (1.0 - wy) + bot * wy), 0L, 255L));
-            }
-        }
+    // Keep the composed frame alive until scaling finishes. Only the bounded
+    // preview crosses the MLT frame boundary, without a full-size staging copy.
+    if ((maxW<=0 || width<=maxW) && (maxH<=0 || height<=maxH)) {
+        rgb.assign(image,image+bytes);
+        return true;
     }
+    const double ratio=std::min(maxW>0 ? double(maxW)/width : 1., maxH>0 ? double(maxH)/height : 1.);
+    const int tw=std::max(2,int(width*ratio)&~1), th=std::max(2,int(height*ratio)&~1);
+    scaler=sws_getCachedContext(scaler,width,height,AV_PIX_FMT_RGB24,tw,th,AV_PIX_FMT_RGB24,
+                                SWS_BILINEAR,nullptr,nullptr,nullptr);
+    if (!scaler) return false;
+    rgb.resize(size_t(tw)*th*3);
+    const uint8_t* src[4]={image};
+    uint8_t* dst[4]={rgb.data()};
+    const int inStride[4]={width*3}, outStride[4]={tw*3};
+    if (sws_scale(scaler,src,inStride,0,height,dst,outStride)!=th) return false;
+    width=tw;
+    height=th;
+    return true;
 }
 
 bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
                          int maxDimension) {
+    if (preview_ && maxDimension==preview_->limit && frame>=0 && frame<preview_->end)
+        return preview_->take(frame,width,height,rgb);
+    stopPreview();
+    return renderFrameRgb(frame,width,height,rgb,maxDimension);
+}
+
+bool Engine::renderFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
+                            int maxDimension) {
     if (!tractor_) return false;
     auto* producer = mlt_tractor_producer(reinterpret_cast<mlt_tractor>(tractor_));
     if (frame < 0 || frame >= mlt_producer_get_playtime(producer)) return false;
@@ -2087,25 +2162,11 @@ bool Engine::getFrameRgb(int64_t frame, int& width, int& height, std::vector<uin
     if (!fr) return false;
     // Always render at native profile resolution so MLT composite/affine transitions
     // compute geometry against profile->width x profile->height without offset/cropping.
-    int pw = profile ? profile->width : 0;
-    int ph = profile ? profile->height : 0;
-    std::vector<uint8_t> fullRgb;
-    const bool ok = readRgb(fr, profile, pw, ph, fullRgb);
+    width = profile ? profile->width : 0;
+    height = profile ? profile->height : 0;
+    const bool ok = readRgb(fr,profile,width,height,rgb,previewScaler_,maxDimension,maxDimension);
     mlt_frame_close(fr);
-    if (!ok) return false;
-    const auto longestSide = std::max(pw, ph);
-    if (maxDimension > 0 && longestSide > maxDimension) {
-        const int tw = std::max(2, (pw * maxDimension / longestSide) & ~1);
-        const int th = std::max(2, (ph * maxDimension / longestSide) & ~1);
-        downscaleRgbBilinear(fullRgb, pw, ph, rgb, tw, th);
-        width = tw;
-        height = th;
-    } else {
-        rgb = std::move(fullRgb);
-        width = pw;
-        height = ph;
-    }
-    return true;
+    return ok;
 }
 
 bool Engine::prepareSource(int width,int height,Rational rate) {
@@ -2164,25 +2225,9 @@ bool Engine::getMediaFrameRgb(const std::filesystem::path& media, int64_t frame,
     if (!fr) return false;
     int w = (maxW > 0) ? maxW : profile->width;
     int h = (maxH > 0) ? maxH : profile->height;
-    std::vector<uint8_t> rawRgb;
-    const bool ok = readRgb(fr, profile, w, h, rawRgb);
-    if (ok) {
-        // readRgb overwrites w/h with the decoded frame size; downscale when exceeding caller bounds.
-        if (w > 0 && h > 0 && ((maxW > 0 && w > maxW) || (maxH > 0 && h > maxH))) {
-            const double scaleW = (maxW > 0) ? static_cast<double>(maxW) / static_cast<double>(w) : 1.0;
-            const double scaleH = (maxH > 0) ? static_cast<double>(maxH) / static_cast<double>(h) : 1.0;
-            const double scale = std::min(scaleW, scaleH);
-            const int tw = std::max(2, static_cast<int>(std::floor(w * scale)) & ~1);
-            const int th = std::max(2, static_cast<int>(std::floor(h * scale)) & ~1);
-            downscaleRgbBilinear(rawRgb, w, h, rgb, tw, th);
-            width = tw;
-            height = th;
-        } else {
-            rgb = std::move(rawRgb);
-            width = w;
-            height = h;
-        }
-    }
+    const bool ok = readRgb(fr,profile,w,h,rgb,sourceScaler_,maxW,maxH);
+    width = w;
+    height = h;
     mlt_frame_close(fr);
     harvestHwFlag();
     return ok;

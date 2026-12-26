@@ -455,15 +455,24 @@ ApplicationWindow {
                     Layout.preferredHeight: 34
                     Layout.alignment: Qt.AlignVCenter
                 }
-                Item { Layout.fillWidth: true }
-                Text {
-                    text: workspaceFlow.summary || backend.syncProgress || backend.statusText
-                    color: backend.displaySkin.textMuted
-                    font.pixelSize: 12
-                    elide: Text.ElideRight
-                    Layout.maximumWidth: backend.syncProgress ? 420 : 240
-                    maximumLineCount: 2
-                    wrapMode: Text.Wrap
+                Item {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    Layout.preferredHeight: 22
+                    Text {
+                        objectName: "workspaceStatus"
+                        anchors.fill: parent
+                        text: workspaceFlow.summary || backend.syncProgress || backend.statusText
+                        textFormat: Text.PlainText
+                        color: backend.displaySkin.textMuted
+                        font.pixelSize: 12
+                        horizontalAlignment: Text.AlignRight
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
+                        wrapMode: Text.NoWrap
+                        clip: true
+                    }
                 }
                 MdButton { objectName: "projectLibraryButton"; text: "项目管理"; visible: root.width >= 1100; flat: true; pixelSize: 12; onClicked: projectLibrary.open() }
                 MdIconButton { objectName: "headerAgent"; kind: "copyAgent"; tooltipText: "复制给智能体"; onClicked: backend.copyAgentHandoff() }

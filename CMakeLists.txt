@@ -165,7 +165,8 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
     "${MANDUO_THIRD_PARTY}/vcpkg-ffmpeg-9.0.2-install/x64-windows/share/sdl2"
     "${MANDUO_VCPKG_INSTALLED}/share/sdl2")
   target_include_directories(manduo_media PRIVATE "${MD_AV_HEADERS}")
-  target_link_libraries(manduo_media PUBLIC manduo_project PRIVATE SDL2::SDL2 "${MD_avformat}" "${MD_avcodec}" "${MD_avutil}")
+  find_library(MD_swscale NAMES swscale HINTS "${_media_root}/lib" REQUIRED)
+  target_link_libraries(manduo_media PUBLIC manduo_project PRIVATE SDL2::SDL2 "${MD_avformat}" "${MD_avcodec}" "${MD_avutil}" "${MD_swscale}")
   if(MANDUO_HAVE_QT)
     target_sources(manduo_media PRIVATE src/application/MotionCards.cpp src/application/MotionProjectBridge.cpp src/application/CreatorProcess.cpp src/application/SpeechAttach.cpp)
     target_compile_definitions(manduo_tools PRIVATE MANDUO_MOTION_CARDS MANDUO_CAPTIONS QT_NO_KEYWORDS)

@@ -134,6 +134,9 @@ Item {
     Component.onCompleted: sequenceChanged()
     Connections {
         target: backend
+        function onPlayingChanged() {
+            if (backend.playing && backend.activeMonitor === "source" && root.presenting) root.skip()
+        }
         function onImportFlowStarted(message) {
             if (root.phase !== "prepare") {
                 root.clear()

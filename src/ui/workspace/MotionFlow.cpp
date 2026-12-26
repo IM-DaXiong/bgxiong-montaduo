@@ -66,6 +66,37 @@ void glow(QPainter &p, QPointF center, qreal radius, const QColor &color) {
     p.setBrush(gradient);
     p.drawEllipse(center, radius, radius);
 }
+
+// Blend both dim halos before quantising. A stable sub-level threshold breaks
+// up contours without changing the grain from frame to frame.
+QImage makeBackdrop(QSize size, QColor matte, QColor warm, QColor cool) {
+    QImage image(size, QImage::Format_RGB32);
+    const float radius = std::min(size.width() * .38f, size.height() * .59f);
+    const auto halo = [](float x, float y, float radius) {
+        const float t = std::max(0.f, 1.f - std::sqrt(x*x + y*y) / radius);
+        return .13f * t*t * (3.f - 2.f*t);
+    };
+    for (int y=0; y<size.height(); ++y) {
+        auto *row = reinterpret_cast<QRgb*>(image.scanLine(y));
+        const float dy = (y + .5f - size.height() * .5f) / radius;
+        for (int x=0; x<size.width(); ++x) {
+            const float dx = (x + .5f - size.width() * .5f) / radius;
+            const float a = halo(dx,dy,1.48f);
+            const float b = halo(dx+.5f,dy+.16f,.73f);
+            const float seed = x*.06711056f + y*.00583715f;
+            const float noise = 52.982f * (seed-std::floor(seed));
+            const float threshold = noise-std::floor(noise);
+            const auto blend = [=](int base, int first, int second) {
+                const float mixed = base + a*(first-base);
+                return std::clamp(int(mixed + b*(second-mixed) + threshold),0,255);
+            };
+            row[x] = qRgb(blend(matte.red(),warm.red(),cool.red()),
+                          blend(matte.green(),warm.green(),cool.green()),
+                          blend(matte.blue(),warm.blue(),cool.blue()));
+        }
+    }
+    return image;
+}
 } // namespace
 
 MotionFlow::MotionFlow(QQuickItem *parent) : QQuickPaintedItem(parent) {
@@ -74,6 +105,7 @@ MotionFlow::MotionFlow(QQuickItem *parent) : QQuickPaintedItem(parent) {
 
 QVariantMap MotionFlow::configure(int count, const QColor &accent) {
     settings_ = loadSettings();
+    backdrop_ = {};
     particles_.clear();
     anchors_.clear();
     accent_ = accent;
@@ -147,11 +179,17 @@ QPointF MotionFlow::pickAnchor() {
 void MotionFlow::paint(QPainter *p) {
     const qreal r = std::min(width() * .38, height() * .59);
     if (r <= 0 || particles_.empty()) return;
+    const auto transform = p->deviceTransform();
+    const QSize pixels(qCeil(width()*transform.m11()),qCeil(height()*transform.m22()));
+    if (pixels.isEmpty()) return;
+    if (backdrop_.size()!=pixels || matte_!=fillColor()) {
+        matte_ = fillColor();
+        backdrop_ = makeBackdrop(pixels,matte_,accent_,QColor(settings_.value("videoColor").toString()));
+    }
+    p->drawImage(boundingRect(),backdrop_);
     p->setRenderHint(QPainter::Antialiasing);
     p->translate(width() / 2, height() / 2);
     p->setPen(Qt::NoPen);
-    glow(*p, {}, r * 1.48, withAlpha(accent_, .13));
-    glow(*p, {-.5 * r, -.16 * r}, r * .73, withAlpha(QColor(settings_.value("videoColor").toString()), .13));
 
     const auto light = accent_.lighter(154);
     // Short, fine paths leave an orbital wake without a separate blur pass.

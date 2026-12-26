@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QQuickPaintedItem>
+#include <QImage>
 #include <QtQml/qqmlregistration.h>
 #include <QVariantMap>
 #include <vector>
@@ -26,5 +27,7 @@ private:
     QList<QPointF> anchors_;
     QVariantMap settings_;
     QColor accent_;
+    QImage backdrop_;
+    QColor matte_;
     qreal angle_ = 0;
 };

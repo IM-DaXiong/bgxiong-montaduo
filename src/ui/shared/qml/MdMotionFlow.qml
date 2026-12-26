@@ -17,7 +17,7 @@ Item {
     property var queue: []
     property int next: 0
     property real launchIn: 0
-    property real playbackRate: 1
+    property real launchRate: 1
     property int runId: 0
     readonly property real cycleMs: settings ? settings.popMs + settings.beamMs + settings.shrinkMs : 0
 
@@ -27,7 +27,7 @@ Item {
         queue = []
         next = 0
         launchIn = 0
-        playbackRate = 1
+        launchRate = 1
         for (let i = 0; i < cards.count; ++i) cards.itemAt(i).reset()
     }
 
@@ -48,7 +48,8 @@ Item {
         field.setAssetCount(count)
         const span = settings.fastAtItems - settings.normalThroughItems
         const fraction = Math.max(0, Math.min(1, (count - settings.normalThroughItems) / span))
-        playbackRate = 1 + fraction * (settings.maxPlaybackRate - 1)
+        // Large batches overlap more cards, never accelerate an individual flight.
+        launchRate = 1 + fraction * (settings.maxPlaybackRate - 1)
         queue = items
         for (let i = 0; i < Math.min(items.length, cards.count); ++i)
             cards.itemAt(i).load(i)
@@ -62,7 +63,6 @@ Item {
         field.height = bounds.height
         field.advance(dt)
         if (!queue.length) return
-        dt = Math.min(dt * playbackRate, 50)
         const token = runId
         launchIn -= dt
         if (next < queue.length && launchIn <= 0) {
@@ -70,7 +70,7 @@ Item {
             if (card.indexInQueue === next && card.ready) {
                 card.anchorPoint = field.pickAnchor()
                 card.age = 0
-                launchIn = Math.max(settings.intervalMs, settings.beamMs / 3, cycleMs / (cards.count - 1))
+                launchIn = Math.max(settings.intervalMs / launchRate, settings.beamMs / 4, cycleMs / (cards.count - 1))
                 ++next
             }
         }
@@ -126,7 +126,7 @@ Item {
     Repeater {
         id: cards
         // A fixed number of slots bounds image decoding and retained scene nodes.
-        model: 7
+        model: 8
         delegate: Item {
             id: burst
             objectName: "motionBurst"
@@ -144,7 +144,8 @@ Item {
                 kind === "video" ? flow.settings.videoColor : backend.displaySkin.accentFill
             readonly property real birth: record ? Math.min(1, age / flow.settings.popMs) : 0
             readonly property real beamTime: record ? (age - flow.settings.popMs) / flow.settings.beamMs : -1
-            readonly property bool atTarget: beamTime >= .76
+            readonly property real travel: .72
+            readonly property bool atTarget: beamTime >= travel
             readonly property real tail: record ? Math.max(0, (age - flow.settings.popMs - flow.settings.beamMs) / flow.settings.shrinkMs) : 0
             readonly property real originX: field.x + anchorPoint.x * field.width
             readonly property real originY: field.y + anchorPoint.y * field.height
@@ -225,8 +226,8 @@ Item {
                 anchors.fill: parent
                 visible: burst.visible && burst.beamTime >= 0 && burst.beamTime < 1 &&
                          burst.target.width > 0 && burst.target.height > 0
-                opacity: visible ? Math.min(1, (1 - burst.beamTime) / .21) : 0
-                readonly property real t: burst.ease(Math.max(0, Math.min(1, burst.beamTime / .76)))
+                opacity: visible ? burst.ease(Math.min(1, burst.beamTime / .11, (1 - burst.beamTime) / .23)) : 0
+                readonly property real t: burst.ease(Math.max(0, Math.min(1, burst.beamTime / burst.travel)))
                 readonly property real dx: burst.target.x + burst.target.width / 2 - burst.originX
                 readonly property real dy: burst.target.y + burst.target.height / 2 - burst.originY
                 readonly property real bend: burst.record ? flow.settings.beamBend * (burst.indexInQueue % 2 ? -1 : 1) : 0
@@ -257,9 +258,13 @@ Item {
                     }
                 }
                 Spark { x: burst.originX; y: burst.originY; ink: burst.ink }
-                Spark { x: beam.headX; y: beam.headY; ink: burst.ink; scale: burst.atTarget ? 1.45 : .8 }
+                Spark {
+                    x: beam.headX; y: beam.headY; ink: burst.ink
+                    scale: .8 + .65 * burst.ease(Math.max(0, Math.min(1, (burst.beamTime - .6) / .2)))
+                }
                 Rectangle {
                     visible: burst.atTarget
+                    opacity: burst.ease(Math.max(0, Math.min(1, (burst.beamTime - burst.travel) / .08)))
                     x: burst.target.x
                     y: burst.target.y
                     width: burst.target.width

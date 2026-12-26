@@ -3331,6 +3331,129 @@ int main(int argc, char* argv[]) {
             }
         });
         sample->start(40);
+        if (arguments.contains("--self-test-playback-cadence")) {
+            if (!backend.createProject(QDir(testRoot).filePath("cadence"),"cadence","QA",1920,1080,24,1)) return 440;
+            int end=0;
+            for (const auto& path:arguments.mid(arguments.indexOf("--self-test-playback-cadence")+1)) {
+                if (!backend.importFiles({path}) || backend.sourceDurationFrames()<96) return 441;
+                backend.setSourcePlayhead(0);
+                backend.setMarkIn();
+                backend.setSourcePlayhead(95);
+                backend.setMarkOut();
+                backend.setPlayhead(end);
+                if (!backend.insertFromMarks()) return 442;
+                end+=96;
+            }
+            backend.activateMonitor("program");
+            backend.setPlayhead(0);
+            QMetaObject::invokeMethod(flow,"skip");
+            win->grabWindow();
+            QEventLoop run;
+            QElapsedTimer clock;
+            std::vector<qint64> intervals, decode;
+            // The render thread synchronizes scene state while the GUI thread
+            // is blocked. Count unique playheads actually submitted to Qt.
+            auto submitted=std::make_shared<std::atomic<int>>(0);
+            auto lastSync=std::make_shared<std::atomic<int>>(-1);
+            const auto sync=QObject::connect(win,&QQuickWindow::afterSynchronizing,win,[&backend,submitted,lastSync]{
+                const int frame=backend.playhead();
+                if (lastSync->exchange(frame)!=frame) ++*submitted;
+            },Qt::DirectConnection);
+            qint64 start=0,last=0,cut=0;
+            int prev=0,missed=0;
+            QObject::connect(&backend,&Backend::playheadChanged,&run,[&]{start=clock.nsecsElapsed();});
+            QObject::connect(&backend,&Backend::framesChanged,&run,[&]{
+                const auto now=clock.nsecsElapsed();
+                const auto frame=backend.playhead();
+                if (frame<=prev) return;
+                missed+=frame-prev-1;
+                if (frame/96!=prev/96) cut=std::max(cut,now-last);
+                if (prev) intervals.push_back(now-last);
+                decode.push_back(now-start);
+                last=now;
+                prev=frame;
+            });
+            QObject::connect(&backend,&Backend::playingChanged,&run,[&]{if (!backend.playing()) run.quit();});
+            QTimer::singleShot(end*60+5000,&run,&QEventLoop::quit);
+            clock.start();
+            backend.togglePlay();
+            run.exec();
+            win->grabWindow();
+            QObject::disconnect(sync);
+            if (intervals.empty()) return 443;
+            std::sort(intervals.begin(),intervals.end());
+            std::sort(decode.begin(),decode.end());
+            std::cerr<<"cadence frames="<<end<<" last="<<prev<<" missed="<<missed<<" ms="<<clock.elapsed()
+                     <<" intervalP95="<<intervals[intervals.size()*95/100]/1e6<<" max="<<intervals.back()/1e6
+                     <<" cut="<<cut/1e6<<" decodeP50="<<decode[decode.size()/2]/1e6<<" decodeP95="<<decode[decode.size()*95/100]/1e6
+                     <<" submitted="<<submitted->load()<<" samples="<<backend.playedSamples()<<std::endl;
+            return prev==end-1 && !backend.playing() && backend.playedSamples()==end*2000LL ? 0 : 444;
+        }
+        if (arguments.contains("--self-test-bin-playback")) {
+            auto visible = [win](const QString& name) -> QQuickItem* {
+                QVector<QQuickItem*> items;
+                collectNamed(win->contentItem(),name,items);
+                for (auto* item:items)
+                    if (item->isVisible() && item->isEnabled() && item->width()>0) return item;
+                return nullptr;
+            };
+            auto click = [win](QQuickItem* item) {
+                const auto p=item->mapToScene(item->boundingRect().center());
+                for (auto type:{QEvent::MouseMove,QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+                    QMouseEvent event(type,p,p,win->mapToGlobal(p),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                                      type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+                    QCoreApplication::sendEvent(win,&event);
+                }
+            };
+            if (!backend.importDirectory(arguments.last()) ||
+                !waitUntil(backend,[&]{return flow->property("phase")=="pool" && visible("binAsset");})) return 430;
+            if (backend.playing()) return 431;
+            auto* status=visible("workspaceStatus");
+            if (!status || backend.activeMonitor()!="source") return 436;
+            win->grabWindow();
+            // Text.boundingRect follows the glyph run, not the allocated layout slot.
+            auto slot=[status] { return status->mapRectToScene(QRectF(QPointF(),status->size())); };
+            const auto rect=slot();
+            const auto stage=flow->property("stage");
+            flow->setProperty("stage",QString(120,QChar(0x540c)));
+            win->grabWindow();
+            const auto after=slot();
+            qInfo()<<"status geometry"<<rect<<after<<"lines"<<status->property("lineCount");
+            if (status->property("lineCount").toInt()!=1 || rect!=after) return 437;
+            flow->setProperty("stage",stage);
+            backend.activateMonitor("program");
+            click(visible("binAsset"));
+            const auto first=backend.sourceFrame();
+            const auto id=backend.selectedAssetId();
+            double peak=0;
+            const auto advanced=waitUntil(backend,[&]{
+                peak=std::max(peak,backend.leftPeak());
+                return backend.sourcePlayhead()>=10 && peak>0.001 && backend.sourceFrame()!=first;
+            },1800);
+            std::cerr<<"bin playback deck="<<backend.activeMonitor().toStdString()<<" frame="<<backend.sourcePlayhead()
+                     <<" samples="<<backend.deviceSamples()<<" peak="<<peak<<" changed="<<(backend.sourceFrame()!=first)<<std::endl;
+            if (!advanced || !backend.playing() || backend.activeMonitor()!="source" ||
+                backend.deviceSamples()<=0 || flow->property("presenting").toBool()) return 432;
+            QVector<QQuickItem*> buttons;
+            collectNamed(visible("sourceMonitor"),"transportBtn",buttons);
+            for (auto* button:buttons) if (button->property("kind")=="play" && button->isVisible()) {
+                click(button);
+                if (backend.playing()) return 433;
+                const int paused=backend.sourcePlayhead();
+                // Qt.ApplicationShortcut requires an active window even for synthetic keys.
+                if (!win->isActive()) win->requestActivate();
+                if (!waitUntil(backend,[win]{return win->isActive();},2000)) return 438;
+                for (auto type:{QEvent::KeyPress,QEvent::KeyRelease}) {
+                    QKeyEvent key(type,Qt::Key_Space,Qt::NoModifier);
+                    QCoreApplication::sendEvent(win,&key);
+                }
+                if (!waitUntil(backend,[&]{return backend.sourcePlayhead()>paused+3;},1200) ||
+                    backend.selectedAssetId()!=id || backend.playhead()!=0) return 434;
+                backend.pause();
+                return 0;
+            }
+            return 435;
+        }
         if (arguments.contains("--self-test-workspace-flow")) {
             auto click = [win](const char* name) {
                 auto *button = win->findChild<QQuickItem*>(name);

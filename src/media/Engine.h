@@ -4,10 +4,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+struct SwsContext;
 
 namespace manduo::media {
 
@@ -122,6 +125,8 @@ public:
     }
     void setMediaInputs(MediaInputs inputs) { media_=std::move(inputs); }
     void setMinFrames(int64_t frames);
+    void startPreview(int first,int end,int maxDimension);
+    void stopPreview();
     bool buildGraph(const Sequence& sequence, const std::vector<std::filesystem::path>& extraAudio = {});
     bool grabFrame(int64_t frame, const std::filesystem::path& ppmPath);
     bool getFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb,
@@ -149,6 +154,11 @@ private:
     void* tractor_{nullptr};
     void* sourceProfile_{nullptr};
     void* sourceProducer_{nullptr};
+    struct Preview;
+    std::unique_ptr<Preview> preview_;
+    bool renderFrameRgb(int64_t frame, int& width, int& height, std::vector<uint8_t>& rgb, int maxDimension);
+    SwsContext* previewScaler_{nullptr};
+    SwsContext* sourceScaler_{nullptr};
     std::filesystem::path sourcePath_;
     void closeSourceProducer();
     bool ok_{false};

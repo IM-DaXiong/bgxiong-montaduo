@@ -85,7 +85,15 @@ Rectangle {
             ids = ids.includes(id) ? ids.filter(k => k !== id) : ids.concat([id])
         } else ids = [id]
         selected = ids
-        if (ids.length) backend.selectAsset(ids.includes(id) ? id : ids[0])
+        if (!ids.length) return
+        const preview = !(modifiers & (Qt.ShiftModifier | Qt.ControlModifier))
+        if (preview) {
+            root.forceActiveFocus()
+            backend.activateMonitor("source")
+        }
+        backend.selectAsset(ids.includes(id) ? id : ids[0])
+        if (preview && (backend.selectedMediaKind === "video" || backend.selectedMediaKind === "audio"))
+            backend.invokeAction("play.toggle")
     }
     function act(action, value = "") {
         if (backend.editBin(selected, action, value)) manage.close()
@@ -497,6 +505,7 @@ Rectangle {
                     anchors.fill: parent
                     tile: row
                     onDoubleClicked: {
+                        info = null
                         backend.selectAsset(row.assetId)
                         aliasEdit.text = row.modelData.alias || ""
                         aliasEdit.visible = true
