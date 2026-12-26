@@ -1,5 +1,7 @@
 # MontaDuo 开发文档
 
+- [2026-12-26 漫朵 Manduo 五瓣标志与多皮肤校样](plans/20261226-PLAN-Manduo五瓣标志.md)
+
 - [Manduo 品牌备忘录](notes/20261226-NOTE-Manduo品牌备忘录.md) · 公开资料与软件界面的用名约定。
 
 - [2026-12-26 Manduo 更名、开发版启动与独立安装](plans/20261226-PLAN-Manduo更名与新工具安装.md) · R2 审核通过，实施中，含画布重开缓存。
