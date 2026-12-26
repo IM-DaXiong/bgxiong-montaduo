@@ -515,6 +515,7 @@ Rectangle {
                 }
             }
         }
+    }
 
     Rectangle {
         anchors.left: parent.left
@@ -538,7 +539,6 @@ Rectangle {
     Component.onCompleted: {
         const s = backend.layoutValue("binScope", "current")
         const v = backend.layoutValue("binView", "list")
-    }
         if (s) root.scope = "" + s
         if (v) root.viewMode = ("" + v === "card" || "" + v === "cards") ? "card" : "list"
         refreshHits()
