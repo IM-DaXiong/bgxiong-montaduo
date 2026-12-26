@@ -4,6 +4,8 @@
 
 bgxiong-montaduo 是面向剪辑师与 AI 智能体的独立非线性剪辑台。两者共用同一份可编辑时间线。Windows 优先，生产技术路线为 C++、Qt 6 Quick、MLT。工程、数据库和保存流程独立；比格熊提供可选的画布、主题与生成服务连接。
 
+[Manduo 品牌备忘录](docs/dev/notes/20261226-NOTE-Manduo品牌备忘录.md) · 中文名「慢朵」，宣传语「慢无边界，朵朵生花。」
+
 - [项目愿景](docs/dev/reqs/20261203-REQ-产品愿景与范围.md)
 - [开发文档总导航](docs/dev/INDEX.md)
 - [总计划与 P0–P6 阶段入口](docs/dev/plans/20261203-PLAN-MontaDuo独立剪辑台开发与验收.md)
