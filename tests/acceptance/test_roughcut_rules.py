@@ -11,13 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILL_SRC = Path(os.environ.get(
-    "MANDUO_ROUGH CUT_SKILL",
-    r"L:\00Dev\bgxiong-content-skills-wt-visual-roughcut\skills\story-trailer-roughcut",
-).replace("ROUGH CUT", "ROUGHCUT"))
-# fix env key without space
-SKILL_SRC = Path(os.environ.get(
     "MANDUO_ROUGHCUT_SKILL",
-    r"L:\00Dev\bgxiong-content-skills-wt-visual-roughcut\skills\story-trailer-roughcut",
+    ROOT.parent / "bgxiong-content-skills" / "skills" / "story-trailer-roughcut",
 ))
 CLI = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "build" / "windows-msvc-x64-release" / "manduo-cli.exe")
 

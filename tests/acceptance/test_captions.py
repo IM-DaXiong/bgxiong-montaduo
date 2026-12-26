@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as folder:
             pixels.write(row*240)
     run("ffmpeg","-v","error","-f","rawvideo","-pix_fmt","gray","-s","320x240","-r","24","-i",raw,
         "-f","lavfi","-i","sine=frequency=440:duration=5:sample_rate=48000","-c:v","mpeg4","-c:a","aac",media)
-    call("create","demo","Demo")
+    call("create","demo","Demo","24","1")
     meta=root/"meta.json"
     meta.write_text('{"isCurrent":true}')
     call("import-asset","av","test",media,meta)

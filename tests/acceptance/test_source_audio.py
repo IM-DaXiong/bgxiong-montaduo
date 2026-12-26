@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as folder:
             pixels.write(row*240)
     run("ffmpeg","-v","error","-f","rawvideo","-pix_fmt","gray","-s","320x240","-r","24","-i",raw,
         "-f","lavfi","-i","sine=frequency=440:duration=5:sample_rate=48000","-c:v","mpeg4","-c:a","aac",media)
-    call("create","demo","Demo")
+    call("create","demo","Demo","24","1")
     meta=root/"meta.json"
     meta.write_text('{"isCurrent":true}')
     call("import-asset","av","test",media,meta)
@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert call("redo",token,"redo1")["ok"]
     assert call("dump-sequence")["sequence"]["videoTracks"][0]["clips"][-1]==right
     project=root/"moved-project"
-    call("create","demo","Demo")
+    call("create","demo","Demo","24","1")
     call("import-asset","av","test",media,meta)
     commit(0,insert("V1"),insert("A1"))
     commit(1,dict(op="unlinkClip",clipId="V1"))
@@ -112,7 +112,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert abs(measure("move-redone")-ref)<.5
     # Repeat the overwrite on a sequence with nonzero source origin.
     project = root / "offset-project"
-    call("create","demo","Demo")
+    call("create","demo","Demo","24","1")
     call("import-asset","av","test",media,meta)
     base=insert("V1")
     del base["linkGroupId"]
@@ -174,7 +174,7 @@ with tempfile.TemporaryDirectory() as folder:
     print("PASS PNG/WAV/MP4 nonzero range")
     for pos,end in [(0,24),(72,96),(0,96)]:
         project=root/f"cut-{pos}-{end}"
-        call("create","demo","Demo")
+        call("create","demo","Demo","24","1")
         call("import-asset","av","test",media,meta)
         commit(0,base)
         commit(1,dict(over,timeline=dict(begin=pos,end=end),sourceEnd=src(end-pos)))

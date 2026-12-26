@@ -197,7 +197,11 @@ def main() -> None:
         })
         assert r_mus["ok"] and r_mus["attached"] is True and r_mus["coveredFrames"] == 60, r_mus
         ad = c.call("manduo_asset_detail", {"assetVersionId": "bgm-auto"})
-        assert ad["ok"] and ad["kind"] == "audio" and (ad.get("hasAudio") is True or ad.get("probe", {}).get("audio") is True), ad
+        assert ad["ok"] and ad["mediaKind"] == "audio" and ad["hasAudio"] is True, ad
+        assert ad["probe"]["audio"] is True, ad
+        assets = c.call("manduo_list_assets", {})
+        bgm = next(a for a in assets["items"] if a["assetVersionId"] == "bgm-auto")
+        assert bgm["kind"] == "audio" and bgm["hasAudio"] is True, bgm
 
         # 6. closeGap without tracks fails with occupied_gap + nextAction; with tracks=["V1"] succeeds
         r_gap_fail = c.call("manduo_preview_edit", {

@@ -10,6 +10,9 @@ from pathlib import Path
 
 def build_runtime_env(mcp_exe: Path) -> dict[str, str]:
     env = os.environ.copy()
+    if any((mcp_exe.parent / "lib" / d).is_dir() for d in ("mlt", "mlt-7")):
+        env["MANDUO_MLT_PREFIX"] = str(mcp_exe.parent)
+        return env
     repo = mcp_exe.parent.parent.parent
     bins = [
         repo / "third-party" / "qt" / "6.8.3" / "msvc2022_64" / "bin",
