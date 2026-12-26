@@ -8,6 +8,7 @@ import Manduo
 ApplicationWindow {
     id: root
     objectName: "mainWindow"
+    MdProjectLibrary { id: projectLibrary }
     MdMotionProject { id: motion; anchors.centerIn: parent; width: Math.min(root.width-32,700) }
     MdCaptions { id: subtitles; anchors.centerIn: parent; width: Math.min(root.width-32,930); height: Math.min(root.height-32,590) }
     MdDialog {
@@ -200,9 +201,9 @@ ApplicationWindow {
     }
     width: 1440
     height: 900
-    visible: true
+    visibility: Window.Windowed
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint
-    title: "比格熊剪辑台 — " + (backend.projectName || "未打开")
+    title: "漫朵剪辑台 — " + (backend.projectName || "未打开")
     color: backend.displaySkin.bg
     palette.window: backend.displaySkin.bgRaised
     palette.windowText: backend.displaySkin.text
@@ -351,6 +352,8 @@ ApplicationWindow {
 
                 Text {
                     id: projectCrumb
+                    Layout.maximumWidth: Math.max(110, Math.min(310, root.width * 0.22))
+                    elide: Text.ElideMiddle
                     text: "工程  /  " + backend.projectName
                     color: backend.displaySkin.textMuted
                     font.pixelSize: 14
@@ -369,6 +372,8 @@ ApplicationWindow {
                         Action { text: "新建工程"; onTriggered: projectFormat.open() }
                         Action { text: "更改帧率并另存"; enabled: !backend.canvasBusy && backend.projectPath.length>0; onTriggered: rateDialog.open() }
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
+                        Action { text: "项目管理"; onTriggered: projectLibrary.open() }
+                        Action { text: "导入目录…"; enabled: !backend.importing && !backend.canvasBusy; onTriggered: backend.importDirectoryPrompt() }
                         Action { text: "动态模板…"; enabled: backend.projectPath.length > 0; onTriggered: motion.open() }
                         Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
                         Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
@@ -409,7 +414,7 @@ ApplicationWindow {
                                     }
                                 }
                             }
-                            onObjectAdded: function(index, object) { projectMenu.insertItem(7 + index, object) }
+                            onObjectAdded: function(index, object) { projectMenu.insertItem(13 + index, object) }
                             onObjectRemoved: function(index, object) { projectMenu.removeItem(object) }
                         }
                         MenuItem {
@@ -440,7 +445,7 @@ ApplicationWindow {
                 }
                 Item { Layout.fillWidth: true }
                 Text {
-                    text: backend.syncProgress || backend.statusText
+                    text: workspaceFlow.summary || backend.syncProgress || backend.statusText
                     color: backend.displaySkin.textMuted
                     font.pixelSize: 12
                     elide: Text.ElideRight
@@ -448,6 +453,7 @@ ApplicationWindow {
                     maximumLineCount: 2
                     wrapMode: Text.Wrap
                 }
+                MdButton { objectName: "projectLibraryButton"; text: "项目管理"; visible: root.width >= 1100; flat: true; pixelSize: 12; onClicked: projectLibrary.open() }
                 MdIconButton { objectName: "headerAgent"; kind: "copyAgent"; tooltipText: "复制给智能体"; onClicked: backend.copyAgentHandoff() }
                 MdIconButton {
                     objectName: "headerSave"
@@ -599,11 +605,12 @@ ApplicationWindow {
                         rightItem: Item { id: monitorStandard; anchors.fill: parent }
                     }
                 }
-                bottomItem: MdTimeline { id: timelineSurface; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
+                bottomItem: MdTimeline { id: timelineSurface; presentation: workspaceFlow; onEditCaption: i => subtitles.editCue(i); anchors.fill: parent }
             }
 
             MdBin {
                 id: assetBin
+                presentation: workspaceFlow
                 actionBarHeight: workArea.actionBarHeight
                 onOpenEpisodeContext: root.episodeContextOpen = !root.episodeContextOpen
                 parent: root.tallMediaPool ? tallBinSlot : standardBinSlot
@@ -612,9 +619,19 @@ ApplicationWindow {
                 onAssetDragFinished: (position, assetId, alias, duration,info) => timelineSurface.finishAssetDrag(position, assetId, alias, duration,info)
                 onAssetDragCanceled: timelineSurface.cancelAssetDrag()
             }
+            MdWorkspaceFlow {
+                id: workspaceFlow
+                objectName: "workspaceFlow"
+                anchors.fill: parent
+                z: 35
+                bin: assetBin
+                timeline: timelineSurface
+                sourceScreen: sourceView.screenItem
+                progressScreen: programView.screenItem
+            }
             ShotReview {
                 id: shotReviewDrawer
-                visible: root.shotReviewOpen
+                visible: root.shotReviewOpen && !busy
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
                 anchors.right: parent.right
@@ -669,6 +686,7 @@ ApplicationWindow {
                         onSourceCanceled: timelineSurface.cancelAssetDrag()
                     }
                     rightItem: MdMonitor {
+                        id: programView
                         objectName: "programMonitor"
                         timelineEnd: timelineSurface.lastFrame - 1
                         frameRate: timelineSurface.frameRate
@@ -709,6 +727,18 @@ ApplicationWindow {
                             text: "ⓘ"
                             tooltipText: "查看所选版本的素材信息"
                             onClicked: assetInfoDialog.open()
+                        }
+                        MdButton {
+                            objectName: "analyzeShots"
+                            flat: true
+                            text: "分析镜头"
+                            pixelSize: 12
+                            enabled: !!backend.selectedAssetId && backend.selectedMediaKind === "video" &&
+                                     !shotReviewDrawer.busy && !backend.canvasBusy && !backend.importing
+                            onClicked: {
+                                root.shotReviewOpen = true
+                                shotReviewDrawer.startForAsset(backend.selectedAssetId)
+                            }
                         }
                         Text {
                             text: "选区 " + root.tc(backend.markIn).slice(3) + " – " + root.tc(backend.markOut-1).slice(3)

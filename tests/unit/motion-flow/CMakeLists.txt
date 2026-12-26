@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.24)
+project(MotionFlowTest LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+find_package(Qt6 REQUIRED COMPONENTS Quick)
+qt_standard_project_setup(REQUIRES 6.8)
+get_filename_component(repo "../../.." ABSOLUTE)
+set(flow "${repo}/src/ui/workspace/MotionFlow")
+set(component "${repo}/src/ui/shared/qml/MdMotionFlow.qml")
+qt_add_executable(motion-flow-test MotionFlowTest.cpp)
+set_source_files_properties("${component}" PROPERTIES QT_RESOURCE_ALIAS MdMotionFlow.qml)
+qt_add_qml_module(motion-flow-test URI Manduo
+    SOURCES "${flow}.h" "${flow}.cpp"
+    QML_FILES "${component}")
+target_include_directories(motion-flow-test PRIVATE "${repo}/src/ui/workspace")
+target_link_libraries(motion-flow-test PRIVATE Qt6::Quick)
+configure_file("${repo}/assets/motion-flow.json" motion-flow.json COPYONLY)

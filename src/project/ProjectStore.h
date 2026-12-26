@@ -95,6 +95,7 @@ struct LiveMediaBinding {
     int64_t byteSize{0};
     std::string originalPath;
     bool available{true};
+    bool replaceUnreferenced{false};
 };
 
 struct SearchHit {

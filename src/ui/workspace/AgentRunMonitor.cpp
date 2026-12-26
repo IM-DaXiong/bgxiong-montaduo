@@ -26,6 +26,7 @@ void AgentRunMonitor::setSession(const std::shared_ptr<manduo::application::Sess
         }
     }
     session_ = session;
+    displayedRevision_ = session_ ? session_->store().currentRevision() : -1;
     runId_.clear();
     status_.clear();
     phase_.clear();
@@ -43,6 +44,13 @@ void AgentRunMonitor::poll() {
         return;
     }
     try {
+        // The persisted revision also covers standalone edits and runs that
+        // both started and finished between two polling intervals.
+        const auto current = session_->store().currentRevision();
+        if (current != displayedRevision_) {
+            emit committedRevision(current);
+            displayedRevision_ = current;
+        }
         manduo::application::RoughCutRun run(session_->store());
         const auto seqIds = session_->store().sequenceIds();
         if (seqIds.empty()) {
@@ -87,10 +95,6 @@ void AgentRunMonitor::poll() {
                     stepSummary_ = QStringLiteral("观察中");
                 } else if (phase_ == "stopping" || phase_ == "stopped") {
                     stepSummary_ = QStringLiteral("已终止（保留已落剪步骤）");
-                }
-                if (phase_ == "committed") {
-                    const qint64 rev = ev.value("revision", revision_);
-                    emit committedRevision(rev);
                 }
             }
             auto snap = st.at("run");

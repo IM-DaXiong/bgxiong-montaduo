@@ -26,7 +26,7 @@
 #include "media/Engine.h"
 #endif
 
-namespace manduo::canvas_sync { struct MediaLinks; }
+class QLockFile;
 
 struct CanvasActivity {
     qint64 lastMs = 0;
@@ -151,7 +151,7 @@ public:
     Q_INVOKABLE QString assetDetailJson(const QString& assetVersionId, bool includeAnalysis = false) const;
     Q_INVOKABLE QString saveAssetEditorNotes(const QString& assetVersionId, int expectedRevision, const QString& editorNotes);
     Q_INVOKABLE bool copyPlainText(const QString& text) const;
-    Q_INVOKABLE QString startShotAnalysisJson(const QString& reqJson);
+    Q_INVOKABLE void startShotAnalysisAsync(const QString& reqJson);
     Q_INVOKABLE QString readShotAnalysisJson(const QString& analysisRef, int revision = 0, const QString& view = QStringLiteral("summary"), const QString& cursor = {}, int limit = 50) const;
     Q_INVOKABLE QString reviseShotAnalysisJson(const QString& reqJson);
     Q_INVOKABLE QString exportShotFramesJson(const QString& reqJson);
@@ -235,6 +235,12 @@ public:
     Q_INVOKABLE void cancelImport();
     Q_INVOKABLE bool queueImport(const QVariant& urls, int atFrame=-1, const QString& trackId={});
     Q_INVOKABLE bool importPrompt();
+    Q_INVOKABLE bool importDirectoryPrompt();
+    Q_INVOKABLE bool importDirectory(const QString& directory);
+    void prepareImportThumbs(const QStringList& ids);
+    Q_INVOKABLE QVariantList projectLibrary() const;
+    Q_INVOKABLE bool openLibraryProject(const QString& key);
+    Q_INVOKABLE bool cleanLibraryProject(const QString& key, bool removeProject);
     Q_INVOKABLE bool importFiles(const QStringList& paths);
     Q_INVOKABLE bool importUrls(const QVariant& urls);
     Q_INVOKABLE QString binJson(const QString& scope = QStringLiteral("all"), const QString& text = {},
@@ -242,6 +248,7 @@ public:
     Q_INVOKABLE bool editBin(const QStringList& ids, const QString& action, const QString& value={});
     Q_INVOKABLE QString assetThumbUrl(const QString& assetVersionId);
     Q_INVOKABLE QString assetThumbPath(const QString& assetVersionId) const;
+    Q_INVOKABLE QString existingThumbUrl(const QString& id) const;
     Q_INVOKABLE QString ensureBinThumbs();
     Q_INVOKABLE void requestBinInfo(const QString& id, bool visible);
     Q_INVOKABLE void requestThumb(const QString& id, bool visible);
@@ -389,6 +396,11 @@ signals:
     void voiceChanged();
     void processingClipChanged();
     void importingChanged();
+    void importFlowStarted(QString stage);
+    void importThumbProgress(int done, int total);
+    void importThumbsPrepared(QVariantList items);
+    void directoryImportFinished(bool success, QString error);
+    void libraryCleaned(QString message);
     void importRequested();
     void canvasWorkflowChanged();
     void syncProgressChanged();
@@ -398,14 +410,26 @@ signals:
     void canvasCloseApproved();
     void recentProjectsChanged();
     void agentRunChanged();
+    void agentAnalysisProgress(QString stage,int done,int total);
+    void shotAnalysisFinished(QString result);
     void agentFollowLiveChanged();
     void speedDraftChanged(const QString& clipId, const QString& draftJson);
     void curveWindowRequested(const QString& tab);
 
 private:
+    friend class AgentWorkspace;
+    bool shotAnalysisBusy_{};
     std::shared_ptr<std::atomic_bool> importCancel_;
-    bool queuePaths(const QStringList& paths, int atFrame=-1, const QString& trackId={});
-    void activateProject(std::shared_ptr<manduo::application::Session> next);
+    bool queuePaths(const QStringList& paths, int atFrame=-1, const QString& trackId={}, bool fromDirectory=false);
+    void finishImportThumb(const QString& id, const QString& url);
+    void endThumbBatch();
+    QHash<QString,int> preparingThumbs_;
+    QVariantList preparedItems_;
+    bool createMediaProject(const QString& source);
+    bool pendingDirectory_ = false;
+    bool libraryCleaning_ = false;
+    std::shared_ptr<QLockFile> libraryLease_;
+    void activateProject(std::shared_ptr<manduo::application::Session> next, std::shared_ptr<QLockFile> lease = {});
     void refresh(const QString& status);
     void rebuildEngine(bool deferProgram = false);
     void pullFrames(bool playback = false);
@@ -473,13 +497,12 @@ private:
     QString normalizeProjectDir(const QString& path) const;
     bool sameProjectDir(const QString& a, const QString& b) const;
     bool isInternalManagedPath(const QString& path) const;
-    bool isCanvasScratchSession() const;
+    bool isCanvasSnapshotPath(const QString& path) const;
+    bool isManagedCanvas() const;
     QString mapProjectError(const QString& detail) const;
     QSettings appSettings() const;
     void finishCanvasChange();
     bool canvasDirty() const;
-    QTemporaryDir canvasScratch_;
-    std::vector<std::shared_ptr<manduo::canvas_sync::MediaLinks>> canvasLinks_;
     std::shared_ptr<manduo::application::Session> session_;
     AgentRunMonitor agentMonitor_;
     std::shared_ptr<std::atomic_bool> recognition_;
@@ -506,7 +529,7 @@ private:
     QString syncProgress_, approvedCanvas_;
     QJsonObject firstSync_;
     void showSyncProgress(const QString& text);
-    void endCanvasRequest();
+    void endCanvasRequest(bool aborted = true);
     void checkFirstSync(const QJsonObject& canvas, bool preview);
     bool syncPreview_{false};
     int savedCanvasRevision_{-1};

@@ -20,7 +20,7 @@ std::filesystem::path resolveMediaPath(const project::ProjectStore& store, const
         if (std::filesystem::exists(p)) return p;
     }
     if (rec.relativePath && !rec.relativePath->empty()) {
-        auto p = store.root() / *rec.relativePath;
+        auto p = store.root() / pathFromUtf8(*rec.relativePath);
         if (std::filesystem::exists(p)) return p;
     }
     return {};
@@ -117,6 +117,7 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
     std::string primaryAssetId;
 
     for (size_t idx = 0; idx < req.items.size(); ++idx) {
+        if (idx && req.onProgress) req.onProgress(idx);
         const auto& item = req.items[idx];
         const std::string itemId = item.itemId.empty() ? ("item-" + std::to_string(idx + 1)) : item.itemId;
         if (primaryAssetId.empty()) primaryAssetId = item.assetVersionId;
@@ -137,7 +138,7 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
         }
 
         // Content dedup check (preserve user order, skip duplicate decode when exact same media + range)
-        const std::string contentKey = (asset->sha256 && !asset->sha256->empty() ? *asset->sha256 : media.string()) +
+        const std::string contentKey = (asset->sha256 && !asset->sha256->empty() ? *asset->sha256 : pathToUtf8(media)) +
                                        "|" + std::to_string(item.sourceInFrame) + "|" + std::to_string(item.sourceOutFrame);
         if (auto it = seenContent.find(contentKey); it != seenContent.end()) {
             itemsOut.push_back({{"itemId", itemId}, {"assetVersionId", item.assetVersionId}, {"status", "deduplicated"},
@@ -280,6 +281,7 @@ nlohmann::json startShotAnalysis(project::ProjectStore& store, const ShotAnalysi
     revRec.analysisId = makeRevisionRowId(analysisRef, 1);
     revRec.kind = "shot_manifest_revision";
     store.upsertAnalysis(revRec);
+    if (req.onProgress) req.onProgress(req.items.size());
 
     return {
         {"ok", true},

@@ -10,6 +10,7 @@ Item {
     property int playhead: 0
     property real frameRate: 24
     property bool program: false
+    readonly property alias screenItem: viewer
     property int timelineEnd: -1
     property int sourceEnd: {
         void backend.selectedAssetId

@@ -1,39 +1,63 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import Manduo
 
 Rectangle {
     id: panel
+    objectName: "shotReviewDrawer"
+    property string owner: ""
     property string analysisRef: ""
     property int currentRevision: 1
     property var shotsModel: []
-    property string statusText: "选择素材并点击“分析镜头”开始拆镜"
+    property string statusText: ""
     property bool busy: false
     signal closeRequested()
 
-    color: backend.skinToken("bgElevated")
+    color: backend.displaySkin.bgRaised
     border.width: 1
-    border.color: backend.skinToken("border")
+    border.color: backend.displaySkin.border
 
     function startForAsset(assetVersionId) {
-        if (!assetVersionId || assetVersionId.length === 0) return;
+        if (busy || !assetVersionId || assetVersionId.length === 0) return;
+        owner = backend.projectPath;
+        analysisRef = "";
+        shotsModel = [];
         busy = true;
         statusText = "正在分析镜头...";
         var req = JSON.stringify({
             requestId: "ui-sa-" + Date.now(),
             items: [{ itemId: "S1", assetVersionId: assetVersionId, includeAudio: true }]
         });
-        var raw = backend.startShotAnalysisJson(req);
-        busy = false;
+        backend.startShotAnalysisAsync(req);
+    }
+
+    Connections {
+        target: backend
+        function onShotAnalysisFinished(result) {
+            if (!panel.busy) return
+            if (result && panel.owner === backend.projectPath) panel.finishAnalysis(result)
+            else panel.closeRequested()
+            panel.busy = false
+        }
+        function onProjectChanged() {
+            if (!panel.owner || panel.owner === backend.projectPath) return
+            panel.owner = ""
+            panel.analysisRef = ""
+            panel.shotsModel = []
+            panel.closeRequested()
+        }
+    }
+
+    function finishAnalysis(raw) {
         try {
             var res = JSON.parse(raw);
-            if (res.ok) {
+            if (res.ok && res.shotCount > 0) {
                 analysisRef = res.analysisRef || "";
                 currentRevision = res.revision || 1;
-                statusText = "分析完成：" + analysisRef + " (v" + currentRevision + ")";
                 refreshShots();
             } else {
-                statusText = "分析失败：" + (res.message || res.code || "unknown");
+                statusText = res.message || "没有可分析的镜头，请检查视频文件是否可读取";
             }
         } catch (e) {
             statusText = "解析响应失败";
@@ -42,15 +66,19 @@ Rectangle {
 
     function refreshShots() {
         if (!analysisRef) return;
-        var raw = backend.readShotAnalysisJson(analysisRef, currentRevision, "shots", "", 200);
         try {
-            var res = JSON.parse(raw);
-            if (res.ok) {
-                shotsModel = res.shots || [];
-                statusText = "共 " + shotsModel.length + " 个镜头 · 修订 v" + currentRevision;
-            } else {
-                statusText = "读取失败：" + (res.message || res.code || "");
-            }
+            let cursor = "", shots = []
+            do {
+                const res = JSON.parse(backend.readShotAnalysisJson(analysisRef, currentRevision, "shots", cursor, 200))
+                if (!res.ok) {
+                    statusText = res.message || "无法读取镜头，请重新分析"
+                    return
+                }
+                shots = shots.concat(res.items)
+                cursor = res.nextCursor
+            } while (cursor)
+            shotsModel = shots
+            statusText = "共 " + shots.length + " 个镜头 · 修订 v" + currentRevision
         } catch (e) {
             statusText = "读取解析失败";
         }
@@ -73,7 +101,7 @@ Rectangle {
             } else {
                 statusText = "修订冲突或失败：" + (res.code || "");
             }
-        } catch (e) {}
+        } catch (e) { statusText = "无法确认镜头，请刷新后重试" }
     }
 
     ColumnLayout {
@@ -85,17 +113,17 @@ Rectangle {
             Layout.fillWidth: true
             Text {
                 text: "镜头拆解与镜帧"
-                color: backend.skinToken("textPrimary")
+                color: backend.displaySkin.text
                 font.pixelSize: 14
                 font.bold: true
                 Layout.fillWidth: true
             }
-            Button {
+            MdButton {
                 text: "刷新"
                 enabled: !panel.busy && panel.analysisRef.length > 0
                 onClicked: panel.refreshShots()
             }
-            Button {
+            MdButton {
                 text: "关闭"
                 onClicked: panel.closeRequested()
             }
@@ -104,7 +132,7 @@ Rectangle {
         Text {
             Layout.fillWidth: true
             text: panel.statusText
-            color: backend.skinToken("textSecondary")
+            color: backend.displaySkin.textMuted
             font.pixelSize: 12
             wrapMode: Text.Wrap
         }
@@ -116,12 +144,12 @@ Rectangle {
             spacing: 6
             model: panel.shotsModel
             delegate: Rectangle {
-                width: ListView.view.width
+                width: ListView.view ? ListView.view.width : 0
                 height: 68
                 radius: 4
-                color: backend.skinToken("bgSurface")
+                color: backend.displaySkin.bg
                 border.width: 1
-                border.color: backend.skinToken("border")
+                border.color: backend.displaySkin.border
 
                 RowLayout {
                     anchors.fill: parent
@@ -133,20 +161,20 @@ Rectangle {
                         spacing: 2
                         Text {
                             text: (modelData.shotId || "") + " · 帧 " + (modelData.inFrame || 0) + "–" + (modelData.outFrame || 0)
-                            color: backend.skinToken("textPrimary")
+                            color: backend.displaySkin.text
                             font.pixelSize: 12
                             font.bold: true
                         }
                         Text {
                             text: "PTS: " + (modelData.inPts || "0") + "–" + (modelData.outPts || "0") + " · " + (modelData.review || "pending")
-                            color: backend.skinToken("textSecondary")
+                            color: backend.displaySkin.textMuted
                             font.pixelSize: 11
                             elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
                     }
 
-                    Button {
+                    MdButton {
                         text: modelData.review === "approved" ? "已确认" : "确认"
                         enabled: modelData.review !== "approved"
                         onClicked: panel.approveShot(modelData.shotId)

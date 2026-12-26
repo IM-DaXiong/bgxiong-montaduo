@@ -1,30 +1,20 @@
 #include "CanvasSyncCache.h"
-
-#include "common/PathUtf8.h"
-#include "project/Sha256.h"
+#include "ProjectLibrary.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
-#include <QSet>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
-#include <QLockFile>
 #include <QSaveFile>
 #include <QScopeGuard>
-#include <utility>
-#include <QStandardPaths>
-#include <QTemporaryDir>
-#include <QUuid>
-
 #include <algorithm>
-#include <filesystem>
-#include <fstream>
+#include <stdexcept>
+#include <utility>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -48,23 +38,7 @@ QString jsonStringOrEmpty(const QJsonValue& value) {
     return value.isString() ? value.toString() : QString();
 }
 
-// Keep the work database private. Only content-addressed, replace-on-write
-// media can be linked. The source canvas is never linked into an edit session.
-bool hardlinkOrCopy(const QString& source, const QString& dest, CacheLookup* counters = nullptr) {
-    if (QFile::exists(dest)) return false;
-    QDir().mkpath(QFileInfo(dest).absolutePath());
-    std::error_code ec;
-    std::filesystem::create_hard_link(pathFromUtf8(source.toStdString()), pathFromUtf8(dest.toStdString()), ec);
-    if (!ec) return true;
-    if (!QFile::copy(source, dest)) return false;
-    if (counters) {
-        ++counters->copiedFiles;
-        counters->copiedBytes += QFileInfo(dest).size();
-    }
-    return true;
-}
-
-QString changeStamp(const QString& path, const std::function<bool(const QString&)>& action = {}) {
+QString changeStamp(const QString& path) {
 #ifdef Q_OS_WIN
     const auto native = QDir::toNativeSeparators(path);
     const auto handle = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()), GENERIC_READ,
@@ -82,12 +56,10 @@ QString changeStamp(const QString& path, const std::function<bool(const QString&
             .arg(basic.CreationTime.QuadPart).arg(basic.ChangeTime.QuadPart)
             .arg(basic.LastWriteTime.QuadPart).arg(info.nFileSizeHigh).arg(info.nFileSizeLow);
     };
-    const auto before = read();
-    if (!action || before.isEmpty()) return before;
-    return action(before) ? read() : QString{};
+    return read();
 #else
     Q_UNUSED(path);
-    Q_UNUSED(action);
+
     return {};
 #endif
 }
@@ -109,28 +81,6 @@ QJsonArray identityJson(const SourceIdentity& id) {
 }
 
 } // namespace
-
-// NTFS updates ChangeTime even for unlinking a hard link. On a clean close,
-// remove only our private link while writes are excluded, and remember the
-// resulting stamp. After a crash, another writer or a missing hint we hash.
-MediaLinks::~MediaLinks() {
-    if (generation.isEmpty() || scratch.isEmpty() || stamps.isEmpty()) return;
-    QLockFile lock(QFileInfo(generation).absolutePath() + "/project.lock");
-    if (!lock.tryLock(0) || !QDir(generation).exists()) return;
-    QJsonObject verified;
-    for (auto it = stamps.constBegin(); it != stamps.constEnd(); ++it) {
-        const auto work = QDir(scratch).filePath(it.key());
-        const auto cached = QDir(generation).filePath(it.key());
-        const auto stamp = changeStamp(cached, [&](const QString& before) {
-            return before == it.value().toString() && changeStamp(work) == before && QFile::remove(work);
-        });
-        if (!stamp.isEmpty()) verified.insert(it.key(), stamp);
-    }
-    if (verified.isEmpty()) return;
-    QSaveFile file(QDir(generation).filePath("verified.json"));
-    const auto data = QJsonDocument(verified).toJson(QJsonDocument::Compact);
-    if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size()) file.commit();
-}
 
 QString sha256HexBytes(const QByteArray& bytes) {
     return toHexLower(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256));
@@ -165,42 +115,13 @@ QString sha256HexFile(const QString& path) {
     return toHexLower(hash.result());
 }
 
-QString cacheRootPath() {
-    const auto storage = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    return storage.isEmpty() ? QString() : QDir(storage).filePath(QStringLiteral("canvas-sync-cache"));
-}
-
-QString scratchTemplate() {
-    const auto root = cacheRootPath();
-    if (!root.isEmpty() && QDir().mkpath(root))
-        return QDir(root).filePath(QStringLiteral("work-XXXXXX"));
-    return QDir::temp().filePath(QStringLiteral("canvas-work-XXXXXX"));
-}
-
-// Only digest hints. A full fingerprint and the authoritative save generation
-// are still checked under the project lock before a database can be restored.
-static QHash<QString, QJsonObject> sourceHints(const QString& id) {
-    QHash<QString, QJsonObject> hints;
-    const auto root = projectCachePath(id);
-    if (root.isEmpty()) return hints;
-    QFile pointer(QDir(root).filePath("current"));
-    if (!pointer.open(QIODevice::ReadOnly)) return hints;
-    const auto gen = QString::fromLatin1(pointer.readAll()).trimmed();
-    if (QUuid::fromString(gen).isNull()) return hints;
-    QFile file(QDir(root).filePath(gen + "/meta.json"));
-    if (!file.open(QIODevice::ReadOnly)) return hints;
-    const auto meta = metaFromJson(QJsonDocument::fromJson(file.readAll()).object());
-    if (!meta || meta->projectId != id) return hints;
-    for (const auto& value : meta->media) {
-        const auto row = value.toObject();
-        hints.insert(row["assetVersionId"].toString(), row);
-    }
-    return hints;
-}
-
-QString projectCachePath(const QString& projectId) {
-    const auto root = cacheRootPath();
-    return root.isEmpty() ? QString() : QDir(root).filePath(projectId);
+QJsonObject readManifest(const QString& projectId) {
+    const auto path = library::projectPath(projectId);
+    if (path.isEmpty()) return {};
+    QFile file(path + "/cache/sync.json");
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    const auto doc=QJsonDocument::fromJson(file.readAll()).object();
+    return doc["projectId"].toString()==projectId ? doc : QJsonObject{};
 }
 
 QString normalizeMediaPath(const QString& path) {
@@ -261,10 +182,11 @@ SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool compu
     };
     std::vector<Row> rows;
     const auto versions = snapshot.value(QStringLiteral("versions")).toArray();
-    const auto hints = computeSourceSha ? sourceHints(signature.projectId) : QHash<QString, QJsonObject>{};
+    const auto hints = computeSourceSha ? readManifest(signature.projectId)["media"].toObject() : QJsonObject{};
     rows.reserve(static_cast<size_t>(versions.size()));
+    qsizetype index=0;
     for (const auto& itemValue : versions) {
-        progress(QStringLiteral("核对源文件 %1/%2").arg(rows.size()).arg(versions.size()));
+        ++index;
         const auto item = itemValue.toObject();
         auto assetVersionId = item.value(QStringLiteral("assetVersionId")).toString();
         if (assetVersionId.isEmpty()) assetVersionId = item.value(QStringLiteral("id")).toString();
@@ -293,12 +215,15 @@ SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool compu
         const auto characters = item.contains(QStringLiteral("characters")) ? item.value(QStringLiteral("characters")) : QJsonValue(QJsonValue::Null);
         const auto intent = item.contains(QStringLiteral("intent")) ? item.value(QStringLiteral("intent")) : QJsonValue(QJsonValue::Null);
         const auto prompt = item.contains(QStringLiteral("prompt")) ? item.value(QStringLiteral("prompt")) : QJsonValue(QJsonValue::Null);
+        const bool hasPrompt=prompt.isString() || item["generationRecord"].toObject()["prompt"].isString();
+        progress((hasPrompt ? QStringLiteral("核对素材与提示词 %1/%2") : QStringLiteral("核对素材 %1/%2"))
+                 .arg(index).arg(versions.size()));
 
         const auto mediaPath = jsonStringOrEmpty(item.value(QStringLiteral("mediaPath")));
         const auto normalized = normalizeMediaPath(mediaPath);
         auto identity = sampleSourceIdentity(mediaPath, false);
         if (computeSourceSha && identity.readable) {
-            const auto hint = hints.value(assetVersionId);
+            const auto hint = hints.value(assetVersionId).toObject();
             identity.stamp = changeStamp(normalized);
             if (!identity.stamp.isEmpty() && identity.stamp == hint["sourceStamp"].toString()
                 && hint["byteSize"].toInteger() == identity.byteSize && hint["sha256"].toString().size() == 64) {
@@ -378,18 +303,6 @@ SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool compu
     return signature;
 }
 
-bool signatureUsesRawHostPaths(const SnapshotSignature& sig, const QString& scratchRoot) {
-    if (scratchRoot.isEmpty()) return true;
-    const auto scratch = normalizeMediaPath(scratchRoot).toLower();
-    for (const auto& [_, identity] : sig.byVersion) {
-        Q_UNUSED(_);
-        Q_UNUSED(identity);
-    }
-    // Caller compares fingerprint before/after rewrite; helper kept for tests.
-    Q_UNUSED(scratch);
-    return true;
-}
-
 RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const QString& projectRoot,
                                             const SnapshotSignature& signature) {
     RetainResult result;
@@ -434,22 +347,6 @@ RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const 
         if (!suffix.isEmpty()) suffix.prepend(QLatin1Char('.'));
         const auto relative = QStringLiteral("media/%1%2").arg(sourceSha, suffix);
         const auto target = QDir(projectRoot).filePath(relative);
-        // Metadata, version selection or just one new clip can invalidate the
-        // database snapshot without invalidating the other immutable blobs.
-        if (!QFileInfo::exists(target)) {
-            const auto root = projectCachePath(signature.projectId);
-            QFile pointer(QDir(root).filePath("current"));
-            if (!root.isEmpty() && pointer.open(QIODevice::ReadOnly)) {
-                const auto gen = QString::fromLatin1(pointer.readAll()).trimmed();
-                const auto cached = QDir(root).filePath(gen + "/" + relative);
-                if (!QUuid::fromString(gen).isNull() && QFileInfo(cached).isFile()
-                    && !QFileInfo(cached).isSymLink()) {
-                    std::error_code ec;
-                    std::filesystem::create_hard_link(pathFromUtf8(cached.toStdString()),
-                        pathFromUtf8(target.toStdString()), ec);
-                }
-            }
-        }
         bool ready = QFileInfo::exists(target) && sha256HexFile(target) == sourceSha;
         if (!ready) {
             QFile source(original);
@@ -514,356 +411,43 @@ RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const 
     return result;
 }
 
-QJsonObject metaToJson(const CacheGenerationMeta& meta) {
-    QJsonObject obj;
-    obj.insert(QStringLiteral("formatVersion"), meta.formatVersion);
-    obj.insert(QStringLiteral("projectId"), meta.projectId);
-    obj.insert(QStringLiteral("contentFingerprint"), meta.contentFingerprint);
-    obj.insert(QStringLiteral("baseKind"), meta.baseKind);
-    if (!meta.baseGeneration.isEmpty())
-        obj.insert(QStringLiteral("baseGeneration"), meta.baseGeneration);
-    else
-        obj.insert(QStringLiteral("baseGeneration"), QJsonValue(QJsonValue::Null));
-    obj.insert(QStringLiteral("databaseSha256"), meta.databaseSha256);
-    obj.insert(QStringLiteral("media"), meta.media);
-    return obj;
+bool mediaMatches(const QJsonObject& manifest,const SnapshotSignature& signature,int& hashes) {
+    if (manifest["fingerprint"].toString()!=signature.contentFingerprint) return false;
+    const auto rows=manifest["media"].toObject();
+    if (size_t(rows.size())!=signature.byVersion.size()) return false;
+    const QDir project(library::projectPath(signature.projectId));
+    for(const auto& [id,source]:signature.byVersion) {
+        const auto row=rows[QString::fromStdString(id)].toObject();
+        const auto key=row["file"].toString();
+        if (!source.readable || key.isEmpty() || key.contains('/') || key.contains('\\')
+            || key.contains(':') || QFileInfo(key).completeBaseName()!=source.sha256) return false;
+        const auto path=project.filePath("media/"+key);
+        const QFileInfo info(path);
+        if (info.isSymLink() || !info.isFile() || info.size()!=source.byteSize) return false;
+        const auto current=changeStamp(path);
+        if (current.isEmpty() || current!=row["stamp"].toString()) {
+            ++hashes;
+            if (sha256HexFile(path)!=source.sha256) return false;
+        }
+    }
+    return true;
 }
 
-std::optional<CacheGenerationMeta> metaFromJson(const QJsonObject& obj) {
-    if (obj.value(QStringLiteral("formatVersion")).toInt() != 1) return std::nullopt;
-    CacheGenerationMeta meta;
-    meta.formatVersion = 1;
-    meta.projectId = obj.value(QStringLiteral("projectId")).toString();
-    meta.contentFingerprint = obj.value(QStringLiteral("contentFingerprint")).toString();
-    meta.baseKind = obj.value(QStringLiteral("baseKind")).toString();
-    if (obj.value(QStringLiteral("baseGeneration")).isString())
-        meta.baseGeneration = obj.value(QStringLiteral("baseGeneration")).toString();
-    meta.databaseSha256 = obj.value(QStringLiteral("databaseSha256")).toString();
-    if (!obj.value(QStringLiteral("media")).isArray()) return std::nullopt;
-    meta.media = obj.value(QStringLiteral("media")).toArray();
-    if (meta.projectId.isEmpty() || meta.contentFingerprint.isEmpty() || meta.databaseSha256.isEmpty())
-        return std::nullopt;
-    if (meta.baseKind != QStringLiteral("empty") && meta.baseKind != QStringLiteral("saved"))
-        return std::nullopt;
-    if (meta.baseKind == QStringLiteral("saved") && meta.baseGeneration.isEmpty()) return std::nullopt;
-    return meta;
-}
-
-QJsonArray mediaManifestFromMap(const LiveMediaMap& map, const SnapshotSignature& signature) {
-    QJsonArray media;
-    std::vector<std::string> keys;
-    keys.reserve(map.size());
-    for (const auto& [key, _] : map) keys.push_back(key);
-    std::sort(keys.begin(), keys.end());
-    for (const auto& key : keys) {
-        const auto& entry = map.at(key);
-        QJsonObject row;
-        row.insert(QStringLiteral("assetVersionId"), QString::fromStdString(key));
-        const auto identity = signature.byVersion.find(key);
-        if (identity != signature.byVersion.end() && !identity->second.stamp.isEmpty())
-            row.insert("sourceStamp", identity->second.stamp);
-        row.insert(QStringLiteral("relativePath"), entry.relativePath);
-        row.insert(QStringLiteral("byteSize"), entry.byteSize);
-        if (entry.available) row.insert(QStringLiteral("sha256"), entry.sha256);
-        else row.insert(QStringLiteral("unavailable"), true);
-        media.append(row);
+void publishManifest(const SnapshotSignature& signature,const LiveMediaMap& map) {
+    QJsonObject media;
+    for (const auto& [id,entry]:map) {
+        const auto& source=signature.byVersion.at(id);
+        media[QString::fromStdString(id)]=QJsonObject{{"file",QFileInfo(entry.relativePath).fileName()},
+            {"sha256",entry.sha256},{"byteSize",entry.byteSize},{"stamp",changeStamp(entry.originalPath)},
+            {"sourceStamp",source.stamp}};
     }
-    return media;
-}
-
-QJsonObject savedMediaStamps(const QString& directory) {
-    QJsonObject stamps;
-    QDirIterator files(QDir(directory).filePath("media"), QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-    while (files.hasNext()) {
-        const auto path = files.next();
-        const auto stamp = changeStamp(path);
-        if (stamp.isEmpty()) return {};
-        stamps.insert(QDir(directory).relativeFilePath(path), stamp);
-    }
-    return stamps;
-}
-
-CacheLookup readValidatedCache(const QString& projectId, const QString& expectedFingerprint,
-                               const QString& expectedBaseKind, const QString& expectedBaseGeneration,
-                               const QString& scratchTarget, const QString& savedDirectory) {
-    CacheLookup lookup;
-    const auto root = projectCachePath(projectId);
-    if (root.isEmpty() || !QDir(root).exists()) {
-        lookup.reason = QStringLiteral("no-cache-root");
-        return lookup;
-    }
-    QLockFile lock(QDir(root).filePath(QStringLiteral("project.lock")));
-    if (!lock.tryLock(0)) {
-        lookup.reason = QStringLiteral("lock-busy");
-        return lookup;
-    }
-    QFile pointer(QDir(root).filePath(QStringLiteral("current")));
-    if (!pointer.exists() || !pointer.open(QIODevice::ReadOnly)) {
-        lookup.reason = QStringLiteral("no-current");
-        return lookup;
-    }
-    const auto generation = QString::fromLatin1(pointer.readAll()).trimmed();
-    if (QUuid::fromString(generation).isNull()) {
-        lookup.reason = QStringLiteral("bad-current");
-        return lookup;
-    }
-    const auto generationPath = QDir(root).filePath(generation);
-    QFile metaFile(QDir(generationPath).filePath(QStringLiteral("meta.json")));
-    if (!metaFile.open(QIODevice::ReadOnly)) {
-        lookup.reason = QStringLiteral("missing-meta");
-        return lookup;
-    }
-    const auto metaObj = QJsonDocument::fromJson(metaFile.readAll()).object();
-    const auto meta = metaFromJson(metaObj);
-    if (!meta) {
-        lookup.reason = QStringLiteral("bad-meta");
-        return lookup;
-    }
-    if (meta->projectId != projectId) {
-        lookup.reason = QStringLiteral("project-mismatch");
-        return lookup;
-    }
-    if (meta->contentFingerprint != expectedFingerprint) {
-        lookup.reason = QStringLiteral("fingerprint-mismatch");
-        return lookup;
-    }
-    auto dbPath = QDir(generationPath).filePath("project.manduo");
-    auto databaseSha = meta->databaseSha256;
-    if (meta->baseKind != expectedBaseKind || meta->baseGeneration != expectedBaseGeneration) {
-        // Explicit save wins. Reuse only the media, never the earlier timeline.
-        QFile manifest(QDir(savedDirectory).filePath("canvas-sync-manifest.json"));
-        if (expectedBaseKind != "saved" || !manifest.open(QIODevice::ReadOnly)) {
-            lookup.reason = "base-generation-mismatch";
-            return lookup;
-        }
-        const auto saved = QJsonDocument::fromJson(manifest.readAll()).object();
-        const auto stamps = saved["mediaStamps"].toObject();
-        QSet<QString> files;
-        for (const auto& item : meta->media) {
-            const auto relative = item.toObject()["relativePath"].toString();
-            if (!relative.isEmpty()) files.insert(relative);
-        }
-        const auto names = stamps.keys();
-        if (saved["formatVersion"].toInt() != 1 || saved["projectId"].toString() != projectId
-            || saved["baseKind"].toString() != "saved" || saved["baseGeneration"].toString() != expectedBaseGeneration
-            || saved["contentFingerprint"].toString() != expectedFingerprint || stamps.isEmpty()
-            || files != QSet<QString>(names.begin(), names.end()) || stamps != savedMediaStamps(savedDirectory)) {
-            lookup.reason = "saved-media-mismatch";
-            return lookup;
-        }
-        dbPath = QDir(savedDirectory).filePath("project.manduo");
-        databaseSha = saved["databaseSha256"].toString();
-    }
-    if (databaseSha.isEmpty() || sha256HexFile(dbPath) != databaseSha) {
-        lookup.reason = QStringLiteral("db-digest-mismatch");
-        return lookup;
-    }
-    // Hold the generation lock until our private database and all media links
-    // are ready. A failed restore leaves no partial files at the import target.
-    QTemporaryDir stage(QFileInfo(scratchTarget).absolutePath() + "/restore-XXXXXX");
-    if (!stage.isValid() || !QFile::copy(dbPath, stage.filePath("project.manduo"))) {
-        lookup.reason = QStringLiteral("db-copy-failed");
-        return lookup;
-    }
-    QSet<QString> restored;
-    QJsonObject verified;
-    QFile verification(QDir(generationPath).filePath("verified.json"));
-    if (verification.open(QIODevice::ReadOnly))
-        verified = QJsonDocument::fromJson(verification.readAll()).object();
-    auto links = std::make_shared<MediaLinks>();
-    for (const auto& value : meta->media) {
-        const auto row = value.toObject();
-        if (row.value(QStringLiteral("unavailable")).toBool()) continue;
-        const auto relative = row.value(QStringLiteral("relativePath")).toString();
-        if (!relative.startsWith("media/") || relative.contains("..") || relative.contains('\\')
-            || relative.contains(':') || QDir::cleanPath(relative) != relative) {
-            lookup.reason = QStringLiteral("bad-relative");
-            return lookup;
-        }
-        const auto mediaPath = QDir(generationPath).filePath(relative);
-        const QFileInfo mediaInfo(mediaPath);
-        if (!mediaInfo.isFile() || mediaInfo.isSymLink()) {
-            lookup.reason = QStringLiteral("missing-media");
-            return lookup;
-        }
-        if (row.value(QStringLiteral("byteSize")).toInteger() != mediaInfo.size()) {
-            lookup.reason = QStringLiteral("media-size-mismatch");
-            return lookup;
-        }
-        const auto expectedSha = row.value(QStringLiteral("sha256")).toString();
-        if (restored.contains(relative)) continue;
-        const auto stamp = changeStamp(mediaPath);
-        const bool known = !stamp.isEmpty() && stamp == verified.value(relative).toString()
-            && mediaInfo.completeBaseName() == expectedSha;
-        if (!known) ++lookup.cacheHashes;
-        if (expectedSha.size() != 64 || (!known && sha256HexFile(mediaPath) != expectedSha)) {
-            lookup.reason = QStringLiteral("media-digest-mismatch");
-            return lookup;
-        }
-        bool linked = false;
-        const auto after = changeStamp(mediaPath, [&](const QString& before) {
-            if (before != stamp) return false;
-            linked = hardlinkOrCopy(mediaPath, stage.filePath(relative), &lookup);
-            return linked;
-        });
-        if (stamp.isEmpty()) linked = hardlinkOrCopy(mediaPath, stage.filePath(relative), &lookup);
-        if (!linked) {
-            lookup.reason = QStringLiteral("media-restore-failed");
-            return lookup;
-        }
-        if (!after.isEmpty()) links->stamps.insert(relative, after);
-        restored.insert(relative);
-    }
-    QDir().mkpath(stage.filePath("media"));
-    QDir().mkpath(stage.filePath("exports"));
-    if (!QDir().rename(stage.path(), scratchTarget)) {
-        lookup.reason = QStringLiteral("scratch-rename-failed");
-        return lookup;
-    }
-    stage.setAutoRemove(false);
-    links->scratch = scratchTarget;
-    links->generation = generationPath;
-    lookup.links = links;
-    lookup.ok = true;
-    lookup.generationId = generation;
-    lookup.generationPath = generationPath;
-    lookup.meta = *meta;
-    return lookup;
-}
-
-PublishResult publishCacheGeneration(const QString& projectId,
-                                     const QString& contentFingerprint,
-                                     const QString& baseKind,
-                                     const QString& baseGeneration,
-                                     const QString& sourceProjectRoot,
-                                     const QJsonArray& mediaManifest) {
-    PublishResult result;
-    const auto root = projectCachePath(projectId);
-    if (root.isEmpty()) {
-        result.error = QStringLiteral("无法定位缓存目录");
-        return result;
-    }
-    QDir().mkpath(root);
-    QLockFile lock(QDir(root).filePath(QStringLiteral("project.lock")));
-    if (!lock.tryLock(0)) {
-        result.skippedBusy = true;
-        result.error = QStringLiteral("缓存锁忙，跳过发布");
-        return result;
-    }
-
-    QTemporaryDir stage(QDir(root).filePath(QStringLiteral("staging-XXXXXX")));
-    if (!stage.isValid()) {
-        result.error = QStringLiteral("无法创建缓存暂存");
-        return result;
-    }
-    const auto stagePath = stage.path();
-    QDir().mkpath(QDir(stagePath).filePath(QStringLiteral("media")));
-    QDir().mkpath(QDir(stagePath).filePath(QStringLiteral("exports")));
-
-    const auto dbSource = QDir(sourceProjectRoot).filePath(QStringLiteral("project.manduo"));
-    const auto dbDest = QDir(stagePath).filePath(QStringLiteral("project.manduo"));
-    if (!QFile::copy(dbSource, dbDest)) {
-        result.error = QStringLiteral("无法复制工程数据库");
-        return result;
-    }
-    int saved = 0;
-    QSet<QString> published;
-    auto links = std::make_shared<MediaLinks>();
-    for (const auto& value : mediaManifest) {
-        progress(QStringLiteral("保存缓存文件 %1/%2").arg(saved++).arg(mediaManifest.size()));
-        const auto row = value.toObject();
-        if (row.value(QStringLiteral("unavailable")).toBool()) continue;
-        const auto relative = row.value(QStringLiteral("relativePath")).toString();
-        if (relative.isEmpty() || relative.contains(QStringLiteral(".."))) {
-            result.error = QStringLiteral("非法媒体相对路径");
-            return result;
-        }
-        const auto src = QDir(sourceProjectRoot).filePath(relative);
-        const auto dest = QDir(stagePath).filePath(relative);
-        if (published.contains(relative)) continue;
-        if (!hardlinkOrCopy(src, dest)) {
-            result.error = QStringLiteral("无法保全媒体到缓存");
-            return result;
-        }
-        published.insert(relative);
-        const auto stamp = changeStamp(dest);
-        if (!stamp.isEmpty()) links->stamps.insert(relative, stamp);
-    }
-
-    CacheGenerationMeta meta;
-    meta.projectId = projectId;
-    meta.contentFingerprint = contentFingerprint;
-    meta.baseKind = baseKind;
-    meta.baseGeneration = baseGeneration;
-    meta.databaseSha256 = sha256HexFile(dbDest);
-    meta.media = mediaManifest;
-    // An explicitly saved edit may refer to local imports or older versions
-    // absent from the host's current snapshot.
-    if (baseKind == "saved") {
-        QDirIterator files(QDir(sourceProjectRoot).filePath("media"),
-            QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-        while (files.hasNext()) {
-            const auto src = files.next();
-            const auto relative = QDir(sourceProjectRoot).relativeFilePath(src);
-            if (published.contains(relative)) continue;
-            const auto sha = sha256HexFile(src);
-            if (sha.isEmpty() || !hardlinkOrCopy(src, stage.filePath(relative))) {
-                result.error = QStringLiteral("无法保全已保存工程的本地媒体");
-                return result;
-            }
-            meta.media.append(QJsonObject{{"relativePath", relative},
-                {"sha256", sha}, {"byteSize", QFileInfo(src).size()}});
-        }
-    }
-    if (meta.databaseSha256.isEmpty()) {
-        result.error = QStringLiteral("无法摘要缓存数据库");
-        return result;
-    }
-
-    {
-        QSaveFile metaFile(QDir(stagePath).filePath(QStringLiteral("meta.json")));
-        if (!metaFile.open(QIODevice::WriteOnly)) {
-            result.error = QStringLiteral("无法写 meta.json");
-            return result;
-        }
-        const auto bytes = QJsonDocument(metaToJson(meta)).toJson(QJsonDocument::Compact);
-        if (metaFile.write(bytes) != bytes.size() || !metaFile.commit()) {
-            result.error = QStringLiteral("meta.json 写入失败");
-            return result;
-        }
-    }
-
-    const auto generation = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    const auto generationPath = QDir(root).filePath(generation);
-    if (!QDir().rename(stagePath, generationPath)) {
-        result.error = QStringLiteral("无法发布缓存代际");
-        return result;
-    }
-    stage.setAutoRemove(false);
-
-    QString previous;
-    {
-        QFile pointer(QDir(root).filePath(QStringLiteral("current")));
-        if (pointer.exists() && pointer.open(QIODevice::ReadOnly))
-            previous = QString::fromLatin1(pointer.readAll()).trimmed();
-    }
-    {
-        QSaveFile pointer(QDir(root).filePath(QStringLiteral("current")));
-        const auto bytes = generation.toLatin1();
-        if (!pointer.open(QIODevice::WriteOnly) || pointer.write(bytes) != bytes.size() || !pointer.commit()) {
-            result.error = QStringLiteral("无法更新缓存指针");
-            return result;
-        }
-    }
-    if (!QUuid::fromString(previous).isNull() && previous != generation) {
-        QDir(QDir(root).filePath(previous)).removeRecursively();
-    }
-    result.ok = true;
-    links->generation = generationPath;
-    links->scratch = sourceProjectRoot;
-    result.links = links;
-    result.generationId = generation;
-    return result;
+    const auto root=library::projectPath(signature.projectId);
+    if (root.isEmpty() || !QDir(root).mkpath("cache")) throw std::runtime_error("无法定位同步缓存");
+    QSaveFile out(root+"/cache/sync.json");
+    const auto bytes=QJsonDocument(QJsonObject{{"projectId",signature.projectId},
+        {"fingerprint",signature.contentFingerprint},{"media",media}}).toJson(QJsonDocument::Compact);
+    if(!out.open(QIODevice::WriteOnly) || out.write(bytes)!=bytes.size() || !out.commit())
+        throw std::runtime_error("无法保存同步缓存，请检查磁盘空间");
 }
 
 } // namespace manduo::canvas_sync

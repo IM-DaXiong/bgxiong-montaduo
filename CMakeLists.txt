@@ -104,7 +104,7 @@ option(MANDUO_ENABLE_QT "Build the Qt Quick workspace" ON)
 option(MANDUO_ENABLE_MLT "Build the MLT media engine" ON)
 
 if(MANDUO_ENABLE_QT)
-  find_package(Qt6 QUIET COMPONENTS Core Gui Quick QuickControls2 ShaderTools Concurrent)
+  find_package(Qt6 QUIET COMPONENTS Core Gui Quick QuickControls2 ShaderTools Concurrent Network)
   if(Qt6_FOUND)
     set(MANDUO_HAVE_QT ON)
     message(STATUS "Qt6 found: ${Qt6_DIR}")
@@ -159,7 +159,7 @@ if(MANDUO_HAVE_MLT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/Engine.cpp"
     target_link_libraries(manduo_media PRIVATE Qt6::Gui)
     target_link_libraries(manduo-cli PRIVATE Qt6::Gui)
     target_compile_definitions(manduo-cli PRIVATE MANDUO_CAPTIONS QT_NO_KEYWORDS)
-    target_link_libraries(manduo-mcp PRIVATE Qt6::Gui)
+    target_link_libraries(manduo-mcp PRIVATE Qt6::Gui Qt6::Network)
     target_compile_definitions(manduo-mcp PRIVATE MANDUO_CAPTIONS QT_NO_KEYWORDS)
     target_compile_definitions(manduo_media PRIVATE MANDUO_STILL_IMAGE QT_NO_KEYWORDS)
   endif()
@@ -194,7 +194,11 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
   if(QT_KNOWN_POLICY_QTP0001)
     qt_policy(SET QTP0001 NEW)
   endif()
-  qt_add_executable(manduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp src/ui/workspace/CanvasSyncCache.cpp src/ui/workspace/AgentRunMonitor.cpp)
+  qt_add_executable(manduo-app src/ui/workspace/main.cpp src/ui/workspace/Backend.cpp
+    src/ui/workspace/ProjectLibrary.cpp src/ui/workspace/CanvasSyncCache.cpp src/ui/workspace/AgentRunMonitor.cpp)
+  target_include_directories(manduo-app PRIVATE src/ui/workspace)
+  configure_file(assets/motion-flow.json motion-flow.json COPYONLY)
+  install(FILES assets/motion-flow.json DESTINATION .)
   set_target_properties(manduo-app PROPERTIES WIN32_EXECUTABLE TRUE AUTOMOC ON)
   if(WIN32)
     target_sources(manduo-app PRIVATE src/ui/shared/manduo.rc)
@@ -206,7 +210,11 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
   qt_add_qml_module(manduo-app
     URI Manduo
     VERSION 1.0
+    SOURCES src/ui/workspace/MotionFlow.cpp src/ui/workspace/MotionFlow.h
     QML_FILES
+      src/ui/shared/qml/MdMotionFlow.qml
+      src/ui/shared/qml/MdWorkspaceFlow.qml
+      src/ui/shared/qml/MdProjectLibrary.qml
       src/ui/workspace/qml/Main.qml
       src/ui/workspace/qml/ShotReview.qml
       src/ui/shared/qml/MdAgentActivity.qml
@@ -229,7 +237,7 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
       src/ui/shared/qml/MdToolTip.qml
       src/ui/shared/qml/MdChromeIcon.qml
   )
-  target_link_libraries(manduo-app PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Core Qt6::Concurrent manduo_project)
+  target_link_libraries(manduo-app PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Gui Qt6::Core Qt6::Concurrent Qt6::Network manduo_project)
   if(WIN32)
     target_link_libraries(manduo-app PRIVATE comdlg32 ole32 uuid)
   endif()

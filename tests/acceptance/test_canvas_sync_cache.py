@@ -28,7 +28,8 @@ def reopen(app, repo, media):
 
         first = launch()
         cache = Path(first["cache"])
-        assert cache.name == project and cache.parent.name == "canvas-sync-cache"
+        assert cache.name == project and cache.parent.name == "managed"
+        assert (cache / "project.manduo").is_file() and (cache / "cache" / "sync.json").is_file()
         try:
             assert first["prompts"] == first["fullSyncs"] == first["mediaCopyFiles"] == 1, first
             row["x"] = 42
@@ -48,8 +49,9 @@ def reopen(app, repo, media):
             os.utime(video, ns=(original_time, original_time))
             changed = launch()
             assert changed["fullSyncs"] == changed["mediaCopyFiles"] == 1, changed
-            gen = (cache / "current").read_text().strip()
-            blob = next((cache / gen / "media").glob("*.mp4"))
+            assert Path(changed["cache"]) == cache
+            blob = Path(changed["blob"])
+            assert blob.parent == cache / "media" and not blob.is_symlink()
             blob.write_bytes(data)
             rebuilt = launch()
             assert rebuilt["fullSyncs"] == rebuilt["mediaCopyFiles"] == 1, rebuilt
@@ -60,7 +62,7 @@ def reopen(app, repo, media):
         finally:
             if cache.is_dir() and not cache.is_symlink():
                 shutil.rmtree(cache)
-            saves = cache.parent.parent / "projects" / "canvas-saves" / project
+            saves = cache.parent.parent / "canvas-saves" / project
             if saves.is_dir() and not saves.is_symlink() and saves.name == project and "qttest" in saves.parts:
                 shutil.rmtree(saves)
 

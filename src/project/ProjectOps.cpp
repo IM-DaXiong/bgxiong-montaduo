@@ -705,6 +705,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         Transaction tx(db_.get());
         std::vector<std::optional<AssetVersionRecord>> previousRows;
         std::unordered_set<Id> skip;
+        std::unordered_set<Id> replace;
         for (const auto& r:records) {
             previousRows.push_back(getAssetUnlocked(r.assetVersionId));
             const auto& old=previousRows.back();
@@ -720,8 +721,25 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                 check(rc,db_.get(),"check canvas scope");
                 if (rc==SQLITE_ROW) throw std::runtime_error("canvas_scope_conflict");
             }
-            if (old && (mixed || old->kind) &&
-                    ((!mixed && old->kind!=MediaKind::Video) || (mixed && ((old->kind && old->kind!=r.kind) || old->sha256!=r.sha256)))) {
+            if (!old) continue;
+            const auto* live=liveMedia && liveMedia->count(r.assetVersionId)?&liveMedia->at(r.assetVersionId):nullptr;
+            const bool managed=live && live->replaceUnreferenced;
+            const bool conflict=mixed ? (old->kind && old->kind!=r.kind) || old->sha256!=r.sha256
+                : (old->kind && old->kind!=MediaKind::Video) || (managed && old->sha256!=live->sha256);
+            if (conflict) {
+                // Only managed live sync may refresh changed source bytes in place.
+                // Edited versions and analysis remain bound to the original media.
+                if (managed && old->kind==r.kind && (mixed || r.kind==MediaKind::Video)) {
+                    auto refs=prepare(db_.get(),"SELECT 1 FROM clip WHERE asset_version_id=?1 "
+                        "UNION ALL SELECT 1 FROM analysis WHERE asset_version_id=?1 LIMIT 1");
+                    bindText(refs.get(),1,r.assetVersionId);
+                    const auto rc=sqlite3_step(refs.get());
+                    check(rc,db_.get(),"check media references");
+                    if (rc==SQLITE_DONE) {
+                        replace.insert(r.assetVersionId);
+                        continue;
+                    }
+                }
                 stats.issue(r.assetVersionId,r.kindName(),"version_content_conflict");
                 skip.insert(r.assetVersionId);
                 if (r.isCurrent && r.sourceNodeId) protectedNodes.insert(*r.sourceNodeId);
@@ -767,7 +785,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
                         record.timeBase = previous->timeBase;
                         record.width=previous->width; record.height=previous->height;
                     }
-                    if (previous->kind) {
+                    if (previous->kind && !replace.count(record.assetVersionId)) {
                         auto keep=prepare(db_.get(),"UPDATE asset_version SET is_current=? WHERE asset_version_id=?");
                         bindInt64(keep.get(),1,record.isCurrent);bindText(keep.get(),2,record.assetVersionId);
                         check(sqlite3_step(keep.get()),db_.get(),"legacy current");

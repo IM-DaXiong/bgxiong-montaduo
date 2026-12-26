@@ -1,0 +1,20 @@
+{
+  "minParticles": 420,
+  "maxParticles": 1080,
+  "particlesPerAsset": 48,
+  "rotationRadiansPerSecond": 1.26,
+  "cardWidthRatio": 0.225,
+  "overshoot": 0.15,
+  "intervalMs": 140,
+  "normalThroughItems": 20,
+  "fastAtItems": 180,
+  "maxPlaybackRate": 1.65,
+  "popMs": 205,
+  "beamMs": 420,
+  "shrinkMs": 135,
+  "beamWidth": 1.9,
+  "beamBend": 0.21,
+  "videoColor": "#80c9ff",
+  "audioColor": "#62ebc2",
+  "captionColor": "#d4aeff"
+}

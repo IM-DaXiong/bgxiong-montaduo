@@ -13,6 +13,29 @@ Rectangle {
     signal editCaption(int index)
     property var seq: ({})
     property string sequenceText
+    property string sequenceProject
+    required property var presentation
+    function flowRect(entry, layer, follow) {
+        const isCue = entry.kind === "caption"
+        const pane = isCue ? captionLanes : entry.kind === "audio" ? audioPane : videoPane
+        const row = isCue ? captionLanes.contentItem : pane.trackItem(entry.trackId)
+        if (!row || !pane.visible) return Qt.rect(0,0,0,0)
+        const top = isCue ? 20 * (ruler.layoutRows.offsets[entry.index] ?? 0) : 3
+        const h = isCue ? 19 : row.height - 6
+        const widthPx = Math.max(isCue ? 1 : 8, (entry.end-entry.begin) * pixelsPerFrame)
+        if (follow) {
+            const y = row.mapToItem(pane,0,top).y
+            if (y < 0 || y+h > pane.height)
+                pane.contentY = Math.max(0, Math.min(pane.contentHeight-pane.height,pane.contentY+y-pane.height/2+h/2))
+            if (xOf(entry.begin) >= pane.width-5 || xOf(entry.begin)+widthPx <= nameWidth)
+                panTo(entry.begin*pixelsPerFrame-(pane.width-nameWidth)*.2)
+        }
+        const x = Math.max(nameWidth,xOf(entry.begin))
+        const w = Math.min(pane.width,xOf(entry.begin)+widthPx)-x
+        const y = row.mapToItem(pane,0,top).y
+        if (w <= 0 || y+h <= 0 || y >= pane.height) return Qt.rect(0,0,0,0)
+        return pane.mapToItem(layer,x,Math.max(y,0),w,Math.min(pane.height,y+h)-Math.max(0,y))
+    }
     property real pixelsPerFrame: Number(backend.layoutValue("timelineScale", 0.8))
     property bool speedLaneOpen: Boolean(backend.layoutValue("speedLaneOpen", false))
     readonly property bool selectedClipOnVideo: {
@@ -542,7 +565,8 @@ Rectangle {
 
     function reload() {
         const next = backend.sequenceJson || "{}"
-        if (next === sequenceText) return
+        if (next === sequenceText && sequenceProject === backend.projectPath) return
+        sequenceProject = backend.projectPath
         sequenceText = next
         seq = JSON.parse(next)
         const heights = {}
@@ -1051,6 +1075,8 @@ Rectangle {
                                 model: items.length
                                 delegate: Rectangle {
                                     id: clipRect
+                                    opacity: root.presentation && root.presentation.waiting("cut", "clip:" + clipData.clipId) ? 0 : 1
+                                    enabled: opacity > 0
                                     objectName: "timelineClip." + clipData.clipId
                                     required property int index
                                     readonly property var clipData: visibleClips.items[index] || {clipId:"",timeline:{begin:0,end:0},audio:{}}
@@ -1391,8 +1417,7 @@ Rectangle {
                     objectName: "zoomCluster"
                     spacing: 4
                     anchors.right: parent.right
-                    anchors.verticalCenter: headWrap.singleRow ? parent.verticalCenter : undefined
-                    y: headWrap.singleRow ? 0 : (headWrap.sideHeight - height) / 2 + 4
+                    y: headWrap.singleRow ? (headWrap.height - height) / 2 : (headWrap.sideHeight - height) / 2 + 4
                     MdButton { objectName: "mdButton"; actionId: "track.addVideo"; text: "＋ 轨道"; pixelSize: 12; implicitHeight: 24; tooltipText: "添加视频轨"; onClicked: backend.addVideoTrack() }
                     MdButton { objectName: "mdButton"; actionId: "track.addAudio"; flat: true; text: "＋ 音轨"; pixelSize: 12; implicitHeight: 24; onClicked: backend.addAudioTrack() }
                     MdButton { flat: true; text: "−"; pixelSize: 12; implicitWidth: 24; implicitHeight: 24; tooltipText: "缩小时间线"; onClicked: { root.zoomAt(root.pixelsPerFrame - 0.15, root.nameWidth) } }
@@ -1658,7 +1683,8 @@ Rectangle {
                             width: Math.max(1,(modelData.end-modelData.begin)*root.pixelsPerFrame-1)
                             height: 19
                             color: backend.displaySkin.border
-                            opacity: modelData.visible ? 1 : .5
+                            opacity: root.presentation && root.presentation.waiting("cut", "cue:" + index) ? 0 : modelData.visible ? 1 : .5
+                            enabled: opacity > 0
                             Text {
                                 anchors.fill: parent; anchors.leftMargin: 3
                                 text: modelData.text.split("\\n")[0]

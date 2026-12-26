@@ -331,7 +331,9 @@ static int runLayoutPass(QGuiApplication& app, QQmlApplicationEngine& engine, Ba
     const qreal dpr = win->devicePixelRatio();
     std::cout << "layout_scale=" << scaleLabel.toStdString() << " devicePixelRatio=" << dpr << "\n";
     auto* program = win->findChild<QQuickItem*>("programMonitor");
-    if (!program) return 18;
+    auto* head = win->findChild<QQuickItem*>("timelineHead");
+    auto* zoom = win->findChild<QQuickItem*>("zoomCluster");
+    if (!program || !head || !zoom) return 18;
     const auto skin = backend.displaySkin();
     const auto frameColor = QColor(skin.value("windowFrame").toString());
     // Check the composited image: QML geometry alone cannot detect an overlaid frame.
@@ -355,6 +357,10 @@ static int runLayoutPass(QGuiApplication& app, QQmlApplicationEngine& engine, Ba
         QElapsedTimer timer;
         timer.start();
         while (timer.elapsed() < 120) app.processEvents();
+        if (!head->boundingRect().contains(zoom->mapRectToItem(head,zoom->boundingRect()))) {
+            std::cout << "timeline controls outside header at width=" << width << "\n";
+            ok = false;
+        }
         QVector<QQuickItem*> buttons;
         collectButtons(win->contentItem(), buttons);
         int usable = 0;
@@ -1244,6 +1250,59 @@ static QString writeBridgeReply(const QString& bridge, const QString& requestId,
     return path;
 }
 
+static int runProjectLibraryTest(Backend& backend,const QString& media) {
+    QTemporaryDir tmp;
+    if (!tmp.isValid()) return 390;
+    backend.setSettingsFileForTest(tmp.filePath("test.ini"));
+    const auto source=tmp.filePath("shots");
+    const auto file=source+"/01.mp4";
+    if (!QDir().mkpath(source+"/sub") || !QFile::copy(media,file)
+        || !QFile::copy(media,source+"/sub/02.mp4")) return 391;
+    const auto hash=manduo::canvas_sync::sha256HexFile(file);
+    QVariantList batch;
+    int scans=0,finished=0,progress=0;
+    QString clean;
+    QObject lifetime;
+    QObject::connect(&backend,&Backend::importFlowStarted,&lifetime,[&](QString){++scans;});
+    QObject::connect(&backend,&Backend::importThumbsPrepared,&lifetime,[&](QVariantList rows){batch=rows;});
+    QObject::connect(&backend,&Backend::importThumbProgress,&lifetime,[&](int done,int){progress=done;});
+    QObject::connect(&backend,&Backend::directoryImportFinished,&lifetime,[&](bool ok,QString){finished+=ok?1:-1;});
+    QObject::connect(&backend,&Backend::libraryCleaned,&lifetime,[&](QString result){clean=result;});
+    auto import=[&]{
+        batch.clear();progress=0;
+        const int before=finished;
+        if (!backend.importDirectory(source) || !backend.importing() || !scans) return false;
+        if (!waitUntil(backend,[&]{return finished==before+1 && batch.size()==2;},30000)) return false;
+        for (int i=0;i<2;i++) {
+            const auto row=batch[i].toMap();
+            if (row["binIndex"].toInt()!=i || !row["isCurrent"].toBool() || row["thumbUrl"].toString().isEmpty())
+                return false;
+        }
+        return progress==2;
+    };
+    if (!import()) return 392;
+    const auto key=backend.projectId(),path=backend.projectPath();
+    const auto thumbnail=QUrl(batch[0].toMap()["thumbUrl"].toString()).toLocalFile();
+    const auto stamp=QFileInfo(thumbnail).lastModified();
+    if (!stamp.isValid() || !backend.projectName().startsWith("shots") || backend.cleanLibraryProject(key,true)) return 393;
+    if (!import() || key==backend.projectId()) return 394;
+    const auto second=backend.projectId();
+    if (!backend.openLibraryProject(key) || backend.projectId()!=key ||
+        !backend.binJson().contains("thumbUrl") || QFileInfo(thumbnail).lastModified()!=stamp) return 395;
+    if (!backend.openLibraryProject(second) || backend.projectId()!=second) return 396;
+    auto clear=[&](const QString& id,bool remove){
+        clean.clear();
+        return backend.cleanLibraryProject(id,remove) && waitUntil(backend,[&]{return !clean.isEmpty();},10000)
+            && clean.startsWith(QStringLiteral("已"));
+    };
+    if (!clear(key,false) || QFileInfo::exists(thumbnail) || !QFileInfo::exists(path+"/project.manduo")) return 397;
+    if (!clear(key,true) || QDir(path).exists() || manduo::canvas_sync::sha256HexFile(file)!=hash) return 398;
+    if (!backend.createProject(tmp.filePath("outside"),"outside","outside") || !clear(second,true)) return 399;
+    if (manduo::canvas_sync::sha256HexFile(source+"/sub/02.mp4")!=hash) return 400;
+    std::cout<<"Manduo project library: nested import, preheated thumbnails, versions, reuse, cleanup, originals passed\n";
+    return 0;
+}
+
 static int runCanvasSyncSelfTest(Backend& backend) {
     QTemporaryDir fixture;
     if (!fixture.isValid()) {
@@ -1268,7 +1327,7 @@ static int runCanvasSyncSelfTest(Backend& backend) {
     const auto bridge = QDir(fixture.path()).filePath(QStringLiteral("bridge"));
     QDir().mkpath(bridge);
     const auto projectId = QString::fromLatin1(QCryptographicHash::hash(
-        QByteArrayLiteral("canvas-sync-self-test"), QCryptographicHash::Sha256).toHex());
+        QUuid::createUuid().toRfc4122(), QCryptographicHash::Sha256).toHex());
     const auto versionId = QString::fromLatin1(QCryptographicHash::hash(
         QByteArrayLiteral("canvas-sync-version"), QCryptographicHash::Sha256).toHex());
 
@@ -1411,6 +1470,9 @@ static int runCanvasSyncSelfTest(Backend& backend) {
         std::cout << "canvas-sync change did not full-import: " << backend.syncDiagJson().toStdString() << "\n";
         return 103;
     }
+    const auto changed=QJsonDocument::fromJson(backend.binJson().toUtf8()).array();
+    if (changed.size()!=1 || manduo::canvas_sync::sha256HexFile(changed.first().toObject()["path"].toString())
+            !=manduo::canvas_sync::sha256HexFile(mediaCopy)) return 109;
 
     std::cout << "Manduo canvas-sync self-test: fullMs=" << fullMs
               << " hotMs=" << hotMs
@@ -2067,8 +2129,13 @@ int main(int argc, char* argv[]) {
     }
 
     const bool reopen = arguments.contains("--self-test-canvas-reopen");
-    if (reopen || selfTestCanvasSync) QStandardPaths::setTestModeEnabled(true);
+    const QString testRoot = qEnvironmentVariable("MANDUO_TEST_ROOT");
+    if (!testRoot.isEmpty() && (!QDir::isAbsolutePath(testRoot) || !QDir(testRoot).exists())) return 2;
+    if (reopen || selfTestCanvasSync || arguments.contains("--self-test-project-library") || !testRoot.isEmpty())
+        QStandardPaths::setTestModeEnabled(true);
     Backend backend;
+    if (arguments.contains("--self-test-project-library")) return runProjectLibraryTest(backend,arguments.last());
+    if (!testRoot.isEmpty()) backend.setSettingsFileForTest(QDir(testRoot).filePath("test.ini"));
     if (reopen) {
         QFile file(arguments.last());
         QTemporaryDir bridge;
@@ -2096,11 +2163,15 @@ int main(int argc, char* argv[]) {
         }
         auto diag = QJsonDocument::fromJson(backend.syncDiagJson().toUtf8()).object();
         diag["prompts"] = prompts;
-        diag["cache"] = manduo::canvas_sync::projectCachePath(id);
+        diag["cache"] = backend.projectPath();
         diag["title"] = backend.assetDisplayName(version);
         diag["savedEdit"] = backend.binJson().contains("saved-edit");
         const auto media = QDir(backend.projectPath() + "/media").entryInfoList(QDir::Files);
-        if (!media.isEmpty()) diag["mediaSha"] = manduo::canvas_sync::sha256HexFile(media.first().absoluteFilePath());
+        const auto current=QJsonDocument::fromJson(backend.binJson().toUtf8()).array();
+        if (!current.isEmpty()) {
+            diag["blob"]=current.first().toObject()["path"];
+            diag["mediaSha"]=manduo::canvas_sync::sha256HexFile(diag["blob"].toString());
+        }
         std::cout << "reopen " << QJsonDocument(diag).toJson(QJsonDocument::Compact).toStdString() << std::endl;
         return diag["liveCanvasId"].toString() == id && !media.isEmpty() ? 0 : 384;
     }
@@ -3034,6 +3105,52 @@ int main(int argc, char* argv[]) {
             app.processEvents(QEventLoop::AllEvents, 50);
     }
     std::cerr << "rootObjects=" << engine.rootObjects().size() << std::endl;
+    if (!testRoot.isEmpty() && !engine.rootObjects().isEmpty()) {
+        auto *win = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        auto *flow = win ? win->findChild<QQuickItem*>("workspaceFlow") : nullptr;
+        if (!flow) return 2;
+        auto *sample = new QTimer(win);
+        QObject::connect(sample, &QTimer::timeout, win, [win, flow, testRoot, last=QString{}, saved=QSet<QString>{}]() mutable {
+            const auto phase=flow->property("phase").toString();
+            const auto summary=flow->property("summary").toString();
+            if (summary==last) return;
+            last=summary;
+            std::cerr<<"[flow] "<<phase.toStdString()<<" "<<summary.toStdString()<<std::endl;
+            const auto count=flow->property("completed").toInt();
+            const auto frame=phase=="pool" && count>=60 ? QStringLiteral("pool-next") :
+                             phase=="pool" && count>=7 ? QStringLiteral("pool-scroll") : phase;
+            if (!phase.isEmpty() && !saved.contains(frame) &&
+                (phase=="prepare" || phase=="analysis" || count>=1)) {
+                saved.insert(frame);
+                win->grabWindow().save(QDir(testRoot).filePath(frame+".png"));
+            }
+        });
+        sample->start(40);
+        if (arguments.contains("--self-test-workspace-flow")) {
+            auto click = [win](const char* name) {
+                auto *button = win->findChild<QQuickItem*>(name);
+                return button && button->isVisible() && button->isEnabled() && QMetaObject::invokeMethod(button,"clicked");
+            };
+            auto phase = [flow]{return flow->property("phase").toString();};
+            if (!backend.importDirectory(arguments.last()) || phase()!="prepare") return 420;
+            if (!waitUntil(backend,[&]{return phase()=="pool";}) || !click("skipMotion") || !phase().isEmpty()) return 421;
+            const auto rows=QJsonDocument::fromJson(backend.binJson("current","",1).toUtf8()).array();
+            if (rows.isEmpty()) return 422;
+            backend.selectAsset(rows.first().toObject()["assetVersionId"].toString());
+            auto *drawer=win->findChild<QQuickItem*>("shotReviewDrawer");
+            if (!drawer || !click("analyzeShots") || phase()!="analysis") return 423;
+            if (!waitUntil(backend,[&]{return !drawer->property("busy").toBool();}) || !drawer->isVisible()) return 424;
+            const auto status=drawer->property("statusText").toString();
+            std::cerr<<"workspace review: "<<status.toStdString()<<std::endl;
+            win->grabWindow().save(QDir(testRoot).filePath("review.png"));
+            if (drawer->property("analysisRef").toString().isEmpty() || !status.startsWith(QStringLiteral("共 "))) return 425;
+            if (!click("projectLibraryButton")) return 426;
+            auto *library=win->findChild<QObject*>("projectLibrary");
+            if (!library || !waitUntil(backend,[&]{return library->property("opened").toBool();})) return 427;
+            win->grabWindow().save(QDir(testRoot).filePath("projects.png"));
+            return 0;
+        }
+    }
 
     const bool anySelfTest = selfTest || selfTestLaunch || arguments.contains("--self-test-motion") || selfTestEdits || selfTestActions || selfTestSkin
         || selfTestAudition || selfTestBin || selfTestLayout || selfTestMonitors || selfTestProjectSwitch || selfTestCanvasSync || selfTestTimeline || selfTestTooltip || selfTestMove;
@@ -3619,6 +3736,11 @@ int main(int argc, char* argv[]) {
                 if (writeBridgeReply(bridge,token,canvas).isEmpty() ||
                     !waitUntil(backend,[&]{return !backend.canvasBusy() && backend.canSaveCanvas();}) ||
                     !backend.setMarker(0,"keep")) return 342;
+                // The automated consent above bypasses the first-sync button's close().
+                if (auto* prompt=win->findChild<QObject*>("firstSyncDialog")) {
+                    QMetaObject::invokeMethod(prompt,"close");
+                    settle();
+                }
                 auto* dialog=win->findChild<QObject*>("canvasLeaveDialog");
                 auto choose=[&](const QString& action){
                     if (!dialog || !dialog->property("visible").toBool()) return false;

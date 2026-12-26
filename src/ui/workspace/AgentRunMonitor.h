@@ -19,6 +19,8 @@ public:
     explicit AgentRunMonitor(QObject* parent = nullptr);
     void setSession(const std::shared_ptr<manduo::application::Session>& session);
     void poll();
+    void markDisplayed(qint64 revision) { displayedRevision_=revision; }
+    qint64 displayedRevision() const { return displayedRevision_; }
 
     bool active() const { return active_; }
     QString runId() const { return runId_; }
@@ -46,5 +48,6 @@ private:
     QString stepSummary_;
     qint64 revision_{0};
     qint64 eventCursor_{0};
+    qint64 displayedRevision_{-1};
     QString windowId_;
 };

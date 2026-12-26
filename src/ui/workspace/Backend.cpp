@@ -1,4 +1,5 @@
 #include "Backend.h"
+#include "AgentWorkspace.h"
 #include "application/MotionProjectClient.h"
 #ifdef MANDUO_HAS_MEDIA
 #include "application/ShotAnalysis.h"
@@ -10,6 +11,8 @@
 #include <QtEndian>
 #include "CaptionAsr.h"
 #include "CanvasSyncCache.h"
+#include "ProjectLibrary.h"
+#include <QDirIterator>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include "application/ProgramUpdate.h"
@@ -137,9 +140,13 @@ static std::vector<manduo::Clip> linkGroupCopies(const manduo::Sequence& seq, co
     return out;
 }
 
-Backend::Backend(QObject* parent) : QObject(parent), canvasScratch_(manduo::canvas_sync::scratchTemplate()) {
+Backend::Backend(QObject* parent) : QObject(parent) {
     connect(&voiceTimer_,&QTimer::timeout,this,&Backend::voiceTick);
     agentPoll_.setInterval(200);
+    new AgentWorkspace(*this);
+    connect(this,&Backend::projectChanged,this,[this]{
+        if (session_) agentMonitor_.markDisplayed(revision());
+    });
     connect(&agentPoll_, &QTimer::timeout, this, [this]() { agentMonitor_.poll(); });
     connect(&agentMonitor_, &AgentRunMonitor::changed, this, [this]() { emit agentRunChanged(); });
     connect(&agentMonitor_, &AgentRunMonitor::followLiveChanged, this, [this]() { emit agentFollowLiveChanged(); });
@@ -147,7 +154,6 @@ Backend::Backend(QObject* parent) : QObject(parent), canvasScratch_(manduo::canv
         if (!session_) return;
         if (agentMonitor_.followLive()) {
             refresh(QStringLiteral("智能体已落剪"));
-            emit projectChanged();
             rebuildEngine();
         } else {
             refresh(QStringLiteral("智能体已落剪（实时反馈关闭）"));
@@ -245,8 +251,13 @@ QString Backend::activeContextAssetId() const {
     return selectedAssetId_;
 }
 
-QString Backend::startShotAnalysisJson(const QString& reqJson) {
-    if (!session_) return QStringLiteral("{\"ok\":false,\"code\":\"no_project\"}");
+void Backend::startShotAnalysisAsync(const QString& reqJson) {
+    auto reject=[this](const QString& message) {
+        emit shotAnalysisFinished(QString::fromUtf8(QJsonDocument(QJsonObject{
+            {"ok",false},{"message",message}}).toJson(QJsonDocument::Compact)));
+    };
+    if (!session_) return reject(QStringLiteral("请先打开项目"));
+    if (shotAnalysisBusy_) return reject(QStringLiteral("素材正在分析，请稍后重试"));
 #ifdef MANDUO_HAS_MEDIA
     try {
         auto j = nlohmann::json::parse(reqJson.toStdString());
@@ -262,13 +273,44 @@ QString Backend::startShotAnalysisJson(const QString& reqJson) {
                 sreq.items.push_back(std::move(item));
             }
         }
-        return QString::fromStdString(manduo::application::startShotAnalysis(session_->store(), sreq).dump());
+        if (sreq.items.empty()) return reject(QStringLiteral("请先选择视频素材"));
+        const auto owner=session_;
+        const int total=static_cast<int>(sreq.items.size());
+        auto* watcher=new QFutureWatcher<QString>(this);
+        connect(watcher,&QFutureWatcher<QString>::progressValueChanged,this,[this,owner,total](int done){
+            if (session_==owner) emit agentAnalysisProgress(QStringLiteral("正在分析素材"),done,total);
+        });
+        connect(watcher,&QFutureWatcher<QString>::finished,this,[this,watcher,owner]{
+            watcher->deleteLater();
+            shotAnalysisBusy_=false;
+            emit agentAnalysisProgress({},0,0);
+            emit shotAnalysisFinished(session_==owner ? watcher->result() : QString{});
+        });
+        shotAnalysisBusy_=true;
+        emit agentAnalysisProgress(QStringLiteral("正在分析素材"),0,total);
+        watcher->setFuture(QtConcurrent::run([path=owner->root(),id=owner->projectId(),total,
+                                             sreq=std::move(sreq)](QPromise<QString>& result) mutable {
+            try {
+                auto store=manduo::project::ProjectStore::open(path);
+                if (store.projectId()!=id) throw std::runtime_error("project changed");
+                result.setProgressRange(0,total);
+                sreq.onProgress=[&result](size_t done){result.setProgressValue(static_cast<int>(done));};
+                const auto report=manduo::application::startShotAnalysis(store,sreq);
+                result.addResult(QString::fromStdString(report.dump()));
+            } catch (const std::exception& ex) {
+                qWarning()<<"[MANDUO_ANALYSIS]"<<ex.what();
+                result.addResult(QStringLiteral(R"({"ok":false,"message":"请检查素材是否可读，稍后重试"})"));
+            }
+        }));
     } catch (const std::exception& e) {
-        return QString::fromStdString(nlohmann::json({{"ok", false}, {"code", "bad_request"}, {"message", e.what()}}).dump());
+        qWarning()<<"[MANDUO_ANALYSIS]"<<e.what();
+        shotAnalysisBusy_=false;
+        emit agentAnalysisProgress({},0,0);
+        reject(QStringLiteral("无法开始分析，请重新选择素材"));
     }
 #else
     Q_UNUSED(reqJson);
-    return QStringLiteral("{\"ok\":false,\"code\":\"media_unavailable\"}");
+    reject(QStringLiteral("当前版本不支持镜头分析"));
 #endif
 }
 
@@ -281,7 +323,12 @@ QString Backend::readShotAnalysisJson(const QString& analysisRef, int revision, 
     rreq.view = view.toStdString();
     rreq.cursor = cursor.toStdString();
     rreq.limit = limit > 0 ? limit : 50;
-    return QString::fromStdString(manduo::application::readShotAnalysis(session_->store(), rreq).dump());
+    try {
+        return QString::fromStdString(manduo::application::readShotAnalysis(session_->store(), rreq).dump());
+    } catch (const std::exception& e) {
+        qWarning()<<"[MANDUO_ANALYSIS]"<<e.what();
+        return QStringLiteral(R"({"ok":false,"message":"请重新打开项目后重试"})");
+    }
 #else
     Q_UNUSED(analysisRef); Q_UNUSED(revision); Q_UNUSED(view); Q_UNUSED(cursor); Q_UNUSED(limit);
     return QStringLiteral("{\"ok\":false,\"code\":\"media_unavailable\"}");
@@ -737,7 +784,12 @@ static bool isCanvasProjectId(const QString& id) {
     return validId.match(id).hasMatch();
 }
 
-void Backend::activateProject(std::shared_ptr<manduo::application::Session> next) {
+void Backend::activateProject(std::shared_ptr<manduo::application::Session> next, std::shared_ptr<QLockFile> lease) {
+    const auto incoming = QString::fromStdString(manduo::pathToUtf8(next->root()));
+    const auto key = manduo::library::managedKey(incoming);
+    if (!key.isEmpty() && !lease)
+        lease = sameProjectDir(projectPath(),incoming) && libraryLease_ ? libraryLease_ : manduo::library::acquire(key);
+    endThumbBatch();
     invalidateNames();
     stripRevision_=-1;
     stripClips_.clear();
@@ -780,22 +832,26 @@ void Backend::activateProject(std::shared_ptr<manduo::application::Session> next
     indexedSource_.clear();
     ++indexRequest_;
     session_ = std::move(next);
+    libraryLease_ = std::move(lease);
     lastRecoveryRevision_=-1;
     lastRecoveryEdits_=-1;
     agentMonitor_.setSession(session_);
     canvasName_ = name;
     {
-        const auto root = QString::fromStdString(manduo::pathToUtf8(session_->root()));
-        const bool scratch = canvasScratch_.isValid() && (
-            root.startsWith(canvasScratch_.path() + "/") || root.startsWith(canvasScratch_.path() + "\\")
-            || QDir(root) == QDir(canvasScratch_.path()));
-        if (!scratch && !canvasProject) {
+        if (key.isEmpty() || !isCanvasProjectId(key)) {
             liveCanvasId_.clear();
             liveCanvasName_.clear();
             savedCanvasRevision_ = -1;
             savedCanvasMediaEdits_ = 0;
             canvasMediaEdits_ = 0;
             pendingCanvas_ = {};
+        } else {
+            liveCanvasId_ = key;
+            liveCanvasName_ = canvasName_ = QString::fromStdString(session_->store().projectName());
+            savedCanvasRevision_ = revision();
+            savedCanvasMediaEdits_ = canvasMediaEdits_ = 0;
+            appliedContentFingerprint_.clear();
+            appliedGraphFingerprint_.clear();
         }
     }
     clearProxySelection();
@@ -3520,31 +3576,24 @@ bool Backend::sameProjectDir(const QString& a, const QString& b) const {
 #endif
 }
 
-bool Backend::isCanvasScratchSession() const {
-    if (!session_ || !canvasScratch_.isValid()) return false;
-    const auto root = normalizeProjectDir(projectPath());
-    const auto scratch = normalizeProjectDir(canvasScratch_.path());
-    if (root.isEmpty() || scratch.isEmpty()) return false;
-#ifdef Q_OS_WIN
-    return root.startsWith(scratch + QLatin1Char('\\'), Qt::CaseInsensitive)
-        || root.startsWith(scratch + QLatin1Char('/'), Qt::CaseInsensitive)
-        || sameProjectDir(root, scratch);
-#else
-    return root.startsWith(scratch + QLatin1Char('/')) || sameProjectDir(root, scratch);
-#endif
+bool Backend::isManagedCanvas() const {
+    return session_ && isCanvasProjectId(liveCanvasId_) && manduo::library::managedKey(projectPath()) == liveCanvasId_;
+}
+
+bool Backend::isCanvasSnapshotPath(const QString& path) const {
+    const auto info=QFileInfo(path);
+    return isCanvasProjectId(info.fileName()) && !info.isSymLink() && !info.isJunction()
+        && sameProjectDir(info.absolutePath(),canvasProjectsPath());
 }
 
 bool Backend::isInternalManagedPath(const QString& path) const {
     const auto norm = normalizeProjectDir(path);
     if (norm.isEmpty()) return false;
     QStringList roots;
-    if (canvasScratch_.isValid()) roots << canvasScratch_.path();
     const auto storage = canvasProjectsPath();
     if (!storage.isEmpty()) roots << storage;
     const auto saves = storage.isEmpty() ? QString() : QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath(QStringLiteral("canvas-saves"));
     if (!saves.isEmpty()) roots << saves;
-    const auto syncCache = manduo::canvas_sync::cacheRootPath();
-    if (!syncCache.isEmpty()) roots << syncCache;
     for (const auto& rootRaw : roots) {
         const auto root = normalizeProjectDir(rootRaw);
         if (root.isEmpty()) continue;
@@ -3663,6 +3712,10 @@ void Backend::rememberRecentProject(const QString& path) {
         next << n;
         if (next.size() >= 10) break;
     }
+    auto known=settings.value("libraryProjects").toStringList();
+    known.removeAll(norm);
+    known.prepend(norm);
+    settings.setValue("libraryProjects",known);
     settings.setValue(QStringLiteral("recentProjects"), next);
     settings.sync();
     if (settings.status() != QSettings::NoError)
@@ -3694,7 +3747,7 @@ void Backend::removeRecentProject(const QString& path) {
 }
 
 bool Backend::switchBlockedByBusy(QString* reason) const {
-    if (canvasBusy() || !pendingCanvas_.isEmpty()) {
+    if (canvasBusy() || !pendingCanvas_.isEmpty() || importing() || libraryCleaning_) {
         if (reason) *reason = QStringLiteral("正在同步或保存，请稍候再切换工程");
         return true;
     }
@@ -3711,7 +3764,8 @@ bool Backend::preflightDirectory(SwitchPurpose purpose, const QString& path, QSt
         if (error) *error = QStringLiteral("请选择有效的工程目录");
         return false;
     }
-    if (isInternalManagedPath(norm)) {
+    if (isInternalManagedPath(norm) && !(purpose==SwitchPurpose::OpenDir
+            && (!manduo::library::managedKey(norm).isEmpty() || isCanvasSnapshotPath(norm)))) {
         if (error) *error = QStringLiteral("这是画布工作目录，请用「同步画布」返回宿主画布，不要当作独立工程打开或新建");
         return false;
     }
@@ -3779,6 +3833,10 @@ bool Backend::commitIndependentDirectory() {
     if (!ok) {
         // create/open already refreshed with mapped Chinese error
         return false;
+    }
+    if (isManagedCanvas()) {
+        refresh(QStringLiteral("已打开画布项目"));
+        return true;
     }
     clearCanvasBindingKeepBridge();
     // create/open already called activateProject; re-assert independent binding + name from store
@@ -4422,6 +4480,8 @@ void Backend::cancelImport() {
         *importCancel_ = true;
         importCancel_.reset();
         emit importingChanged();
+        emit importThumbsPrepared({});
+        if (std::exchange(pendingDirectory_,false)) emit directoryImportFinished(false,QStringLiteral("已取消导入"));
     }
 }
 
@@ -4429,15 +4489,20 @@ bool Backend::queueImport(const QVariant& urls, int atFrame, const QString& trac
     return queuePaths(urlsToPaths(urls),atFrame,trackId);
 }
 
-bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& trackId) {
-    if (!session_ || paths.isEmpty() || importing()) return false;
+bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& trackId,bool fromDirectory) {
+    if (paths.isEmpty() || importing() || canvasBusy()) return false;
+    if (paths.size()==1 && QFileInfo(paths.front()).isDir()) return importDirectory(paths.front());
+    if (!session_ && !createMediaProject(QFileInfo(paths.front()).absolutePath())) return false;
+    endThumbBatch();
     const auto target = session_;
     const auto cancel = importCancel_ = std::make_shared<std::atomic_bool>(false);
     emit importingChanged();
+    emit importFlowStarted(QStringLiteral("正在分析 %1 项素材").arg(paths.size()));
     refresh(QStringLiteral("正在读取 %1 项素材").arg(paths.size()));
     struct Batch {
         int count = 0, next = 0;
         QString lastId;
+        QStringList ids;
     };
     auto batch = std::make_shared<Batch>();
     using Job = QFutureWatcher<ImportRecord>;
@@ -4453,12 +4518,14 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
             ++canvasMediaEdits_;
             ++batch->count;
             batch->lastId = QString::fromStdString(rec.assetVersionId);
+            batch->ids.append(batch->lastId);
+            if (batch->count%10==0) emit importFlowStarted(QStringLiteral("已分析 %1 项素材").arg(batch->count));
         } catch (const std::exception& e) {
             refresh(QStringLiteral("写入素材失败：%1").arg(QString::fromUtf8(e.what())));
             cancelImport();
         }
     });
-    connect(job,&Job::finished,this,[this,job,batch,cancel,target,atFrame,trackId,total=paths.size()] {
+    connect(job,&Job::finished,this,[this,job,batch,cancel,target,atFrame,trackId,total=paths.size(),fromDirectory] {
         job->deleteLater();
         if (session_!=target) return;
         if (importCancel_==cancel) { importCancel_.reset(); emit importingChanged(); }
@@ -4475,7 +4542,16 @@ bool Backend::queuePaths(const QStringList& paths, int atFrame, const QString& t
             else if (atFrame>=0) {
                 if (dropOnTimeline(batch->lastId,atFrame,trackId)) activateMonitor("program");
             } else refresh(QStringLiteral("已导入 %1 项到素材箱").arg(batch->count));
-        } catch (const std::exception& e) { refresh(QString::fromUtf8(e.what())); }
+        } catch (const std::exception& e) {
+            refresh(QString::fromUtf8(e.what()));
+            *cancel=true;
+            emit importThumbsPrepared({});
+        }
+        if (!*cancel) prepareImportThumbs(batch->ids);
+        if (fromDirectory && std::exchange(pendingDirectory_,false)) {
+            const bool ok=!*cancel && batch->count>0;
+            emit directoryImportFinished(ok,ok?QString{}:statusText());
+        }
     });
     job->setFuture(QtConcurrent::run([paths,cancel](QPromise<ImportRecord>& promise) {
         for (const auto& file : paths) {
@@ -4811,9 +4887,9 @@ void Backend::nextThumb() {
     while (!thumbQueue_.isEmpty()) {
         const auto id=thumbQueue_.takeFirst();
         const auto rec=session_->store().getAsset(id.toStdString());
-        if (!rec || !thumbUsers_.contains(id)) continue;
+        if (!rec || !thumbUsers_.contains(id)) {finishImportThumb(id,{}); continue;}
         auto url=cachedThumbUrl(*rec);
-        if (!url.isEmpty()) { emit thumbReady(id,url); continue; }
+        if (!url.isEmpty()) { emit thumbReady(id,url);finishImportThumb(id,url);continue; }
         const auto dir=thumbCacheDir();
         const auto accent=skinToken("accent");
         const manduo::Rational fps{session_->store().frameRateNum(),session_->store().frameRateDen()};
@@ -4822,11 +4898,12 @@ void Backend::nextThumb() {
         connect(task,&QFutureWatcher<bool>::finished,this,[=,this] {
             thumbRunning_=false;
             task->deleteLater();
+            QString ready;
             if (task->result() && session_ && dir==thumbCacheDir() && thumbUsers_.contains(id)) {
                 const auto latest=session_->store().getAsset(id.toStdString());
                 if (latest && latest->originalPath==rec->originalPath && latest->sha256==rec->sha256)
                 {
-                    const auto url=cachedThumbUrl(*latest);
+                    const auto url=ready=cachedThumbUrl(*latest);
                     emit thumbReady(id,url);
                     if (id==selectedAssetId_ && id==audioDemand_ && !url.isEmpty()) {
                         sourceFrame_=QImage(QUrl(url).toLocalFile());
@@ -4835,6 +4912,7 @@ void Backend::nextThumb() {
                     }
                 }
             }
+            if (dir==thumbCacheDir()) finishImportThumb(id,ready);
             nextThumb();
         });
         task->setFuture(QtConcurrent::run([rec,dir,fps,accent] {
@@ -4842,6 +4920,12 @@ void Backend::nextThumb() {
         }));
         break;
     }
+}
+
+QString Backend::existingThumbUrl(const QString& id) const {
+    if (!session_ || id.isEmpty()) return {};
+    const auto rec = session_->store().getAsset(id.toStdString());
+    return rec ? cachedThumbUrl(*rec) : QString{};
 }
 
 QString Backend::assetThumbUrl(const QString& assetVersionId) {
@@ -4957,6 +5041,8 @@ static void insertAssetNames(const manduo::project::ProjectStore::BinItem& item,
     if (title.isEmpty() && rec->originalPath) title=QFileInfo(QString::fromStdString(*rec->originalPath)).completeBaseName();
     o.insert("displayName",title.isEmpty()?QString::fromStdString(rec->kindName()):title);
 }
+
+#include "BackendImport.inc"
 
 QString Backend::assetDisplayName(const QString& id) const {
     if (!session_ || id.isEmpty()) return {};
@@ -5255,24 +5341,32 @@ bool Backend::openCanvasFile(const QString& path)
         : QJsonArray{QStringLiteral("json"), snapshot.value("canvasKind"), canvas, snapshot.value("episodeId")};
     const auto id = QString::fromLatin1(QCryptographicHash::hash(
         QJsonDocument(identity).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
-    auto name = snapshot.value("name").toString().trimmed();
-    if (name.isEmpty()) name = QFileInfo(source).completeBaseName();
+    const auto name = canvasProjectName(snapshot,QFileInfo(source).completeBaseName());
     const auto directory = QDir(storage).filePath(id);
     const auto root = manduo::pathFromUtf8(directory.toStdString());
+    endThumbBatch();
+    emit importFlowStarted(QStringLiteral("正在导入画布素材"));
     try {
         auto& registry = manduo::application::SessionRegistry::instance();
         auto next = QFileInfo::exists(QDir(directory).filePath("project.manduo"))
             ? registry.openExisting(root)
             : registry.create(root, id.toStdString(), name.toStdString(), manduo::Rational{25, 1});
-        if (next->store().importCanvas(nlohmann::json::parse(bytes.constBegin(), bytes.constEnd())) == 0) return false;
+        manduo::project::CanvasImportResult report;
+        if (!next->store().importCanvas(nlohmann::json::parse(bytes.constBegin(), bytes.constEnd()),false,nullptr,&report)) {
+            emit importThumbsPrepared({});
+            return false;
+        }
         if (session_ == next) {
             rebuildEngine();
             refresh(QStringLiteral("已更新画布素材"));
         } else {
             activateProject(std::move(next));
         }
+        prepareImportThumbs(canvasIds(report));
+        appSettings().remove("hiddenSnapshots/"+id);
         return true;
     } catch (const std::exception&) {
+        emit importThumbsPrepared({});
         qWarning("Could not import canvas project %s", qPrintable(id));
         return false;
     }
@@ -5340,66 +5434,11 @@ struct LiveImportResult {
     QString error;
 };
 
-LiveImportResult importLiveCanvasCached(const CanvasSession& session, const QJsonObject& snapshot,
-                                        bool mediaUnchangedHint = false,
-                                        const manduo::canvas_sync::SnapshotSignature* precomputed = nullptr) {
+LiveImportResult importLiveCanvasCached(const CanvasSession& session,const QJsonObject& snapshot,
+                                        const manduo::canvas_sync::SnapshotSignature& signature) {
     LiveImportResult out;
     const auto project = QString::fromStdString(manduo::pathToUtf8(session->root()));
-    const auto signature = precomputed ? *precomputed : manduo::canvas_sync::buildSnapshotSignature(snapshot, true);
     out.fingerprint = signature.contentFingerprint;
-
-    if (mediaUnchangedHint) {
-        // §5.6: verify existing project media matches the already-computed source SHA-256 before skipping copy/re-hash.
-        bool allVerified = true;
-        std::unordered_map<std::string, manduo::project::LiveMediaBinding> live;
-        QJsonObject updatedSnapshot = snapshot;
-        QJsonArray updatedVersions;
-        int reusedCount = 0;
-        const auto versions = snapshot.value(QStringLiteral("versions")).toArray();
-        for (const auto& itemVal : versions) {
-            auto item = itemVal.toObject();
-            auto id = item.value(QStringLiteral("assetVersionId")).toString();
-            if (id.isEmpty()) id = item.value(QStringLiteral("id")).toString();
-            const auto mediaPath = item.value(QStringLiteral("mediaPath")).toString();
-            if (!id.isEmpty() && !mediaPath.isEmpty()) {
-                const auto sid = id.toStdString();
-                const auto asset = session->store().getAsset(sid);
-                const auto itSig = signature.byVersion.find(sid);
-                if (!asset || itSig == signature.byVersion.end() || itSig->second.missing || !itSig->second.readable
-                    || itSig->second.sha256.isEmpty() || !asset->sha256 || !asset->originalPath
-                    || asset->sha256->empty() || QString::fromStdString(*asset->sha256) != itSig->second.sha256) {
-                    allVerified = false;
-                    break;
-                }
-                const QString existingPath = QString::fromStdString(*asset->originalPath);
-                if (!QFileInfo(existingPath).isFile()) {
-                    allVerified = false;
-                    break;
-                }
-                manduo::project::LiveMediaBinding binding;
-                if (asset->relativePath) binding.relativePath = *asset->relativePath;
-                binding.sha256 = *asset->sha256;
-                binding.byteSize = itSig->second.byteSize;
-                binding.originalPath = *asset->originalPath;
-                binding.available = true;
-                live.emplace(sid, std::move(binding));
-                item.insert(QStringLiteral("mediaPath"), existingPath);
-                ++reusedCount;
-            }
-            updatedVersions.append(item);
-        }
-        if (allVerified) {
-            updatedSnapshot.insert(QStringLiteral("versions"), updatedVersions);
-            out.stats.copiedFiles = 0;
-            out.stats.copiedBytes = 0;
-            out.stats.reusedFiles = reusedCount;
-            const auto bytes = QJsonDocument(updatedSnapshot).toJson(QJsonDocument::Compact);
-            out.count = session->store().importCanvas(
-                nlohmann::json::parse(bytes.constBegin(), bytes.constEnd()), true, &live, &out.report);
-            return out;
-        }
-    }
-
     auto retained = manduo::canvas_sync::retainLiveMediaContentAddressed(snapshot, project, signature);
     if (!retained.error.isEmpty()) {
         out.error = retained.error;
@@ -5415,6 +5454,7 @@ LiveImportResult importLiveCanvasCached(const CanvasSession& session, const QJso
         binding.byteSize = entry.byteSize;
         binding.originalPath = entry.originalPath.toStdString();
         binding.available = entry.available;
+        binding.replaceUnreferenced = entry.available;
         live.emplace(id, std::move(binding));
     }
     const auto bytes = QJsonDocument(retained.snapshot).toJson(QJsonDocument::Compact);
@@ -5449,22 +5489,16 @@ bool sessionMediaMatchesFingerprint(const CanvasSession& session, const QJsonObj
 
 void Backend::startCanvasBridge(const QString& directory) {
     canvasBridge_ = directory;
-    const auto emptyId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    if (!canvasScratch_.isValid()
-        || !createProject(canvasScratch_.filePath(emptyId), emptyId, QStringLiteral("临时工程"))) return;
-    savedCanvasRevision_ = revision();
-    savedCanvasMediaEdits_ = canvasMediaEdits_;
-    connect(&canvasPoll_, &QTimer::timeout, this, &Backend::readCanvasReply);
+    connect(&canvasPoll_, &QTimer::timeout, this, &Backend::readCanvasReply, Qt::UniqueConnection);
     syncCanvas();
 }
 
 bool Backend::canSaveCanvas() const {
-    return session_ && isCanvasProjectId(liveCanvasId_) && isCanvasScratchSession();
+    return isManagedCanvas();
 }
 
 bool Backend::canvasDirty() const {
-    if (!session_ || !canvasLinked()) return false;
-    if (!isCanvasScratchSession()) return false;
+    if (!isManagedCanvas()) return false;
     return revision() != savedCanvasRevision_ || canvasMediaEdits_ != savedCanvasMediaEdits_;
 }
 
@@ -5498,7 +5532,8 @@ void Backend::resetSyncDiagCounters() {
 }
 
 void Backend::syncCanvas() {
-    if (canvasBusy() || !canvasLinked() || !pendingCanvas_.isEmpty() || pendingSwitch_.purpose != SwitchPurpose::None) return;
+    if (canvasBusy() || importing() || libraryCleaning_ || !canvasLinked() || !pendingCanvas_.isEmpty() || pendingSwitch_.purpose != SwitchPurpose::None) return;
+    endThumbBatch();
     canvasRequest_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const auto capPath=QDir(canvasBridge_).filePath(canvasRequest_ + ".cap.json");
     QSaveFile cap(capPath);
@@ -5519,6 +5554,7 @@ void Backend::syncCanvas() {
     approvedCanvas_.clear();
     syncActivity_ = {};
     syncIdle_.start();
+    emit importFlowStarted(QStringLiteral("正在识别画布"));
     showSyncProgress(QStringLiteral("正在识别画布…"));
     canvasPoll_.start(100);
     emit canvasWorkflowChanged();
@@ -5530,29 +5566,30 @@ void Backend::showSyncProgress(const QString& text) {
     emit syncProgressChanged();
 }
 
-void Backend::endCanvasRequest() {
+void Backend::endCanvasRequest(bool aborted) {
     canvasPoll_.stop();
     if (!canvasRequest_.isEmpty()) for (const auto suffix : {".cap.json", ".progress.json", ".accept"})
         QFile::remove(QDir(canvasBridge_).filePath(canvasRequest_ + suffix));
     canvasRequest_.clear();
     showSyncProgress({});
+    if (aborted) emit importThumbsPrepared({});
     emit canvasWorkflowChanged();
 }
 
 void Backend::checkFirstSync(const QJsonObject& canvas, bool preview) {
     const auto id = canvas.value("projectId").toString();
     if (!isCanvasProjectId(id)) {
-        if (preview) endCanvasRequest();
+        endCanvasRequest();
         refresh(QStringLiteral("画布标识无效，请重新同步"));
         return;
     }
     canvasPoll_.stop();
     firstSync_ = canvas;
     syncPreview_ = preview;
-    const QDir cache(manduo::canvas_sync::projectCachePath(id));
-    QFile current(cache.filePath("current"));
     const auto saved = [&] {
         if (canvasProjectsPath().isEmpty()) return false;
+        const auto path=manduo::library::projectPath(id);
+        if (!path.isEmpty() && QFileInfo(path+"/library.json").isFile()) return true;
         if (QFileInfo(QDir(canvasProjectsPath()).filePath(id + "/project.manduo")).isFile()) return true;
         const QDir root(canvasSaveDirectory(id));
         QFile pointer(root.filePath("current"));
@@ -5560,15 +5597,7 @@ void Backend::checkFirstSync(const QJsonObject& canvas, bool preview) {
         const auto gen = QString::fromLatin1(pointer.readAll()).trimmed();
         return !QUuid::fromString(gen).isNull() && QFileInfo(root.filePath(gen + "/project.manduo")).isFile();
     };
-    if (appSettings().value("syncedCanvas/" + id).toBool() || saved() ||
-        (current.open(QIODevice::ReadOnly) && [&] {
-            const auto gen = QString::fromLatin1(current.readAll()).trimmed();
-            if (QUuid::fromString(gen).isNull()) return false;
-            QFile meta(cache.filePath(gen + "/meta.json"));
-            if (!meta.open(QIODevice::ReadOnly)) return false;
-            const auto info = manduo::canvas_sync::metaFromJson(QJsonDocument::fromJson(meta.readAll()).object());
-            return info && info->projectId == id;
-        }())) {
+    if (appSettings().value("syncedCanvas/" + id).toBool() || saved()) {
         answerSync(true);
         return;
     }
@@ -5626,14 +5655,16 @@ void Backend::readCanvasReply() {
         refresh(QStringLiteral("10 分钟无进展，请重新同步"));
         return;
     }
-    endCanvasRequest();
     const auto response = QJsonDocument::fromJson(reply.readAll()).object();
+    endCanvasRequest(false);
     reply.remove();
     if (response.contains("error") || !response.contains("canvas")) {
+        emit importThumbsPrepared({});
         refresh(response.value("error").toString(QStringLiteral("画布响应无效，请重新同步")));
         return;
     }
     if (response.value("canvas").isNull()) {
+        emit importThumbsPrepared({});
         refresh(QStringLiteral("请先在比格熊打开画布，再点同步画布"));
         return;
     }
@@ -5641,9 +5672,14 @@ void Backend::readCanvasReply() {
         const auto canvas = response.value("canvas").toObject();
         if (approvedCanvas_.isEmpty()) checkFirstSync(canvas, false);
         else if (approvedCanvas_ == canvas.value("projectId").toString()) acceptCanvasSnapshot(canvas);
-        else refresh(QStringLiteral("画布已切换，请重新同步"));
+        else {
+            emit importThumbsPrepared({});
+            refresh(QStringLiteral("画布已切换，请重新同步"));
+        }
+    } else {
+        emit importThumbsPrepared({});
+        refresh(response.value("error").toString(QStringLiteral("无法读取画布素材")));
     }
-    else refresh(response.value("error").toString(QStringLiteral("无法读取画布素材")));
 }
 
 static bool validCanvasDocument(const QJsonObject& snapshot, bool live) {
@@ -5657,6 +5693,7 @@ static bool validCanvasDocument(const QJsonObject& snapshot, bool live) {
 void Backend::acceptCanvasSnapshot(const QJsonObject& snapshot) {
     const auto id = snapshot.value("projectId").toString();
     if (!isCanvasProjectId(id) || !validCanvasDocument(snapshot,true)) {
+        emit importThumbsPrepared({});
         refresh(QStringLiteral("画布素材清单无效"));
         return;
     }
@@ -5665,6 +5702,7 @@ void Backend::acceptCanvasSnapshot(const QJsonObject& snapshot) {
         if (pendingSwitch_.purpose != SwitchPurpose::None) {
             refresh(QStringLiteral("请先完成当前的工程切换或保存确认"));
             pendingCanvas_ = {};
+            emit importThumbsPrepared({});
             return;
         }
         pendingSwitch_.purpose = SwitchPurpose::Sync;
@@ -5681,9 +5719,11 @@ void Backend::switchToPendingCanvas() {
     if (pendingCanvas_.isEmpty()) return;
     const auto snapshot = std::exchange(pendingCanvas_, {});
     const auto id = snapshot.value("projectId").toString();
-    const auto name = snapshot.value("name").toString(QStringLiteral("画布"));
+    const auto name = canvasProjectName(snapshot,QStringLiteral("画布 · ") + id.left(8));
     const bool same = session_ && id == liveCanvasId_;
-    const auto target = canvasScratch_.filePath(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const auto target = manduo::library::projectPath(id);
+    const bool preserveEdits = same && canvasDirty();
+    emit importFlowStarted(QStringLiteral("正在同步画布 · %1 个版本").arg(snapshot["versions"].toArray().size()));
     const auto jobSerial = ++syncJobSerial_;
     syncJobExpected_ = jobSerial;
     canvasJob_ = true;
@@ -5703,19 +5743,18 @@ void Backend::switchToPendingCanvas() {
         int mediaCopyFiles{0};
         int sourceHashes{0};
         int cacheHashes{0};
-        std::shared_ptr<manduo::canvas_sync::MediaLinks> links;
+        std::shared_ptr<QLockFile> lease;
+        QStringList ids;
         qint64 mediaCopyBytes{0};
         bool skipRebuild{false};
-        bool activatedNew{false};
     };
     auto* job = new QFutureWatcher<Result>(this);
     connect(job, &QFutureWatcher<Result>::finished, this, [this, job, same, id, name, jobSerial, legacy=snapshot.value("schemaVersion").toInt()==1] {
-        // Deferred deletion of the watcher can outlive canvasScratch_ on exit.
-        // Transfer its session and links to the backend before that happens.
         const auto result = job->future().takeResult();
         job->deleteLater();
         showSyncProgress({});
         if (jobSerial != syncJobExpected_) {
+            emit importThumbsPrepared({});
             canvasJob_ = false;
             emit canvasWorkflowChanged();
             return;
@@ -5724,11 +5763,12 @@ void Backend::switchToPendingCanvas() {
         emit canvasWorkflowChanged();
         if (!result.error.isEmpty()) {
             refresh(result.error);
+            emit importThumbsPrepared({});
             return;
         }
         syncSourceHashes_ += result.sourceHashes;
         syncCacheHashes_ += result.cacheHashes;
-        if (result.links) canvasLinks_.push_back(result.links);
+
         syncMediaCopyFiles_ += result.mediaCopyFiles;
         syncMediaCopyBytes_ += result.mediaCopyBytes;
         if (result.branch == Result::Branch::Hot) {
@@ -5739,8 +5779,8 @@ void Backend::switchToPendingCanvas() {
             ++syncFullSyncs_;
             ++syncImportCalls_;
         }
-        if (!same || result.activatedNew) {
-            activateProject(result.session);
+        if (!same) {
+            activateProject(result.session,result.lease);
             savedCanvasRevision_ = revision();
             savedCanvasMediaEdits_ = canvasMediaEdits_;
         }
@@ -5760,6 +5800,7 @@ void Backend::switchToPendingCanvas() {
         if (selectPreview) selectAsset(result.firstPlayable);
         const auto status = result.summary.isEmpty() ? result.status : result.status + " · " + result.summary;
         refresh(legacy ? status + QStringLiteral(" · 当前比格熊版本仅支持同步视频") : status);
+        prepareImportThumbs(result.ids);
     });
     struct Progress {
         std::mutex lock;
@@ -5777,15 +5818,18 @@ void Backend::switchToPendingCanvas() {
         if (!message.isEmpty()) showSyncProgress(message);
     });
     timer->start(120);
-    showSyncProgress(QStringLiteral("正在打开画布…"));
+    showSyncProgress((snapshot["episodeContext"].isObject() ? QStringLiteral("正在读取剧集内容 · %1 个版本")
+        : QStringLiteral("正在读取画布信息 · %1 个版本")).arg(snapshot["versions"].toArray().size()));
     const QString applied = appliedContentFingerprint_;
-    job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, graph=appliedGraphFingerprint_, same, progress]() -> Result {
+    const QString appliedGraph = appliedGraphFingerprint_;
+    job->setFuture(QtConcurrent::run([snapshot, id, name, target, current = same ? session_ : CanvasSession{}, applied, appliedGraph, same, preserveEdits, progress]() -> Result {
         manduo::canvas_sync::ProgressScope scope([progress](const QString& message) {
             std::lock_guard guard(progress->lock);
             progress->message = message;
         });
         try {
             Result result;
+            if (!same) result.lease=manduo::library::acquire(id);
             const auto signature = manduo::canvas_sync::buildSnapshotSignature(snapshot, true);
             result.sourceHashes = signature.sourceHashes;
             result.fingerprint = signature.contentFingerprint;
@@ -5816,73 +5860,42 @@ void Backend::switchToPendingCanvas() {
                 result.count = snapshot.value(QStringLiteral("versions")).toArray().size();
             };
 
-            if (same && current && sessionMediaMatchesFingerprint(current, snapshot, applied, signature)) {
-                result.session = current;
-                result.branch = Result::Branch::Hot;
-                result.skipRebuild = true;
-                fillAvailability(current);
-                result.status = QStringLiteral("内容未变，已复用缓存 · %1 个文件").arg(result.count);
-                return result;
+            auto next=current;
+            auto& registry=manduo::application::SessionRegistry::instance();
+            const auto working=manduo::pathFromUtf8(target.toStdString());
+            if (!next && QFileInfo(target+"/project.manduo").isFile()) {
+                next=registry.openExisting(working);
+                if (next->projectId()!=id.toStdString()) throw std::runtime_error("画布标识与项目不符");
             }
-
-            QString baseKind = QStringLiteral("empty");
-            QString baseGeneration;
-            const auto directory = canvasSaveDirectory(id);
-            QString savedDirectory;
-            {
-                QLockFile lock(QDir(directory).filePath(QStringLiteral("project.lock")));
-                if (QDir(directory).exists() && !lock.tryLock(10000))
-                    throw std::runtime_error("工程正在保存，请重试");
-                const auto generation = readCanvasGeneration(directory);
-                savedDirectory = generation.isEmpty() ? QDir(canvasProjectsPath()).filePath(id)
-                                                      : QDir(directory).filePath(generation);
-                if (!generation.isEmpty()) {
-                    baseKind = QStringLiteral("saved");
-                    baseGeneration = generation;
-                } else if (QFileInfo::exists(QDir(savedDirectory).filePath(QStringLiteral("project.manduo")))) {
-                    // Legacy projects/<id> — no immutable generation; cold cache only accelerates empty seeds.
-                    baseKind = QStringLiteral("legacy");
-                }
-            }
-
-            if (!same && baseKind != "legacy") {
-                const auto cache = manduo::canvas_sync::readValidatedCache(
-                    id, result.fingerprint, baseKind, baseGeneration, target, savedDirectory);
-                result.cacheHashes = cache.cacheHashes;
-                if (cache.ok) {
-                    result.links = cache.links;
-                    auto& registry = manduo::application::SessionRegistry::instance();
-                    auto next = registry.openExisting(manduo::pathFromUtf8(target.toStdString()));
-                    result.session = next;
-                    result.activatedNew = true;
-                    result.branch = Result::Branch::Cold;
-                    result.mediaCopyFiles = cache.copiedFiles;
-                    result.mediaCopyBytes = cache.copiedBytes;
-                    result.skipRebuild = false; // cold needs one engine init after activate
+            if (next) {
+                const auto manifest=manduo::canvas_sync::readManifest(id);
+                const auto fingerprint=same ? applied : manifest["fingerprint"].toString();
+                if (sessionMediaMatchesFingerprint(next,snapshot,fingerprint,signature)
+                    && manduo::canvas_sync::mediaMatches(manifest,signature,result.cacheHashes)) {
+                    result.session=next;
+                    result.branch=same?Result::Branch::Hot:Result::Branch::Cold;
+                    result.skipRebuild=true;
                     fillAvailability(next);
-                    result.status = QStringLiteral("已恢复画布素材 · 复用 %1 个文件").arg(result.count);
+                    result.status=QStringLiteral("内容未变，已复用缓存 · %1 个文件").arg(result.count);
                     return result;
                 }
-                qInfo() << "canvas-cache miss" << cache.reason;
-            }
-
-            auto next = current;
-            if (!next) {
-                const auto working = manduo::pathFromUtf8(target.toStdString());
-                auto& registry = manduo::application::SessionRegistry::instance();
-                if (baseKind == QStringLiteral("saved")
-                    || QFileInfo::exists(QDir(savedDirectory).filePath(QStringLiteral("project.manduo")))) {
-                    auto saved = registry.openExisting(manduo::pathFromUtf8(savedDirectory.toStdString()));
-                    saved->store().saveAs(working);
-                    next = registry.openExisting(working);
+            } else {
+                // Seed an existing user's last explicit save only on first adoption.
+                const auto directory=canvasSaveDirectory(id);
+                QLockFile lock(QDir(directory).filePath("project.lock"));
+                if (QDir(directory).exists() && !lock.tryLock(10000))
+                    throw std::runtime_error("工程正在保存，请重试");
+                const auto generation=readCanvasGeneration(directory);
+                const auto prior=generation.isEmpty()?QDir(canvasProjectsPath()).filePath(id)
+                                                     :QDir(directory).filePath(generation);
+                if (QFileInfo(prior+"/project.manduo").isFile()) {
+                    registry.openExisting(manduo::pathFromUtf8(prior.toStdString()))->store().saveAs(working);
+                    next=registry.openExisting(working);
                 } else {
-                    next = registry.create(working, id.toStdString(), name.toStdString(), {25, 1});
+                    next=registry.create(working,id.toStdString(),name.toStdString(),{25,1});
                 }
-                result.activatedNew = true;
             }
-
-            const bool mediaUnchangedHint = same && current && !graph.isEmpty() && graph == signature.graphFingerprint;
-            auto imported = importLiveCanvasCached(next, snapshot, mediaUnchangedHint, &signature);
+            auto imported=importLiveCanvasCached(next,snapshot,signature);
             if (!imported.error.isEmpty()) throw std::runtime_error(imported.error.toStdString());
             result.session = next;
             result.count = imported.count;
@@ -5901,29 +5914,18 @@ void Backend::switchToPendingCanvas() {
                 ? QStringLiteral("当前画布没有可用素材")
                 : QStringLiteral("已同步 %1 个版本，%2 条当前素材可用").arg(result.count).arg(result.availableCurrent);
 
+            const bool metadataOnly=same && !appliedGraph.isEmpty() && appliedGraph==signature.graphFingerprint
+                && !imported.stats.copiedFiles;
+            result.skipRebuild=!same || metadataOnly;
+            if (!preserveEdits) manduo::library::captureBaseline(target,next);
+            manduo::library::registerProject(id,name,QStringLiteral("比格熊画布"));
+            if (!metadataOnly) result.ids=canvasIds(imported.report);
             if (failures) {
                 result.status=QStringLiteral("已同步 %1 个版本，%2 项未更新，请检查来源素材").arg(result.count).arg(failures);
                 result.fingerprint.clear();
-                return result;
-            }
-            result.skipRebuild=same && current && graph==result.graphFingerprint &&
-                !imported.stats.copiedFiles && !imported.report.added && !imported.report.availabilityChanges;
-            // Publish clean seed from this candidate only when it was freshly created for this switch
-            // (no prior dirty timeline). For same-session updates, seed from an isolated copy of the
-            // authoritative save baseline + live import — skip if that would be too expensive; try
-            // publishing the just-imported project when it was a new scratch with no prior edits.
-            if (result.activatedNew && baseKind != "legacy") {
-                try {
-                    next->store().checkpoint();
-                    const auto publish = manduo::canvas_sync::publishCacheGeneration(
-                        id, result.fingerprint, baseKind, baseGeneration,
-                        QString::fromStdString(manduo::pathToUtf8(next->root())),
-                        manduo::canvas_sync::mediaManifestFromMap(imported.map, signature));
-                    if (!publish.ok) qWarning() << "canvas-cache publish" << publish.error;
-                    else result.links = publish.links;
-                } catch (const std::exception& error) {
-                    qWarning() << "canvas-cache publish" << error.what();
-                }
+                QFile::remove(target+"/cache/sync.json");
+            } else {
+                manduo::canvas_sync::publishManifest(signature,imported.map);
             }
             return result;
         } catch (const std::exception& error) {
@@ -5970,7 +5972,7 @@ void Backend::saveCanvas() {
             }
         }
     });
-    job->setFuture(QtConcurrent::run([id, target = session_, applied = appliedContentFingerprint_]() -> QString {
+    job->setFuture(QtConcurrent::run([id, target = session_]() -> QString {
         try {
             const auto directory = canvasSaveDirectory(id);
             if (!QDir().mkpath(directory)) throw std::runtime_error("无法创建保存目录");
@@ -5987,31 +5989,13 @@ void Backend::saveCanvas() {
                 saved.collectMedia();
                 saved.checkpoint();
             }
-            // Best-effort sync manifest bound to this save generation (optional accelerator).
-            try {
-                if (!applied.isEmpty()) {
-                    QJsonObject manifest;
-                    manifest.insert(QStringLiteral("formatVersion"), 1);
-                    manifest.insert(QStringLiteral("projectId"), id);
-                    manifest.insert(QStringLiteral("contentFingerprint"), applied);
-                    manifest.insert(QStringLiteral("baseKind"), QStringLiteral("saved"));
-                    manifest.insert(QStringLiteral("baseGeneration"), generation);
-                    manifest.insert("databaseSha256", manduo::canvas_sync::sha256HexFile(stage.filePath("project.manduo")));
-                    manifest.insert("mediaStamps", manduo::canvas_sync::savedMediaStamps(stage.path()));
-                    QSaveFile mf(QDir(stage.path()).filePath(QStringLiteral("canvas-sync-manifest.json")));
-                    if (mf.open(QIODevice::WriteOnly)) {
-                        const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
-                        if (mf.write(bytes) == bytes.size()) mf.commit();
-                    }
-                }
-            } catch (...) {
-            }
             if (!QDir().rename(stage.path(), QDir(directory).filePath(generation)))
                 throw std::runtime_error("无法发布保存副本");
             QSaveFile pointer(QDir(directory).filePath("current"));
             const auto bytes = generation.toLatin1();
             if (!pointer.open(QIODevice::WriteOnly) || pointer.write(bytes) != bytes.size() || !pointer.commit())
                 throw std::runtime_error("无法更新保存进度");
+            manduo::library::captureBaseline(QString::fromStdString(manduo::pathToUtf8(target->root())),target);
             if (!previous.isEmpty()) QDir(QDir(directory).filePath(previous)).removeRecursively();
             return {};
         } catch (const std::exception& error) {
@@ -6284,8 +6268,19 @@ void Backend::resolveCanvasChange(const QString& action) {
         if (pendingSwitch_.purpose == SwitchPurpose::Close) emit closeSaveStarted();
         saveCanvas();
     } else if (action == QLatin1String("discard")) {
+        if (canvasDirty()) {
+            try { manduo::library::discardChanges(session_); }
+            catch (const std::exception& e) {
+                refresh(QStringLiteral("无法恢复上次剪辑：%1").arg(QString::fromUtf8(e.what())));
+                pendingCanvas_={};
+                clearPendingSwitch();
+                emit importThumbsPrepared({});
+                return;
+            }
+        }
         finishCanvasChange();
     } else {
+        if (pendingSwitch_.purpose==SwitchPurpose::Sync) emit importThumbsPrepared({});
         pendingCanvas_ = {};
         clearPendingSwitch();
     }
@@ -6314,8 +6309,12 @@ bool Backend::openHostCanvas(const QString& path)
     const auto project = QDir(storage).filePath(id);
     const bool opened = QFileInfo::exists(QDir(project).filePath("project.manduo"))
         ? openProject(project)
-        : createProject(project, id, kind == "segment" ? QStringLiteral("片段画布") : QStringLiteral("自由画布"));
+        : createProject(project, id, canvasProjectName(snapshot,
+            kind == "segment" ? QStringLiteral("片段画布") : QStringLiteral("自由画布")));
     if (!opened) return false;
+    endThumbBatch();
+    appSettings().remove("hiddenSnapshots/"+id);
+    emit importFlowStarted(QStringLiteral("正在导入画布素材"));
     refresh(QStringLiteral("正在导入画布素材"));
     const auto mediaRoot = QDir(project).filePath("host-originals");
     auto* job = new QFutureWatcher<QJsonObject>(this);
@@ -6324,14 +6323,19 @@ bool Backend::openHostCanvas(const QString& path)
         job->deleteLater();
         try {
             const auto json = nlohmann::json::parse(QJsonDocument(document).toJson(QJsonDocument::Compact).constData());
-            const int count = target->store().importCanvas(json);
+            manduo::project::CanvasImportResult report;
+            const int count = target->store().importCanvas(json,false,nullptr,&report);
             if (session_ == target) {
                 rebuildEngine();
                 invalidateNames();
                 refresh(QStringLiteral("已导入 %1 个画布版本").arg(count));
+                prepareImportThumbs(canvasIds(report));
             }
         } catch (const std::exception& error) {
-            if (session_ == target) refresh(QString::fromUtf8(error.what()));
+            if (session_ == target) {
+                emit importThumbsPrepared({});
+                refresh(QString::fromUtf8(error.what()));
+            }
             else qWarning("Could not finish importing the previous canvas project");
         }
     });
@@ -6343,19 +6347,19 @@ bool Backend::openHostCanvas(const QString& path)
 
 bool Backend::importCanvasFile(const QString& path)
 {
-    if (!session_) {
-        refresh(QStringLiteral("请先打开或新建工程，再导入画布"));
-        return false;
-    }
+    if (!session_) return openCanvasFile(path);
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) {
         refresh("Cannot read " + path);
         return false;
     }
+    endThumbBatch();
+    emit importFlowStarted(QStringLiteral("正在导入画布素材"));
     try {
         const auto text = f.readAll().toStdString();
         const auto snap = nlohmann::json::parse(text);
-        const int n = session_->store().importCanvas(snap);
+        manduo::project::CanvasImportResult report;
+        const int n = session_->store().importCanvas(snap,false,nullptr,&report);
         if (n > 0) ++canvasMediaEdits_;
         QString label;
         if (snap.contains("name") && snap["name"].is_string()) label = QString::fromStdString(snap["name"].get<std::string>());
@@ -6371,8 +6375,10 @@ bool Backend::importCanvasFile(const QString& path)
         refresh(QStringLiteral("已导入 %1 个画布版本").arg(n));
         emit projectChanged();
         emit selectionChanged();
+        prepareImportThumbs(canvasIds(report));
         return n > 0;
     } catch (const std::exception& ex) {
+        emit importThumbsPrepared({});
         refresh(QString::fromUtf8(ex.what()));
         return false;
     }

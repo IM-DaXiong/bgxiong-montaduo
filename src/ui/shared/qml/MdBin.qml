@@ -7,6 +7,42 @@ import Manduo
 Rectangle {
     id: root
     required property int actionBarHeight
+    required property var presentation
+    readonly property var activeList: viewMode === "card" ? cardView : listView
+    NumberAnimation {
+        id: followScroll
+        target: root.activeList
+        property: "contentY"
+        duration: 100
+        easing.type: Easing.OutCubic
+    }
+    function followImport(item) {
+        const target = Math.floor(item.binIndex / 60)
+        const moved = target !== page
+        if (moved) refreshHits(target)
+        const position = hits.findIndex(h => h.assetVersionId === item.id)
+        if (position < 0) return
+        const view = activeList
+        followScroll.stop()
+        view.forceLayout()
+        const oldY = view.contentY
+        view.positionViewAtIndex(position, ListView.Contain)
+        const newY = view.contentY
+        if (!moved && Math.abs(newY-oldY) > 1 && Math.abs(newY-oldY) < view.height) {
+            followScroll.from = oldY
+            followScroll.to = newY
+            followScroll.start()
+        }
+    }
+    function targetRect(item, layer) {
+        const view = activeList
+        const index = hits.findIndex(h => h.assetVersionId === item.id)
+        const cell = index < 0 ? null : view.itemAtIndex(index)
+        if (!cell || cell.y + cell.height < view.contentY || cell.y > view.contentY + view.height)
+            return Qt.rect(0, 0, 0, 0)
+        const target = cell.picture
+        return target.mapToItem(layer, 0, 0, target.width, target.height)
+    }
     readonly property bool draggingAsset: ghost.shown
     objectName: "mediaBin"
     color: backend.displaySkin.bgRaised
@@ -25,9 +61,14 @@ Rectangle {
     property bool hasNext: false
     property var selected: []
     property var filters: ({})
+    readonly property bool showBatch: presentation.inPool
+    onShowBatchChanged: {
+        if (!showBatch && (scope !== "current" || mediaFilter || query.text || Object.keys(filters).length))
+            refreshHits()
+    }
     function refreshHits(target = 0) {
-        let opts = Object.assign({}, filters, {kind: mediaFilter})
-        let rows = JSON.parse(backend.binJson(scope, query.text, 61, target*60, JSON.stringify(opts)))
+        const opts = showBatch ? {} : Object.assign({}, filters, {kind: mediaFilter})
+        const rows = JSON.parse(backend.binJson(showBatch ? "current" : scope, showBatch ? "" : query.text, 61, target*60, JSON.stringify(opts)))
         if (!rows.length && target > 0) { refreshHits(target-1); return }
         page = target
         hasNext = rows.length > 60
@@ -295,7 +336,7 @@ Rectangle {
             Text { visible: root.page>0 || root.hasNext; text: (root.page+1).toString(); color: backend.displaySkin.textMuted }
             MdButton { text: "›"; visible: root.hasNext; implicitWidth: 22; onClicked: root.refreshHits(root.page+1) }
             Item { Layout.fillWidth: true }
-            Text { text: root.hits.length + " 项"; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
+            Text { text: (root.presentation && root.presentation.inPool ? root.presentation.completed : root.hits.length) + " 项"; color: backend.displaySkin.textMuted; font.pixelSize: 12 }
             MdButton {
                 id: listViewBtn
                 objectName: "binViewList"
@@ -335,6 +376,9 @@ Rectangle {
             spacing: 2
             delegate: Rectangle {
                 id: row
+                readonly property alias picture: thumb
+                opacity: root.presentation && root.presentation.waiting("pool", assetId) ? 0 : 1
+                enabled: opacity > 0
                 required property var modelData
                 required property int index
                 objectName: "binAsset"
@@ -373,7 +417,6 @@ Rectangle {
                                     backend.requestThumb(requested,false)
                                     backend.requestBinInfo(requested,false)
                                 }
-                                row.probedDetails=""
                                 requested=wanted
                                 if (requested) {
                                     backend.requestThumb(requested,true)
@@ -381,7 +424,9 @@ Rectangle {
                                 }
                             }
                             Component.onCompleted:updateDemand()
-                            onWantedChanged:updateDemand()
+                            onKeyChanged: row.probedDetails = ""
+                            Timer { id: listDemand; interval: 0; onTriggered: thumb.updateDemand() }
+                            onWantedChanged: listDemand.restart()
                             Component.onDestruction:if (backend && requested) {
                                 backend.requestThumb(requested,false)
                                 backend.requestBinInfo(requested,false)
@@ -483,6 +528,9 @@ Rectangle {
             model: root.hits
             delegate: Rectangle {
                 id: card
+                readonly property alias picture: thumb
+                opacity: root.presentation && root.presentation.waiting("pool", assetId) ? 0 : 1
+                enabled: opacity > 0
                 required property var modelData
                 required property int index
                 objectName: "binAsset"
@@ -518,7 +566,8 @@ Rectangle {
                                 if (requested) backend.requestThumb(requested,true)
                             }
                             Component.onCompleted:updateDemand()
-                            onWantedChanged:updateDemand()
+                            Timer { id: cardDemand; interval: 0; onTriggered: thumb.updateDemand() }
+                            onWantedChanged: cardDemand.restart()
                             Component.onDestruction:if (backend && requested) backend.requestThumb(requested,false)
                             Connections {
                                 target: backend
@@ -554,6 +603,7 @@ Rectangle {
             anchors.rightMargin: 13
             spacing: 8
             Item { Layout.fillWidth: true }
+            MdButton { objectName: "importDirectory"; text: "目录"; visible: root.width >= 286; pixelSize: 12; implicitHeight: 22; enabled: !backend.importing && !backend.canvasBusy; onClicked: backend.importDirectoryPrompt() }
             MdButton { objectName: "mdButton"; actionId: "media.import"; text: backend.importing ? "取消导入" : "导入"; pixelSize: 12; implicitHeight: 22; onClicked: backend.importing ? backend.cancelImport() : backend.invokeAction("media.import") }
             MdButton { objectName: "mdButton"; actionId: "media.syncCanvas"; text: "同步画布"; pixelSize: 12; implicitHeight: 22; enabled: backend.canvasLinked && !backend.canvasBusy; onClicked: backend.syncCanvas() }
             MdButton { objectName: "arrangeByShotBtn"; actionId: "edit.arrangeByShot"; text: "按分镜铺轨"; pixelSize: 12; implicitHeight: 22; onClicked: backend.arrangeByShot() }

@@ -25,6 +25,7 @@
 #include "application/ClipProcess.h"
 #include "application/MusicBudget.h"
 #ifdef MANDUO_CAPTIONS
+#include "WorkspaceClient.h"
 #include <QGuiApplication>
 #include <cstdlib>
 #endif
@@ -270,8 +271,7 @@ std::string nowIsoUtc() {
 }
 
 #ifdef MANDUO_CAPTIONS
-void ensureGuiForCaptions(const manduo::Sequence& seq) {
-    if (seq.captions.empty()) return;
+void ensureGui() {
     if (QCoreApplication::instance()) return;
 #ifdef _WIN32
     if (!std::getenv("QT_QPA_PLATFORM")) _putenv_s("QT_QPA_PLATFORM", "offscreen");
@@ -283,6 +283,9 @@ void ensureGuiForCaptions(const manduo::Sequence& seq) {
     static char* s_argv[] = {s_arg0, nullptr};
     static auto* s_gui = new QGuiApplication(s_argc, s_argv);
     (void)s_gui;
+}
+void ensureGuiForCaptions(const manduo::Sequence& seq) {
+    if (!seq.captions.empty()) ensureGui();
 }
 #else
 inline void ensureGuiForCaptions(const manduo::Sequence&) {}
@@ -394,6 +397,12 @@ Json handle(const Json& request, ServerState& state) {
         Json tools = Json::array();
         auto add = [&](const char* n, const char* d, const Json& schema, bool ro) { tools.push_back(toolDef(n, d, schema, ro)); };
         add(statusTool, "Read service identity, connection scope and optional BGXiong dynamic template workflow (via Creator).", emptyObjectSchema(), true);
+#ifdef MANDUO_CAPTIONS
+        add("manduo_list_workspaces","List running Manduo editors for the local user. Select the intended workspaceId before directory import.",emptyObjectSchema(),true);
+        add("manduo_import_directory","Import a local media folder recursively as a new managed project version in the named open editor. On success this MCP session follows that project. Search its assets, then analyze, preview and commit.",
+            {{"type","object"},{"properties",{{"workspaceId",{{"type","string"}}},{"directory",{{"type","string"},{"description","Absolute local directory"}}}}},
+             {"required",Json::array({"workspaceId","directory"})},{"additionalProperties",false}},false);
+#endif
         add("manduo_create_project", "Create a project and attach this MCP session to it.",
             {{"type", "object"},
              {"properties", {{"path", {{"type", "string"}}},
@@ -1097,17 +1106,46 @@ Json handle(const Json& request, ServerState& state) {
         const auto arguments = params.value("arguments", Json::object());
         if (!arguments.is_object()) return failure(id, -32602, "Unknown tool or unsupported arguments");
         try {
+#ifdef MANDUO_CAPTIONS
+            manduo::workspace::Activity activity(state.session.get(),name,arguments,ensureGui);
+#endif
             if (name == statusTool) {
                 if (!arguments.empty()) return failure(id, -32602, "Unknown tool or unsupported arguments");
                 Json status = {{"serverId", serverId}, {"transport", "stdio"}, {"scope", "connection-discovery"},
                                {"projectTools", true}, {"guideUri", guideUri}, {"motionTemplates", motionCapabilities()}};
                 if (state.session) {
                     status["projectId"] = state.session->projectId();
-                    status["path"] = state.session->root().string();
+                    status["path"] = manduo::pathToUtf8(state.session->root());
                     status["revision"] = state.session->store().currentRevision();
                     if (state.session->boundRunId()) status["runId"] = *state.session->boundRunId();
                 }
                 result = okCall(status);
+#ifdef MANDUO_CAPTIONS
+            } else if (name == "manduo_list_workspaces") {
+                if (!arguments.empty()) return failure(id,-32602,"Expected empty arguments");
+                ensureGui();
+                result=okCall(manduo::workspace::list());
+            } else if (name == "manduo_import_directory") {
+                if (arguments.size()!=2 || !arguments.contains("workspaceId") || !arguments.at("workspaceId").is_string()
+                    || !arguments.contains("directory") || !arguments.at("directory").is_string())
+                    return failure(id,-32602,"Pass workspaceId and directory strings");
+                if (state.session && state.session->boundRunId()) {
+                    result=managedBlock(*state.session,"","",false);
+                } else {
+                    ensureGui();
+                    auto reply=manduo::workspace::call(QString::fromStdString(arguments.at("workspaceId").get<std::string>()),
+                                  {{"action","directory"},{"directory",arguments.at("directory")}},600000);
+                    if (reply.value("ok",false)) {
+                        auto next=SessionRegistry::instance().openExisting(manduo::pathFromUtf8(reply.at("path").get<std::string>()));
+                        if (next->projectId()!=reply.at("projectId").get<std::string>()) throw std::runtime_error("workspace project changed");
+                        state.clearProgramCache();
+                        state.session=std::move(next);
+                        state.session->clearRunBinding();
+                        reply["sequences"]=state.session->store().sequenceIds();
+                    }
+                    result=okCall(reply);
+                }
+#endif
             } else if (name == "manduo_create_project") {
                 manduo::Rational rate{25, 1};
                 if (arguments.contains("frameRate") && arguments["frameRate"].is_object()) {
@@ -1130,12 +1168,12 @@ Json handle(const Json& request, ServerState& state) {
                 const int height = arguments.value("height", 1080);
                 state.clearProgramCache();
                 state.session = SessionRegistry::instance().create(
-                    arguments.at("path").get<std::string>(), arguments.at("projectId").get<std::string>(),
+                    manduo::pathFromUtf8(arguments.at("path").get<std::string>()), arguments.at("projectId").get<std::string>(),
                     arguments.value("name", "Untitled"), rate, width, height);
                 state.session->clearRunBinding();
                 result = okCall({{"ok", true},
                                  {"projectId", state.session->projectId()},
-                                 {"path", state.session->root().string()},
+                                 {"path", manduo::pathToUtf8(state.session->root())},
                                  {"revision", state.session->store().currentRevision()},
                                  {"frameRate", {{"num", rate.num}, {"den", rate.den}}},
                                  {"width", width},
@@ -1143,26 +1181,26 @@ Json handle(const Json& request, ServerState& state) {
                                  {"sequences", state.session->store().sequenceIds()}});
             } else if (name == "manduo_open_project") {
                 state.clearProgramCache();
-                state.session = SessionRegistry::instance().openExisting(arguments.at("path").get<std::string>());
+                state.session = SessionRegistry::instance().openExisting(manduo::pathFromUtf8(arguments.at("path").get<std::string>()));
                 state.session->clearRunBinding();
                 bindIfRequested(*state.session, arguments);
                 result = okCall({{"ok", true},
                                  {"projectId", state.session->projectId()},
-                                 {"path", state.session->root().string()},
+                                 {"path", manduo::pathToUtf8(state.session->root())},
                                  {"revision", state.session->store().currentRevision()},
                                  {"runId", state.session->boundRunId() ? Json(*state.session->boundRunId()) : Json(nullptr)}});
             } else if (name == "manduo_project_status") {
                 auto& session = requireSession(state);
                 result = okCall({{"ok", true},
                                  {"projectId", session->projectId()},
-                                 {"path", session->root().string()},
+                                 {"path", manduo::pathToUtf8(session->root())},
                                  {"revision", session->store().currentRevision()},
                                  {"sequences", session->store().sequenceIds()},
                                  {"runId", session->boundRunId() ? Json(*session->boundRunId()) : Json(nullptr)}});
             } else if (name == "manduo_preview_edit") {
                 auto& session = requireSession(state);
                 auto& store = session->store();
-                const std::string instanceKey = store.root().string() + "|" + session->projectId();
+                const std::string instanceKey = manduo::pathToUtf8(store.root()) + "|" + session->projectId();
                 const bool hasBatch = arguments.contains("batch") && !arguments["batch"].is_null();
                 const bool hasPlanRef = arguments.contains("planRef") && !arguments["planRef"].is_null();
                 if (hasBatch == hasPlanRef) {
@@ -1223,7 +1261,7 @@ Json handle(const Json& request, ServerState& state) {
                 }
             } else if (name == "manduo_commit_edit") {
                 auto& session = requireSession(state);
-                const std::string instanceKey = session->store().root().string() + "|" + session->projectId();
+                const std::string instanceKey = manduo::pathToUtf8(session->store().root()) + "|" + session->projectId();
                 const bool hasBatch = arguments.contains("batch") && !arguments["batch"].is_null();
                 const bool hasPreviewRef = arguments.contains("previewRef") && !arguments["previewRef"].is_null();
                 if (hasBatch == hasPreviewRef) {
@@ -1413,8 +1451,9 @@ Json handle(const Json& request, ServerState& state) {
                 } else {
                     manduo::project::AssetVersionRecord rec;
                     rec.assetVersionId = arguments.at("assetVersionId").get<std::string>();
+                    rec.isCurrent = true;
                     rec.alias = arguments.at("alias").get<std::string>();
-                    rec.originalPath = std::filesystem::absolute(arguments.at("mediaPath").get<std::string>()).string();
+                    rec.originalPath = manduo::pathToUtf8(std::filesystem::absolute(manduo::pathFromUtf8(arguments.at("mediaPath").get<std::string>())));
                     rec.mediaObjectId = "media-" + rec.assetVersionId;
                     if (arguments.contains("keywords")) rec.keywords = arguments["keywords"].get<std::string>();
                     if (arguments.contains("intent")) rec.intent = arguments["intent"].get<std::string>();
@@ -1436,6 +1475,9 @@ Json handle(const Json& request, ServerState& state) {
                     }
 #endif
                     session->store().upsertAsset(rec);
+#ifdef MANDUO_CAPTIONS
+                    activity.imported(rec.assetVersionId);
+#endif
                     result = okCall({{"ok", true}, {"assetVersionId", rec.assetVersionId},
                                      {"online", std::filesystem::is_regular_file(std::filesystem::u8path(*rec.originalPath))}});
                 }
@@ -1476,6 +1518,7 @@ Json handle(const Json& request, ServerState& state) {
                             try {
                                 r.assetVersionId = item.at("assetVersionId").get<std::string>();
                                 r.rec.assetVersionId = r.assetVersionId;
+                                r.rec.isCurrent = true;
                                 r.rec.alias = item.at("alias").get<std::string>();
                                 const auto rawPath = std::filesystem::u8path(item.at("mediaPath").get<std::string>());
                                 const auto absPath = std::filesystem::absolute(rawPath);
@@ -1523,6 +1566,9 @@ Json handle(const Json& request, ServerState& state) {
                     }
                     if (!validRecords.empty()) {
                         session->store().upsertAssets(validRecords);
+#ifdef MANDUO_CAPTIONS
+                        for (const auto& rec : validRecords) activity.imported(rec.assetVersionId);
+#endif
                     }
                     Json outItems = Json::array();
                     size_t importedCount = 0, failedCount = 0;
@@ -1619,12 +1665,19 @@ Json handle(const Json& request, ServerState& state) {
                                                           {"message", "expected unique assets and regular files under project media/"}}));
                             } else {
                                 auto report = session->store().importCanvasReport(snapshot, false, &bindings, true);
+#ifdef MANDUO_CAPTIONS
+                                if (report.value("ok",false)) activity.canvas(snapshot);
+#endif
                                 report["boundProjectMedia"] = true;
                                 result = okCall(report);
                             }
                         }
                     } else {
-                        result = okCall(session->store().importCanvasReport(snapshot, refresh));
+                        auto report=session->store().importCanvasReport(snapshot, refresh);
+#ifdef MANDUO_CAPTIONS
+                        if (report.value("ok",false)) activity.canvas(snapshot);
+#endif
+                        result = okCall(report);
                     }
                 }
             } else if (name == "manduo_save_as") {
@@ -1758,6 +1811,9 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_shot_analysis_start") {
                 auto& store = requireSession(state)->store();
                 manduo::application::ShotAnalysisStartRequest sreq;
+#ifdef MANDUO_CAPTIONS
+                sreq.onProgress=[&activity](size_t done){activity.report({{"done",done}});};
+#endif
                 sreq.requestId = arguments.value("requestId", "");
                 if (arguments.contains("items") && arguments["items"].is_array()) {
                     for (const auto& it : arguments["items"]) {
@@ -2290,7 +2346,7 @@ Json handle(const Json& request, ServerState& state) {
                 auto planned = manduo::application::RoughCutPlanner::planDecisions(
                     arguments.at("decisionsDoc"), store.projectId(), seqId, expRev, reqId, trackId, seq.frameRate, forb, strict);
                 if (planned.value("ok", false)) {
-                    const std::string instanceKey = store.root().string() + "|" + sess->projectId();
+                    const std::string instanceKey = manduo::pathToUtf8(store.root()) + "|" + sess->projectId();
                     const std::string planRef = "pln_" + manduo::project::sha256Bytes(instanceKey + "|" + reqId + "|" + planned["batch"].dump()).substr(0, 16);
                     state.plans[planRef] = {instanceKey, seqId, expRev, planned["batch"]};
                     planned["planRef"] = planRef;
@@ -2311,7 +2367,7 @@ Json handle(const Json& request, ServerState& state) {
                 result = okCall(planned);
             } else if (name == "manduo_receipt_detail") {
                 auto sess = requireSession(state);
-                const std::string instanceKey = sess->store().root().string() + "|" + sess->projectId();
+                const std::string instanceKey = manduo::pathToUtf8(sess->store().root()) + "|" + sess->projectId();
                 const std::string ref = arguments.value("receiptRef", std::string{});
                 const std::string section = arguments.value("section", std::string{});
                 const size_t offset = static_cast<size_t>(std::max<int64_t>(0, arguments.value("offset", int64_t{0})));
@@ -2982,6 +3038,11 @@ Json handle(const Json& request, ServerState& state) {
 }
 
 int main() {
+#ifdef MANDUO_CAPTIONS
+    const auto testRoot=qEnvironmentVariable("MANDUO_TEST_ROOT");
+    if (QDir::isAbsolutePath(testRoot) && QFileInfo(testRoot).isDir())
+        QStandardPaths::setTestModeEnabled(true);
+#endif
     std::ios::sync_with_stdio(false);
     std::string line;
     ServerState state;

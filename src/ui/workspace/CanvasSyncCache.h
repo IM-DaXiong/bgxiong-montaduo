@@ -56,35 +56,6 @@ struct SnapshotSignature {
     int sourceHashes{0};
 };
 
-struct CacheGenerationMeta {
-    int formatVersion{1};
-    QString projectId;
-    QString contentFingerprint;
-    QString baseKind;
-    QString baseGeneration;
-    QString databaseSha256;
-    QJsonArray media;
-};
-
-struct MediaLinks {
-    QString generation;
-    QString scratch;
-    QJsonObject stamps;
-    ~MediaLinks();
-};
-
-struct CacheLookup {
-    bool ok{false};
-    QString reason;
-    QString generationId;
-    QString generationPath;
-    CacheGenerationMeta meta;
-    int copiedFiles{0};
-    qint64 copiedBytes{0};
-    int cacheHashes{0};
-    std::shared_ptr<MediaLinks> links;
-};
-
 struct RetainStats {
     qint64 copiedBytes{0};
     int copiedFiles{0};
@@ -99,51 +70,15 @@ struct RetainResult {
     QString error;
 };
 
-struct PublishResult {
-    bool ok{false};
-    QString generationId;
-    QString error;
-    bool skippedBusy{false};
-    std::shared_ptr<MediaLinks> links;
-};
-
-struct SyncCounters {
-    int requestCount{0};
-    int importCalls{0};
-    int upsertRows{0};
-    int mediaCopyFiles{0};
-    qint64 mediaCopyBytes{0};
-    int rebuildCalls{0};
-    int hotHits{0};
-    int coldHits{0};
-    int fullSyncs{0};
-    int cachePublishes{0};
-    int cachePublishSkipped{0};
-};
-
-QString cacheRootPath();
-QString scratchTemplate();
-QString projectCachePath(const QString& projectId);
 QString normalizeMediaPath(const QString& path);
-SourceIdentity sampleSourceIdentity(const QString& mediaPath, bool computeSha = true);
-SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool computeSourceSha = true);
-bool signatureUsesRawHostPaths(const SnapshotSignature& sig, const QString& scratchRoot);
-RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const QString& projectRoot,
-                                            const SnapshotSignature& signature);
-CacheLookup readValidatedCache(const QString& projectId, const QString& expectedFingerprint,
-                               const QString& expectedBaseKind, const QString& expectedBaseGeneration,
-                               const QString& scratchTarget, const QString& savedDirectory);
-QJsonObject savedMediaStamps(const QString& directory);
-PublishResult publishCacheGeneration(const QString& projectId,
-                                     const QString& contentFingerprint,
-                                     const QString& baseKind,
-                                     const QString& baseGeneration,
-                                     const QString& sourceProjectRoot,
-                                     const QJsonArray& mediaManifest);
-QJsonObject metaToJson(const CacheGenerationMeta& meta);
-std::optional<CacheGenerationMeta> metaFromJson(const QJsonObject& obj);
 QString sha256HexFile(const QString& path);
 QString sha256HexBytes(const QByteArray& bytes);
-QJsonArray mediaManifestFromMap(const LiveMediaMap& map, const SnapshotSignature& signature);
+SourceIdentity sampleSourceIdentity(const QString& mediaPath, bool computeSha = true);
+SnapshotSignature buildSnapshotSignature(const QJsonObject& snapshot, bool computeSourceSha = true);
+RetainResult retainLiveMediaContentAddressed(const QJsonObject& snapshot, const QString& projectRoot,
+                                            const SnapshotSignature& signature);
+QJsonObject readManifest(const QString& projectId);
+bool mediaMatches(const QJsonObject& manifest, const SnapshotSignature& signature, int& hashes);
+void publishManifest(const SnapshotSignature& signature, const LiveMediaMap& map);
 
 } // namespace manduo::canvas_sync

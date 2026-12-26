@@ -1,6 +1,7 @@
 #pragma once
 #include "project/ProjectStore.h"
 #include <nlohmann/json.hpp>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@ struct ShotAnalysisItemInput {
 struct ShotAnalysisStartRequest {
     std::string requestId;
     std::vector<ShotAnalysisItemInput> items;
+    std::function<void(size_t)> onProgress;
 };
 
 struct ShotAnalysisReadRequest {
