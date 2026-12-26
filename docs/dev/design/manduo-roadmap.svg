@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="814" viewBox="0 0 1320 814" role="img" aria-labelledby="title desc">
+<title id="title">漫朵剪辑台 · 从源素材到原片回批</title>
+<desc id="desc">路线图 R1，2026-12-26。上部是工程和命令流，中部是人工回退、机位切换及交接的静态示意，下部是失败处理。</desc>
+<style>text{font-family:"Microsoft YaHei",sans-serif;fill:#f0f0f2}.muted{fill:#b2b7bf}.accent{fill:#ff9858}.pass{fill:#79d9c7}.warn{fill:#ffa7a1}</style>
+<defs><marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#ff9858"/></marker></defs>
+<rect width="1320" height="814" fill="#17191c"/>
+<text x="38" y="49" class="" font-weight="700" font-size="27">漫朵剪辑台   /   从源素材到原片回批</text>
+<text x="962" y="47" class="muted" font-weight="400" font-size="15">方案示意     R1    ·    2026-12-26    ·    静态图</text>
+<text x="38" y="94" class="accent" font-weight="700" font-size="19">01    工程与命令</text>
+<text x="812" y="94" class="muted" font-weight="400" font-size="15">青色为已有能力，橙色为规划或在研。所有入口共用工程修订。</text>
+<rect x="38" y="118" width="224" height="155" rx="10" fill="#202124" stroke="#383b3e"/>
+<text x="54" y="150" class="" font-weight="700" font-size="17">双来源</text>
+<text x="54" y="187" class="pass" font-weight="400" font-size="15">画布桥 · 独立整集</text>
+<text x="54" y="217" class="accent" font-weight="400" font-size="15">本地目录与窗口会话</text>
+<text x="54" y="247" class="accent" font-weight="400" font-size="15">记录源时间码和 reel</text>
+<path d="M266 196L288 196" stroke="#ff9858" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="293" y="118" width="224" height="155" rx="10" fill="#202124" stroke="#383b3e"/>
+<text x="309" y="150" class="" font-weight="700" font-size="17">工作台 / CLI / MCP</text>
+<text x="309" y="187" class="pass" font-weight="400" font-size="15">编辑预演与运行授权</text>
+<text x="309" y="217" class="accent" font-weight="400" font-size="15">统一能力目录与分派</text>
+<text x="309" y="247" class="accent" font-weight="400" font-size="15">过期或越权即拒写</text>
+<path d="M521 196L543 196" stroke="#ff9858" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="548" y="118" width="224" height="155" rx="10" fill="#202124" stroke="#383b3e"/>
+<text x="564" y="150" class="" font-weight="700" font-size="17">工程 SQLite</text>
+<text x="564" y="187" class="pass" font-weight="400" font-size="15">EditBatch · 一次提交</text>
+<text x="564" y="217" class="accent" font-weight="400" font-size="15">操作前后值与归属</text>
+<text x="564" y="247" class="accent" font-weight="400" font-size="15">按当前修订补偿回退</text>
+<path d="M776 196L798 196" stroke="#ff9858" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="803" y="118" width="224" height="155" rx="10" fill="#202124" stroke="#383b3e"/>
+<text x="819" y="150" class="" font-weight="700" font-size="17">原片与代理</text>
+<text x="819" y="187" class="pass" font-weight="400" font-size="15">MLT · 原片源时间</text>
+<text x="819" y="217" class="accent" font-weight="400" font-size="15">代理映射与节目回看</text>
+<text x="819" y="247" class="accent" font-weight="400" font-size="15">冻结版本并校验原片</text>
+<path d="M1031 196L1053 196" stroke="#ff9858" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="1058" y="118" width="224" height="155" rx="10" fill="#202124" stroke="#383b3e"/>
+<text x="1074" y="150" class="" font-weight="700" font-size="17">目标软件实读</text>
+<text x="1074" y="187" class="accent" font-weight="400" font-size="15">达芬奇与 Premiere</text>
+<text x="1074" y="217" class="accent" font-weight="400" font-size="15">分目标验证格式</text>
+<text x="1074" y="247" class="accent" font-weight="400" font-size="15">重链、读帧、再编辑</text>
+<text x="39" y="308" class="muted" font-weight="400" font-size="16">P1   拖动只预览，松手提交一次。P2   先验两端回批小样。P3   保留各机位。P4   用目标软件读回结果。</text>
+<text x="38" y="361" class="accent" font-weight="700" font-size="19">02    工作台操作示意</text>
+<rect x="38" y="381" width="398" height="257" rx="10" fill="#202124" stroke="#383b3e"/>
+<text x="56" y="415" class="" font-weight="700" font-size="19">P2   修改记录</text>
+<text x="56" y="444" class="muted" font-weight="400" font-size="15">运行 07     /     工程修订 24</text>
+<rect x="461" y="381" width="398" height="257" rx="10" fill="#202124" stroke="#383b3e"/>
+<text x="479" y="415" class="" font-weight="700" font-size="19">P3   切换机位</text>
+<text x="479" y="444" class="muted" font-weight="400" font-size="15">00:05 – 00:09     /     选中第二段</text>
+<rect x="884" y="381" width="398" height="257" rx="10" fill="#202124" stroke="#383b3e"/>
+<text x="902" y="415" class="" font-weight="700" font-size="19">P4   交接预检</text>
+<text x="902" y="444" class="muted" font-weight="400" font-size="15">Premiere Pro     /     FCP 7 XML 小样</text>
+<text x="56" y="483" class="accent" font-weight="400" font-size="16">01   缩短镜头 03，避开晃动</text>
+<text x="56" y="516" class="" font-weight="400" font-size="16">02   加入现场声，保留笑声</text>
+<text x="56" y="549" class="pass" font-weight="400" font-size="16">人工   调低配乐音量</text>
+<text x="56" y="606" class="accent" font-weight="600" font-size="16">定位片段      预演回退 01      回退整次</text>
+<text x="479" y="482" class="muted" font-weight="400" font-size="15">V2</text>
+<rect x="514" y="464" width="105" height="24" rx="3" fill="#313438" stroke="#414347"/>
+<text x="550" y="481" class="muted" font-weight="400" font-size="14">备用</text>
+<rect x="622" y="464" width="105" height="24" rx="3" fill="#864b29" stroke="#ff9858"/>
+<text x="658" y="481" class="" font-weight="400" font-size="14">显示</text>
+<rect x="730" y="464" width="105" height="24" rx="3" fill="#313438" stroke="#414347"/>
+<text x="766" y="481" class="muted" font-weight="400" font-size="14">备用</text>
+<text x="479" y="513" class="muted" font-weight="400" font-size="15">V1</text>
+<rect x="514" y="495" width="105" height="24" rx="3" fill="#864b29" stroke="#ff9858"/>
+<text x="550" y="512" class="" font-weight="400" font-size="14">显示</text>
+<rect x="622" y="495" width="105" height="24" rx="3" fill="#313438" stroke="#414347"/>
+<text x="658" y="512" class="muted" font-weight="400" font-size="14">备用</text>
+<rect x="730" y="495" width="105" height="24" rx="3" fill="#864b29" stroke="#ff9858"/>
+<text x="766" y="512" class="" font-weight="400" font-size="14">显示</text>
+<text x="479" y="544" class="muted" font-weight="400" font-size="15">A1</text>
+<rect x="514" y="526" width="322" height="24" rx="3" fill="#235249" stroke="#367567"/>
+<text x="616" y="543" class="" font-weight="400" font-size="14">主音轨连续</text>
+<text x="479" y="606" class="accent" font-weight="600" font-size="16">对齐已核对      改用 V1      撤销</text>
+<text x="903" y="483" class="" font-weight="400" font-size="16">3 条轨道     8 个片段     1 处待处理</text>
+<text x="903" y="518" class="warn" font-weight="400" font-size="16">镜头 03   原片离线，仅有代理</text>
+<text x="903" y="550" class="muted" font-weight="400" font-size="16">重链后按内容摘要重新核验</text>
+<text x="903" y="606" class="accent" font-weight="600" font-size="16">定位原片      重新检查</text>
+<text x="1171" y="606" class="muted" font-weight="400" font-size="15">导出已阻止</text>
+<text x="38" y="686" class="accent" font-weight="700" font-size="19">03    失败与恢复</text>
+<text x="38" y="728" class="warn" font-weight="600" font-size="16">人工修改冲突</text>
+<text x="38" y="760" class="muted" font-weight="400" font-size="16">保留草稿，重读修订后重新预演</text>
+<text x="461" y="728" class="warn" font-weight="600" font-size="16">机位缺口或低置信度</text>
+<text x="461" y="760" class="muted" font-weight="400" font-size="16">标出区间，手调后再校验覆盖</text>
+<text x="884" y="728" class="warn" font-weight="600" font-size="16">取消或输出校验失败</text>
+<text x="884" y="760" class="muted" font-weight="400" font-size="16">保留原工程与旧成品，仅清本次临时物</text>
+</svg>
