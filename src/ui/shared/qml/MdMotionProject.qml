@@ -23,6 +23,8 @@ MdDialog {
     property int draftRevision: 0
     property int planRevision: 0
     property string activePlan: ""
+    property string targetBinding: ""
+    property bool sharedDraft: false
     property var previewParams: null
     property var ready: null
     property var media: []
@@ -79,6 +81,7 @@ MdDialog {
         resetPreview()
         media = []
         activePlan = ""
+        targetBinding = ""
         planRevision = 0
         plan.clear()
         selected = ""
@@ -92,7 +95,10 @@ MdDialog {
         resetPreview()
         activePlan = data.source.activePlanId || ""
         plan.text = activePlan
+        targetBinding = ""
         planRevision = 0
+        sharedDraft = data.project.hostKind !== "manduo"
+            || data.project.externalProjectUid !== caps.externalProjectUid || data.project.timelineUid !== caps.sequenceId
         draft = data.draft
         edited = false
         projectInput.text = data.project.motionProjectId
@@ -148,7 +154,11 @@ MdDialog {
             } else if (action === "motion.project.save" || action === "motion.packaging.plan.update") {
                 panel.getDraft()
             } else if (action === "motion.project.open" || action === "motion.project.get") {
-                if (r.data.status === "notFound") panel.notice = ["当前工程暂无草稿", "No draft for this project yet."]
+                if (r.data.status === "bound" && r.data.targetBindingId &&
+                    r.data.draftRevision === panel.draftRevision && r.data.planRevision === panel.planRevision) {
+                    panel.targetBinding = r.data.targetBindingId
+                    panel.notice = ["已绑定当前时间线", "Current timeline linked"]
+                } else if (r.data.status === "notFound") panel.notice = ["当前工程暂无草稿", "No draft for this project yet."]
                 else panel.readDraft(r.data)
             } else if (action === "local.media") {
                 panel.media = r.data.items.filter(x => x.readability === "ready" && !x.assetId.startsWith("motion-"))
@@ -263,13 +273,29 @@ MdDialog {
         }
         RowLayout {
             visible:!!panel.draft && !!panel.caps.actions?.includes("motion.packaging.plan.get")
-            Field { id:plan; placeholderText:panel.label("包装方案 ID", "Plan ID"); onTextEdited:{panel.planRevision=0; panel.resetPreview()} }
+            Field { id:plan; placeholderText:panel.label("包装方案 ID", "Plan ID"); onTextEdited:{panel.targetBinding=""; panel.planRevision=0; panel.resetPreview()} }
             MdButton { text:panel.label("读取方案", "Load plan"); enabled:!panel.busy && plan.text.trim().length>0; onClicked:panel.loadPlan() }
-            MdButton { objectName:"previewMotionPlan"; text:panel.label("预演", "Preview"); enabled:!panel.edited && panel.can("motion.packaging.preview") && panel.planRevision>0 && !poll.running
+        }
+        RowLayout {
+            visible:!!panel.draft && panel.planRevision>0
+            MdButton {
+                objectName:"bindMotionTarget"
+                visible:panel.sharedDraft
+                text:panel.targetBinding ? panel.label("已绑定", "Linked") : panel.label("绑定当前时间线", "Link timeline")
+                enabled:!panel.edited && !panel.targetBinding && panel.can("motion.project.open")
+                onClicked:{
+                    panel.resetPreview()
+                    panel.run("motion.project.open",{bindFrom:{motionProjectId:projectInput.text,sourceId:sourceInput.text,
+                        packagingPlanId:plan.text.trim(),draftRevision:panel.draftRevision,
+                        planRevision:panel.planRevision,confirmed:true}})
+                }
+            }
+            MdButton { objectName:"previewMotionPlan"; text:panel.label("预演", "Preview"); enabled:(!panel.sharedDraft || !!panel.targetBinding) && !panel.edited && panel.can("motion.packaging.preview") && panel.planRevision>0 && !poll.running
                 onClicked:{
                     panel.resetPreview()
                     panel.previewParams={motionProjectId:projectInput.text,sourceId:sourceInput.text,packagingPlanId:plan.text.trim(),
                         draftRevision:panel.draftRevision,planRevision:panel.planRevision}
+                    if (panel.targetBinding) panel.previewParams.targetBindingId=panel.targetBinding
                     panel.run("motion.packaging.preview",panel.previewParams)
                 }
             }

@@ -211,7 +211,7 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
     }
     if (action == "capabilities") {
         Json result{{"ok",true},{"projectId",store.projectId()},{"sequenceId",seqId},{"expectedRevision",revision},
-                    {"readOnly",readonly},{"hostConnected",!allowed.empty()},{"actions",allowed}};
+                    {"readOnly",readonly},{"externalProjectUid",externalProjectId(store)},{"hostConnected",!allowed.empty()},{"actions",allowed}};
         if (allowed.empty()) result["code"] = catalog.value("code","motion_no_permitted_tools");
         return result;
     }
@@ -276,6 +276,18 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
         params["target"]={{"width",seq.width},{"height",seq.height},{"timelineOriginFrame",0},{"durationFrames",end},
                           {"fps",{{"num",seq.frameRate.num},{"den",seq.frameRate.den}}},
                           {"snapshotRef",project::sha256Bytes(externalProjectId(store)+":"+seqId+":"+std::to_string(revision))}};
+        if (params.contains("targetBindingId")) {
+            params["target"]["externalProjectUid"]=externalProjectId(store);
+            params["target"]["timelineUid"]=seqId;
+        } else if (place) {
+            if (!allowed.contains("motion.project.get")) return failure("motion_tool_unavailable");
+            const auto current=creator({"call","motion.project.get","--file","-"},
+                Json{{"motionProjectId",params.at("motionProjectId")}}.dump());
+            if (!current.value("ok",false)) return current;
+            const auto& project=current.at("data").at("project");
+            if (project.at("hostKind")!="manduo" || project.at("externalProjectUid")!=externalProjectId(store)
+                || project.at("timelineUid")!=seqId) return failure("motion_target_required");
+        }
         if (place) {
             confirmed=params.at("confirmedBundleId").get<std::string>();
             if (confirmed.empty()) return failure("motion_confirmation_required");
