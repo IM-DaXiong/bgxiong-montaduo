@@ -14,7 +14,7 @@ VIAddVersionKey "LegalCopyright" "BGXiong"
 VIAddVersionKey "FileDescription" "Manduo Setup"
 VIAddVersionKey "FileVersion" "${PRODUCT_VERSION}"
 
-!define MUI_ICON "${__FILEDIR__}\..\..\src\ui\shared\manduo.ico"
+!define MUI_ICON "${__FILEDIR__}\..\..\assets\brand\manduo.ico"
 !define MUI_UNICON "${MUI_ICON}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES

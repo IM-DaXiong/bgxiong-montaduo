@@ -323,11 +323,18 @@ ApplicationWindow {
                     objectName: "headerBrand"
                     spacing: 6
                     height: parent.height
-                    Rectangle {
-                        width: 31; height: 29; radius: 6
+                    Item {
+                        width: 31; height: 29
                         anchors.verticalCenter: parent.verticalCenter
-                        color: backend.displaySkin.accentFill
-                        Text { anchors.centerIn: parent; text: "◩"; color: backend.displaySkin.accentText; font.pixelSize: 24 }
+                        Image {
+                            objectName: "manduoBrandIcon"
+                            anchors.centerIn: parent
+                            width: 28; height: 28
+                            fillMode: Image.PreserveAspectFit
+                            readonly property real pixels: 28 * Screen.devicePixelRatio
+                            source: "qrc:/manduo-" + (pixels <= 28 ? 28 : pixels <= 40 ? 40 :
+                                    pixels <= 48 ? 48 : pixels <= 64 ? 64 : 96) + ".png"
+                        }
                     }
                     Text {
                         anchors.verticalCenter: parent.verticalCenter

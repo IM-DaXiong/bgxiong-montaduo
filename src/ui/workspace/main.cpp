@@ -576,6 +576,16 @@ static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
     }
     const QString brandJoined = brandTexts.join(QLatin1Char('|'));
     std::cout << "headerBrand_text=" << brandJoined.toStdString() << "\n";
+    QVector<QQuickItem*> icons;
+    collectNamed(root, "manduoBrandIcon", icons);
+    if (brandJoined != QStringLiteral("Manduo") || icons.size() != 1
+        || icons.front()->property("status").toInt() != 1 || icons.front()->width() != 28
+        || icons.front()->height() != 28 || win->icon().isNull()) {
+        std::cout << "Manduo header or window icon mismatch\n";
+        ok = false;
+    } else {
+        std::cout << "Manduo icon ready " << icons.front()->property("source").toUrl().toString().toStdString() << "\n";
+    }
     if (brandJoined.contains(QStringLiteral("剪辑台"))) {
         std::cout << "header brand still shows 剪辑台\n";
         ok = false;

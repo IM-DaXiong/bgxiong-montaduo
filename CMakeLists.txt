@@ -198,9 +198,11 @@ if(MANDUO_HAVE_QT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/workspace/main.
   set_target_properties(manduo-app PROPERTIES WIN32_EXECUTABLE TRUE AUTOMOC ON)
   if(WIN32)
     target_sources(manduo-app PRIVATE src/ui/shared/manduo.rc)
-    target_include_directories(manduo-app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/shared")
+    target_include_directories(manduo-app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/assets/brand" "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/shared")
   endif()
-  qt_add_resources(manduo-app app_icon PREFIX "/" BASE "src/ui/shared" FILES "src/ui/shared/manduo.png")
+  qt_add_resources(manduo-app app_icon PREFIX "/" BASE "assets/brand"
+    FILES assets/brand/manduo.png assets/brand/manduo-28.png assets/brand/manduo-40.png
+          assets/brand/manduo-48.png assets/brand/manduo-64.png assets/brand/manduo-96.png)
   qt_add_qml_module(manduo-app
     URI Manduo
     VERSION 1.0
