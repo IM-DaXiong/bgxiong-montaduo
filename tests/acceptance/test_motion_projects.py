@@ -362,7 +362,7 @@ def on_host(runtime, work, mode, isolated_root):
         try:
             if real:
                 def stale(token,obj,suffix):
-                    args=dict(previewToken=token,objectIds=[obj],requestId="rejected-"+suffix+"-"+sha[:16])
+                    args=dict(previewToken=token,objectIds=[obj],requestId="rejected-"+suffix+"-"+token)
                     r=subprocess.run([env["BGXIONG_CREATOR_CLI"],"--data-root",isolated_root,
                         "--json","call","motion.storage.apply","--file","-"],input=json.dumps(args),
                         capture_output=True,encoding="utf-8",timeout=60,env=env)
@@ -392,9 +392,13 @@ def on_host(runtime, work, mode, isolated_root):
                 else:
                     raise AssertionError("Awaiting approval of preview")
             result=creator("motion.storage.apply",dict(previewToken=plan["previewToken"],
-                           objectIds=[candidate["objectId"]],requestId="manduo-cache-"+sha[:16]))
+                           objectIds=[candidate["objectId"]],requestId="manduo-cache-"+plan["previewToken"]))
             run_id=result["cleanupRunId"]
             assert not sample.exists() and result["quarantinedCount"]==1
+            assert result["quarantinedBytes"]==candidate["sizeBytes"] and result["skippedCount"]==0
+            if real:
+                other_sha=digest(work/"sample.mp4")
+                assert digest(motion/"preview-cache"/f"preview-{other_sha}.mp4")==other_sha
             print("quarantined",run_id,result["quarantinedBytes"],flush=True)
             if os.environ.get("MANDUO_WAIT_FOR_RESOLVE")=="1":
                 (work/(prefix+"quarantine-window.txt")).write_text(run_id,encoding="utf-8")
@@ -427,7 +431,7 @@ def on_host(runtime, work, mode, isolated_root):
         finally:
             try:
                 if run_id:
-                    undo=creator("motion.storage.undo",dict(cleanupRunId=run_id,requestId="undo-manduo-cache-"+sha[:16]))
+                    undo=creator("motion.storage.undo",dict(cleanupRunId=run_id,requestId="undo-"+run_id))
                     assert digest(sample)==sha and undo["restoredCount"]==1,undo
                     print("restored",sha)
             finally:
