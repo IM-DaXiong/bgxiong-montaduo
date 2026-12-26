@@ -5,6 +5,7 @@ import Manduo
 
 Rectangle {
     id: root
+    signal reviewRequested()
     property bool active: backend.agentRunActive
     property string statusText: backend.agentRunStatus
     property string stepText: backend.agentRunStep
@@ -44,6 +45,7 @@ Rectangle {
             checked: followLive
             onToggled: backend.setAgentFollowLive(checked)
         }
+        MdButton { text: "修改记录"; onClicked: root.reviewRequested() }
         MdButton {
             text: "终止本次剪辑"
             enabled: root.active

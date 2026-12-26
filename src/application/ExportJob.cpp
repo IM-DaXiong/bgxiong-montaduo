@@ -42,10 +42,10 @@ void removeTempQuiet(const std::filesystem::path& p) {
 FrozenExportSnapshot freezeExportSnapshot(project::ProjectStore& store,
                                           const ExportJobRequest& req) {
     FrozenExportSnapshot snap;
-    snap.jobId = req.jobId.empty()
-        ? "exp-" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::system_clock::now().time_since_epoch()).count())
-        : req.jobId;
+    unsigned char salt[16];
+    sqlite3_randomness(sizeof(salt),salt);
+    const auto unique=project::sha256Bytes(std::string(reinterpret_cast<const char*>(salt),sizeof(salt))).substr(0,24);
+    snap.jobId=req.jobId.empty()?"exp-"+unique:req.jobId;
     snap.sequence = store.loadSequence(req.sequenceId);
     if (!req.captions) snap.sequence.captions.clear();
     snap.revision = snap.sequence.revision;
@@ -74,7 +74,10 @@ FrozenExportSnapshot freezeExportSnapshot(project::ProjectStore& store,
             const auto sz = std::filesystem::file_size(p, ec);
             const auto mt = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
             snap.frozenFileStats[a.assetVersionId] = {sz, static_cast<int64_t>(mt)};
-            snap.frozenHashes[a.assetVersionId] = project::sha256File(p);
+            // Use the import identity as the expected value. Full verification runs
+            // on the cancellable worker instead of blocking the stdio reader.
+            snap.frozenHashes[a.assetVersionId] = a.sha256 && a.sha256->size()==64
+                ? *a.sha256 : project::sha256File(p);
         }
     }
     const int64_t total = sequenceEndFrame(snap.sequence);
@@ -82,7 +85,7 @@ FrozenExportSnapshot freezeExportSnapshot(project::ProjectStore& store,
     snap.endFrame = (req.rangeEnd > snap.startFrame) ? std::min(total, req.rangeEnd) : total;
     snap.finalPath = req.outputPath;
     auto tempName = snap.finalPath.filename().wstring() + L".part-" +
-                    pathFromUtf8(snap.jobId).wstring() + L".mp4";
+                    pathFromUtf8(unique).wstring() + L".mp4";
     snap.tempPath = snap.finalPath.parent_path() / tempName;
     return snap;
 }
@@ -137,30 +140,14 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
         return fail("cancelled", "export cancelled before render", "cancelled");
     }
 
-    // Verify source files match what was frozen at enqueue time (detect same-path source swap).
-    // When no beforeRenderHook ran (synchronous same-thread execution), skip redundant full SHA-256
-    // if file size and mtime are unchanged; always verify full SHA-256 if stats changed or a hook ran.
-    for (const auto& [id, expectedHash] : snap.frozenHashes) {
-        auto it = snap.mediaInputs.find(id);
-        if (it == snap.mediaInputs.end() || !std::filesystem::exists(it->second.path, ec)) {
-            return fail("media_offline", "source media missing before render: " + id);
-        }
-        bool needHash = static_cast<bool>(req.beforeRenderHook);
-        if (!needHash) {
-            std::error_code stEc;
-            const auto sz = std::filesystem::file_size(it->second.path, stEc);
-            const auto mt = std::filesystem::last_write_time(it->second.path, stEc).time_since_epoch().count();
-            auto sit = snap.frozenFileStats.find(id);
-            if (stEc || sit == snap.frozenFileStats.end() || sit->second.first != sz || sit->second.second != static_cast<int64_t>(mt)) {
-                needHash = true;
-            }
-        }
-        if (needHash) {
-            const auto liveHash = project::sha256File(it->second.path);
-            if (liveHash != expectedHash) {
-                return fail("media_changed", "source media changed after export was queued: " + id);
-            }
-        }
+    for (const auto& [id,input] : snap.mediaInputs) {
+        auto expected=snap.frozenHashes.find(id);
+        if(expected==snap.frozenHashes.end() || expected->second.empty() ||
+           !std::filesystem::is_regular_file(input.path,ec))
+            return fail("media_offline","source media unavailable: "+id);
+        const auto actual=project::sha256File(input.path,cancelFlag);
+        if(cancelFlag && cancelFlag->load()) return fail("cancelled","source check cancelled","cancelled");
+        if(actual!=expected->second) return fail("media_changed","original media changed: "+id);
     }
 
     if (!snap.tempPath.parent_path().empty()) {
@@ -232,6 +219,12 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
     }
 
     if (req.beforePromoteHook) req.beforePromoteHook();
+    for(const auto& [id,stat] : snap.frozenFileStats) {
+        const auto& path=snap.mediaInputs.at(id).path;
+        if(std::filesystem::file_size(path,ec)!=stat.first || ec ||
+           std::filesystem::last_write_time(path,ec).time_since_epoch().count()!=stat.second || ec)
+            return fail("media_changed","original media changed during render: "+id);
+    }
     if (cancelFlag && cancelFlag->load()) {
         return fail("cancelled", "export cancelled before promotion", "cancelled");
     }
@@ -247,9 +240,8 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
     std::filesystem::path backup;
     bool hasBackup = false;
     if (req.overwrite && std::filesystem::exists(snap.finalPath, ec)) {
-        backup = snap.finalPath;
-        backup += L"." + std::filesystem::path(req.jobId).wstring() + L".old-bak";
-        std::filesystem::remove(backup, ec);
+        backup = snap.tempPath;
+        backup += L".old-bak";
         std::filesystem::rename(snap.finalPath, backup, ec);
         if (ec) return fail("promote_failed", "cannot stage existing target backup: " + ec.message());
         hasBackup = true;
@@ -274,9 +266,8 @@ ExportJobOutcome runFrozenExportJob(const FrozenExportSnapshot& snap,
     if (!finalExists || finalEc || finalBytes != out.tempCheck.fileSize || finalHash != out.tempCheck.sha256) {
         if (hasBackup) {
             std::error_code rb;
-            std::filesystem::path quarantine = snap.finalPath;
-            quarantine += L"." + std::filesystem::path(req.jobId).wstring() + L".failed";
-            std::filesystem::remove(quarantine, rb);
+            auto quarantine = snap.tempPath;
+            quarantine += L".failed";
             std::filesystem::rename(snap.finalPath, quarantine, rb);
             std::filesystem::rename(backup, snap.finalPath, rb);
         }

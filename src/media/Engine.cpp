@@ -61,6 +61,7 @@ extern "C" {
 
 #ifdef MANDUO_STILL_IMAGE
 #include <QImageReader>
+#include "ProxyFrame.h"
 #include <QGuiApplication>
 #include <QFontDatabase>
 #include <QFontMetricsF>
@@ -294,25 +295,55 @@ QImage loadStill(const std::filesystem::path& path) {
     return reader.read();
 }
 
-mlt_producer stillProducer(mlt_profile profile,const std::filesystem::path& path) {
-    const auto image=loadStill(path);
-    if (image.isNull()) return nullptr;
-    auto* frame=new QImage(profile->width,profile->height,QImage::Format_RGBA8888);
-    if (frame->isNull()) {delete frame;return nullptr;}
-    frame->fill(Qt::transparent);
-    {
-        QPainter painter(frame);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        QRect rect(QPoint(),image.size().scaled(frame->size(),Qt::KeepAspectRatio));
-        rect.moveCenter(frame->rect().center());
-        painter.drawImage(rect,image);
+QImage fitImage(const QImage& image,const QSize& size) {
+    if (image.isNull()) return {};
+    QImage frame(size,QImage::Format_RGBA8888);
+    if (frame.isNull()) return {};
+    frame.fill(Qt::transparent);
+    QPainter painter(&frame);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    QRect rect(QPoint(),image.size().scaled(frame.size(),Qt::KeepAspectRatio));
+    rect.moveCenter(frame.rect().center());
+    painter.drawImage(rect,image);
+    painter.end();
+    return frame;
+}
+
+struct PictureSource {
+    QImage still;
+    QSize size;
+    Rational tick;
+    std::optional<ProgramProxy> proxy;
+};
+
+mlt_producer pictureProducer(mlt_profile profile,const std::filesystem::path& path,
+                             const std::optional<ProgramProxy>& proxy) {
+    auto source=std::make_unique<PictureSource>();
+    source->size={profile->width,profile->height};
+    source->tick={profile->frame_rate_den,profile->frame_rate_num};
+    source->proxy=proxy;
+    if (!proxy) {
+        source->still=fitImage(loadStill(path),source->size);
+        if (source->still.isNull()) return nullptr;
     }
     auto* producer=mlt_producer_new(profile);
-    if (!producer) {delete frame;return nullptr;}
-    mlt_properties_set_data(MLT_PRODUCER_PROPERTIES(producer),"md_frame",frame,0,
-        [](void* ptr){delete static_cast<QImage*>(ptr);},nullptr);
+    if (!producer) return nullptr;
+    mlt_properties_set_data(MLT_PRODUCER_PROPERTIES(producer),"md_frame",source.release(),0,
+        [](void* ptr){delete static_cast<PictureSource*>(ptr);},nullptr);
     producer->get_frame=[](mlt_producer self,mlt_frame_ptr out,int)->int {
-        auto* img=static_cast<const QImage*>(mlt_properties_get_data(MLT_PRODUCER_PROPERTIES(self),"md_frame",nullptr));
+        const auto* state=static_cast<const PictureSource*>(mlt_properties_get_data(MLT_PRODUCER_PROPERTIES(self),"md_frame",nullptr));
+        const QImage* img=&state->still;
+        QImage decoded;
+        if (const auto& proxy=state->proxy) {
+            const auto position=mlt_producer_frame(self);
+            const auto slot=std::clamp<int64_t>(ticksToProjectFrame(position,state->tick,proxy->rate),0,proxy->count-1);
+            decoded=fitImage(proxyFrame(QString::fromStdString(pathToUtf8(proxy->file)),int(slot)),state->size);
+            if (decoded.isNull()) return 1;
+            if (qEnvironmentVariableIsSet("MANDUO_TRACE_PROXY"))
+                std::fprintf(stderr,"[program-proxy] %.12s frame=%lld slot=%lld\n",proxy->sourceHash.c_str(),
+                             static_cast<long long>(position),static_cast<long long>(slot));
+            img=&decoded;
+        }
         auto f=mlt_frame_init(MLT_PRODUCER_SERVICE(self));
         if (!f) return 1;
         const int bytes=static_cast<int>(img->sizeInBytes());
@@ -1358,9 +1389,10 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             const auto resource = posixPath(it->second.path);
             if (!hwAccel_.empty()) applyHwAccelEnvironment();
             // Normalize source dimensions, pixel formats and audio to the graph profile.
+            const bool useProxy=track.kind==TrackKind::Video && it->second.proxy.has_value();
             mlt_producer prod =
 #ifdef MANDUO_STILL_IMAGE
-                it->second.kind=="image" ? stillProducer(profile,it->second.path) :
+                (it->second.kind=="image" || useProxy) ? pictureProducer(profile,it->second.path,it->second.proxy) :
 #endif
                 mlt_factory_producer(profile, "loader-nogl", resource.c_str());
             if (prod && !hwAccel_.empty()) {
@@ -1394,13 +1426,13 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 continue;
             }
             if (hasSpeed) {
-                const bool hasAud = it->second.hasAudio && !(track.kind == TrackKind::Video && (clip.linkGroupId || clip.pictureOnly));
+                const bool hasAud = !useProxy && it->second.hasAudio && !(track.kind == TrackKind::Video && (clip.linkGroupId || clip.pictureOnly));
                 const bool hasVid = (track.kind == TrackKind::Video);
                 mlt_producer videoInner = hasVid ? prod : nullptr;
                 mlt_producer audioInner = hasAud ? prod : nullptr;
                 mlt_profile videoProfile = nullptr;
                 double videoFps = sequence.frameRate.toDouble();
-                if (hasVid) {
+                if (hasVid && !useProxy) {
                     const auto srcInfo = probeLocal(it->second.path, sequence.frameRate);
                     if (srcInfo.video && srcInfo.fps.num > 0 && srcInfo.fps.den > 0 &&
                         srcInfo.fps.num * int64_t(profile->frame_rate_den) != int64_t(profile->frame_rate_num) * srcInfo.fps.den) {
@@ -1447,7 +1479,7 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
                 mlt_playlist_blank(list, static_cast<mlt_position>(clip.timeline.begin - position - 1));
             const auto in = static_cast<mlt_position>(start);
             const auto out = static_cast<mlt_position>(end - 1);
-            if (still) {
+            if (still || (useProxy && !hasSpeed)) {
                 mlt_properties_set_position(properties,"length",out+1);
                 mlt_properties_set(properties,"eof","pause");
                 mlt_producer_set_in_and_out(prod,0,out);

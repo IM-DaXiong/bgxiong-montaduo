@@ -453,15 +453,26 @@ def main():
         if args.v5_cli and args.v5_cli.exists():
             v5_dir = base / "v5-proj"
             run_cli(args.v5_cli, "create", v5_dir, "v5-id", "v5-name")
+            # Only the isolated, closed test database crosses the product rename.
+            current_file = v5_dir / "project.manduo"
+            old_file = current_file if current_file.is_file() else v5_dir / "project.montaduo"
+            assert old_file.is_file() and not old_file.with_name(old_file.name + "-wal").exists()
+            if old_file != current_file:
+                old_file.rename(current_file)
             with closing(sqlite3.connect(v5_dir / "project.manduo")) as db:
                 old_v = db.execute("select schema_version from project").fetchone()[0]
-                assert old_v < 6, f"Expected <6 from v5-cli, got {old_v}"
+                assert old_v == 5, f"Expected v5 from v5-cli, got {old_v}"
             run_cli(cli, "open", v5_dir)
             with closing(sqlite3.connect(v5_dir / "project.manduo")) as db:
                 v_proj = db.execute("select schema_version from project").fetchone()[0]
                 v_tab = db.execute("select version from schema_version").fetchone()[0]
                 assert v_proj == 6 and v_tab == 6, (v_proj, v_tab)
-            run_cli(args.v5_cli, "open", v5_dir, expect_ok=False)
+            if old_file != current_file:
+                assert not current_file.with_name(current_file.name + "-wal").exists()
+                current_file.rename(old_file)
+            rejection = subprocess.run([args.v5_cli, "open", v5_dir], env=make_env(args.v5_cli),
+                                       capture_output=True, timeout=60)
+            assert rejection.returncode and b"unsupported schema_version 6" in rejection.stdout + rejection.stderr
             print(f"PASS v{old_v} -> v6 migration & old CLI rejection")
 
     if args.out:

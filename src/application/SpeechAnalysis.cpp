@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cwchar>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -152,7 +153,27 @@ struct RpcResult {
     bool serviceTerminated{false};
     std::string code;
     std::string message;
+    std::string modelId;
 };
+
+// Each child gets isolated roots. Concurrent jobs never mutate process-wide state.
+std::vector<wchar_t> asrEnvironment(const std::filesystem::path& input,const std::filesystem::path& output) {
+    auto* inherited=GetEnvironmentStringsW();
+    if (!inherited) return {};
+    std::vector<std::wstring> items;
+    for (const wchar_t* entry=inherited;*entry;entry+=std::wcslen(entry)+1) {
+        if (_wcsnicmp(entry,L"ANY2TEXT_INPUT_ROOT=",20)!=0 &&
+            _wcsnicmp(entry,L"ANY2TEXT_OUTPUT_ROOT=",21)!=0) items.emplace_back(entry);
+    }
+    FreeEnvironmentStringsW(inherited);
+    items.push_back(L"ANY2TEXT_INPUT_ROOT="+input.wstring());
+    items.push_back(L"ANY2TEXT_OUTPUT_ROOT="+output.wstring());
+    std::sort(items.begin(),items.end(),[](const auto& a,const auto& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
+    std::vector<wchar_t> block;
+    for (const auto& entry:items) block.insert(block.end(),entry.c_str(),entry.c_str()+entry.size()+1);
+    block.push_back(0);
+    return block;
+}
 
 RpcResult runAny2TextRpc(const std::string& command,
                          const std::vector<std::string>& args,
@@ -160,19 +181,21 @@ RpcResult runAny2TextRpc(const std::string& command,
                          const std::filesystem::path& inDir,
                          const std::filesystem::path& outDir,
                          const std::string& language,
+                         const std::string& modelId,
                          const std::atomic_bool* cancel) {
+    auto environment=asrEnvironment(inDir,outDir);
+    if (environment.empty()) return {false,false,false,"asr_environment_error","无法准备转写进程环境"};
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE childStdinR = nullptr, childStdinW = nullptr;
     HANDLE childStdoutR = nullptr, childStdoutW = nullptr;
     if (!CreatePipe(&childStdinR, &childStdinW, &sa, 0) ||
         !CreatePipe(&childStdoutR, &childStdoutW, &sa, 0)) {
+        if (childStdinR) CloseHandle(childStdinR);
+        if (childStdinW) CloseHandle(childStdinW);
         return {false, false, false, "pipe_error", "cannot create stdio pipes"};
     }
     SetHandleInformation(childStdinW, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(childStdoutR, HANDLE_FLAG_INHERIT, 0);
-
-    SetEnvironmentVariableW(L"ANY2TEXT_INPUT_ROOT", inDir.wstring().c_str());
-    SetEnvironmentVariableW(L"ANY2TEXT_OUTPUT_ROOT", outDir.wstring().c_str());
 
     std::wstring cmd = quoteWinArg(utf8ToWide(command));
     for (const auto& a : args) {
@@ -187,8 +210,9 @@ RpcResult runAny2TextRpc(const std::string& command,
     si.hStdOutput = childStdoutW;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION pi{};
-    const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                                        nullptr, stageDir.wstring().c_str(), &si, &pi);
+    const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                                        environment.data(), stageDir.wstring().c_str(), &si, &pi);
     CloseHandle(childStdinR);
     CloseHandle(childStdoutW);
     if (!started) {
@@ -226,7 +250,7 @@ RpcResult runAny2TextRpc(const std::string& command,
                 std::string one = readBuf.substr(0, nl);
                 readBuf.erase(0, nl + 1);
                 auto j = nlohmann::json::parse(one, nullptr, false);
-                if (!j.is_discarded() && j.value("id", -1) == id) return j.value("result", nlohmann::json::object());
+                if (j.is_object() && j.contains("id") && j["id"]==id && j["result"].is_object()) return j["result"];
                 continue;
             }
             DWORD avail = 0;
@@ -258,17 +282,30 @@ RpcResult runAny2TextRpc(const std::string& command,
 
     auto callTool = [&](const std::string& tool, const nlohmann::json& a) -> nlohmann::json {
         auto rep = rpc("tools/call", {{"name", "any2text_" + tool}, {"arguments", a}});
-        if (rep.value("isError", true) || !rep.contains("content") || !rep["content"].is_array() || rep["content"].empty())
-            return {};
-        return nlohmann::json::parse(rep["content"][0].value("text", ""), nullptr, false);
+        if (!rep.is_object() || !rep["content"].is_array() || rep["content"].empty() ||
+            !rep["content"][0].is_object() || !rep["content"][0]["text"].is_string()) return nlohmann::json::object();
+        const auto text=rep["content"][0]["text"].get<std::string>();
+        if (rep["isError"]!=false) return {{"error",text}};
+        auto parsed=nlohmann::json::parse(text,nullptr,false);
+        return parsed.is_object()?parsed:nlohmann::json::object();
+    };
+    auto detail=[](const nlohmann::json& result,const std::string& fallback) {
+        return result.contains("error") && result["error"].is_string() && result["error"]!="" ?
+            result["error"].get<std::string>():fallback;
     };
 
-    auto startRes = callTool("start", {{"inputDir", "."}, {"outputDir", "."}, {"language", language}});
-    const std::string batchId = startRes.value("batchId", "");
-    if (batchId.empty() || startRes.value("total", 0) != 1) {
+    nlohmann::json params={{"inputDir","."},{"outputDir","."},{"language",language}};
+    if (!modelId.empty()) params["modelId"]=modelId;
+    auto startRes=callTool("start",params);
+    if (!startRes["batchId"].is_string() || startRes["batchId"]=="" || startRes["total"]!=1 ||
+        !startRes["running"].is_boolean()) {
         bool term = shutdown(true);
-        return {false, false, term, "asr_start_failed", "ASR service did not accept audio batch"};
+        return {false, false, term, "asr_start_failed", detail(startRes,"请启动比格熊并检查已安装的本地转写模型")};
     }
+    const std::string batchId=startRes["batchId"];
+    const auto activeModel=startRes["modelId"].is_string()?startRes["modelId"].get<std::string>():std::string{};
+    if (!modelId.empty() && modelId!=activeModel)
+        return {false,false,shutdown(true),"asr_model_mismatch","转写服务返回了其他模型，请核对所选模型。",activeModel};
 
     auto res = startRes;
     auto pollStart = std::chrono::steady_clock::now();
@@ -285,17 +322,29 @@ RpcResult runAny2TextRpc(const std::string& command,
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         res = callTool("status", {{"batchId", batchId}});
-        if (res.value("batchId", "") != batchId) {
+        if (res["batchId"]!=batchId || !res["running"].is_boolean() ||
+            (res.contains("modelId") && res["modelId"]!=activeModel)) {
             bool term = shutdown(true);
-            return {false, false, term, "asr_disconnected", "ASR status polling lost connection"};
+            return {false, false, term, "asr_disconnected", detail(res,"转写连接中断，请检查比格熊后重试。"),activeModel};
         }
     }
     bool term = shutdown(true);
     const auto srt = outDir / "clip.wav.srt";
-    if (!std::filesystem::is_regular_file(srt)) {
-        return {false, false, term, "asr_no_output", "ASR service did not produce clip.wav.srt"};
+    const auto& files=res["files"];
+    if (!files.is_array() || files.size()!=1 || !files[0].is_object() || !files[0].contains("status"))
+        return {false,false,term,"asr_protocol_error","转写服务未返回单个音频文件的处理结果。",activeModel};
+    const auto& item=files[0];
+    if (item["status"]!="saved") {
+        const auto reason=detail(item,"转写未成功，请检查原声区间及模型。");
+        return {false,false,term,reason=="未识别到语音"?"empty_transcript":"asr_file_failed",reason,activeModel};
     }
-    return {true, false, term, "ok", "ok"};
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(srt,ec) || std::filesystem::is_symlink(srt,ec) || ec)
+        return {false,false,term,"asr_no_output","服务报告已保存，但未找到本次转写的字幕文件。",activeModel};
+    if (item.contains("output") && (!item["output"].is_string() ||
+        !std::filesystem::equivalent(srt,pathFromUtf8(item["output"].get<std::string>()),ec)))
+        return {false,false,term,"asr_output_mismatch","转写字幕与本次任务不匹配。",activeModel};
+    return {true, false, term, "ok", "ok",activeModel};
 }
 #endif
 
@@ -314,9 +363,11 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     }
     std::string resolvedCommand = opts.asrCommand;
     if (resolvedCommand.empty()) {
-        if (const char* envCmd = std::getenv("MANDUO_ANY2TEXT"); envCmd && *envCmd) {
-            resolvedCommand = envCmd;
-        }
+#ifdef _WIN32
+        if (const auto* envCmd = _wgetenv(L"MANDUO_ANY2TEXT"); envCmd && *envCmd) resolvedCommand=pathToUtf8(envCmd);
+#else
+        if (const char* envCmd = std::getenv("MANDUO_ANY2TEXT"); envCmd && *envCmd) resolvedCommand=envCmd;
+#endif
     }
     if (resolvedCommand.empty()) {
         return {{"ok", false}, {"code", "asr_service_unavailable"},
@@ -324,7 +375,7 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     }
     std::vector<std::string> resolvedArgs = opts.asrArgs;
     {
-        std::string fname = std::filesystem::path(pathFromUtf8(resolvedCommand)).filename().string();
+        std::string fname = pathToUtf8(pathFromUtf8(resolvedCommand).filename());
         std::transform(fname.begin(), fname.end(), fname.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (fname == "bgxiong-any2text.exe" || fname == "bgxiong-any2text" || fname == "any2text.exe") {
@@ -362,7 +413,7 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
     }
     ffArgs.push_back("-map");
     ffArgs.push_back("0:a:" + std::to_string(std::max(0, opts.audioStreamIndex)));
-    ffArgs.insert(ffArgs.end(), {"-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", pathToUtf8(wavPath)});
+    ffArgs.insert(ffArgs.end(), {"-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", pathToUtf8(wavPath)});
 
 #ifdef _WIN32
     const int ffRc = runProcessSync(ffArgs, stageDir, 120000, externalCancel);
@@ -372,11 +423,12 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
                 {"message", "failed to extract selected audio stream 0:a:" + std::to_string(opts.audioStreamIndex)}};
     }
 
-    const auto rpcRes = runAny2TextRpc(resolvedCommand, resolvedArgs, stageDir, inDir, outDir, opts.language, externalCancel);
+    const auto rpcRes = runAny2TextRpc(resolvedCommand, resolvedArgs, stageDir, inDir, outDir, opts.language, opts.modelId, externalCancel);
     if (!rpcRes.ok) {
         return {{"ok", false},
                 {"code", rpcRes.code},
                 {"message", rpcRes.message},
+                {"modelId",rpcRes.modelId},
                 {"waitStopped", rpcRes.waitStopped},
                 {"serviceTerminated", rpcRes.serviceTerminated},
                 {"tempCleaned", true}};
@@ -399,6 +451,12 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
                 {"tempCleaned", true}};
     }
 
+    for (const auto& seg:segments) {
+        if (seg.at("beginSec").get<double>() < s0 ||
+            (opts.durationSec>0 && seg.at("endSec").get<double>() > s0+opts.durationSec+.001))
+            return {{"ok",false},{"code","asr_range_error"},{"message","字幕时间超出所选音频区间，未写入分析。"},
+                    {"modelId",rpcRes.modelId},{"tempCleaned",true}};
+    }
     std::string fullText;
     for (const auto& seg : segments) {
         if (!fullText.empty()) fullText += " ";
@@ -411,7 +469,8 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
 
     const std::string keyInput = opts.assetVersionId + "|" + std::to_string(opts.audioStreamIndex) + "|" +
                                  std::to_string(static_cast<int64_t>(s0 * 1000)) + "|" +
-                                 std::to_string(static_cast<int64_t>(opts.durationSec * 1000)) + "|" + opts.language;
+                                 std::to_string(static_cast<int64_t>(opts.durationSec * 1000)) + "|" + opts.language +
+                                 (opts.modelId.empty()?std::string{}:"|"+opts.modelId);
     const std::string analysisId = "speech-" + project::sha256Bytes(keyInput).substr(0, 16);
 
     nlohmann::json payload = {
@@ -419,6 +478,7 @@ nlohmann::json runSpeechAnalysis(project::ProjectStore& store,
         {"assetVersionId", opts.assetVersionId},
         {"audioStreamIndex", opts.audioStreamIndex},
         {"language", opts.language},
+        {"modelId",rpcRes.modelId},
         {"startSec", s0},
         {"durationSec", opts.durationSec},
         {"transcript", fullText},

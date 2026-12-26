@@ -290,7 +290,7 @@ Item {
                     objectName: "monitorTransport"
                     anchors.centerIn: parent
                     height: 28
-                    spacing: Math.max(0,Math.min(5,Math.floor((deckInfo.width-(deckInfo.compact?0:164)-(root.program?284:256))/(root.program?9:8))))
+                    spacing: Math.max(0,Math.min(5,Math.floor((deckInfo.width-(deckInfo.compact?0:164)-256)/8)))
                     MdTransportButton {
                         kind: "first"; tooltipText: "首帧"
                         visible: deckInfo.width>=256
@@ -332,11 +332,6 @@ Item {
                         onClicked: { root.cycle=(root.cycle+1)%(root.marked?3:2); root.applyOptions() }
                     }
                     MdTransportButton {
-                        visible: root.program && deckInfo.width>=284
-                        kind: "audition"; actionId: "preview.audition"
-                        onClicked: { root.activated(); backend.invokeAction(actionId) }
-                    }
-                    MdTransportButton {
                         objectName: "monitorMore"
                         kind: "more"; tooltipText: "更多播放选项"
                         onClicked: deckMenu.popup()
@@ -349,7 +344,13 @@ Item {
                             MenuItem { text: "到入点"; enabled:root.marked; onTriggered: root.jump(root.rangeBegin) }
                             MenuItem { text: "到出点"; enabled:root.marked; onTriggered: root.jump(root.rangeEnd-1) }
                             MenuItem { text: "清除标记"; enabled:root.marked; onTriggered: root.program ? backend.clearProgramMarks() : backend.clearMarks() }
-                            MenuItem { text: "试听"; visible:root.program && deckInfo.width<284; onTriggered: {root.activated();backend.invokeAction("preview.audition")} }
+                            MenuItem {
+                                objectName: "auditionAction"
+                                readonly property string actionId: "preview.audition"
+                                text: "试听当前片段"
+                                visible: root.program
+                                onTriggered: { root.activated(); backend.invokeAction(actionId) }
+                            }
                             MenuItem { text: "音频输出"; onTriggered: volumePopup.open() }
                         }
                     }

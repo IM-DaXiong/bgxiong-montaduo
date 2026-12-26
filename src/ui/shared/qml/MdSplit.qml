@@ -14,14 +14,18 @@ Item {
     property int minSecond: 80
     property bool vertical: false
     property bool emphasized: false
+    property bool showFirst: true
+    property bool showSecond: true
+    readonly property bool divided: showFirst && showSecond
     property color handleColor: backend.displaySkin.bgDeep
     signal resizeFinished()
     readonly property real extent: vertical ? height : width
     readonly property real firstExtent: {
+        if (!divided) return showFirst ? extent : 0
         const usable = Math.max(0, extent - 6)
         if (usable < minFirst + minSecond)
-            return usable * minFirst / Math.max(1, minFirst + minSecond)
-        return Math.max(minFirst, Math.min(usable - minSecond, extent * ratio - 3))
+            return Math.round(usable * minFirst / Math.max(1, minFirst + minSecond))
+        return Math.max(minFirst, Math.min(usable - minSecond, Math.round(extent * ratio - 3)))
     }
 
     function reset() { ratio = defaultRatio }
@@ -37,6 +41,7 @@ Item {
 
     Item {
         id: firstSlot
+        visible: root.showFirst
         x: 0
         y: 0
         width: root.vertical ? root.width : root.firstExtent
@@ -48,8 +53,9 @@ Item {
         color: root.handleColor
         x: root.vertical ? 0 : firstSlot.width
         y: root.vertical ? firstSlot.height : 0
-        width: root.vertical ? root.width : 6
-        height: root.vertical ? 6 : root.height
+        visible: root.divided
+        width: root.vertical ? root.width : root.divided ? 6 : 0
+        height: root.vertical ? (root.divided ? 6 : 0) : root.height
         activeFocusOnTab: true
         Keys.onLeftPressed: function() { if (!root.vertical) { root.nudge(-1); root.resizeFinished() } }
         Keys.onRightPressed: function() { if (!root.vertical) { root.nudge(1); root.resizeFinished() } }
@@ -88,6 +94,7 @@ Item {
     }
     Item {
         id: secondSlot
+        visible: root.showSecond
         x: root.vertical ? 0 : firstSlot.width + handle.width
         y: root.vertical ? firstSlot.height + handle.height : 0
         width: root.vertical ? root.width : Math.max(0, root.width - firstSlot.width - handle.width)

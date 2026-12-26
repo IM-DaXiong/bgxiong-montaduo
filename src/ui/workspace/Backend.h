@@ -214,7 +214,12 @@ public:
     Q_INVOKABLE bool rippleDeleteSelected();
     Q_INVOKABLE bool trimInToPlayhead();
     Q_INVOKABLE bool trimOutToPlayhead();
-    Q_INVOKABLE bool trimSelected(int newBegin, int newEnd);
+    Q_INVOKABLE bool beginTimelineGesture();
+    Q_INVOKABLE void endTimelineGesture() { timelineLease_.reset(); }
+    Q_INVOKABLE QVariantMap finishTimelineGesture(const QVariantMap& draft, int expected, bool preview);
+    Q_INVOKABLE QVariantMap trimBounds(const QString& clipId) const;
+    Q_INVOKABLE bool trimSelected(int newBegin, int newEnd, const QString& clipId = {},
+                                  int expectedRevision = -1, const QString& ownerPath = {});
     Q_INVOKABLE bool slipSelected(int deltaFrames);
     Q_INVOKABLE bool slideSelected(int deltaFrames);
     bool precisionEdit(const QString& mode,int delta,bool preview=false);
@@ -369,8 +374,15 @@ public:
     Q_INVOKABLE QString planRulePackSwitchJson(const QString& activeJson, const QString& incomingJson, bool compileOk);
     bool grabEvidence(int frame, const QString& programPpm, const QString& sourcePpm);
 
+    Q_INVOKABLE bool startMulticam(const QString& request) { return runWorkspaceTool("multicam",request); }
+    Q_INVOKABLE void cancelMulticam() { cancelWorkspaceTool("multicam"); }
+    Q_INVOKABLE bool runWorkspaceTool(const QString& tool,const QString& request);
+    Q_INVOKABLE void cancelWorkspaceTool(const QString& tool);
+    Q_INVOKABLE QString exchangeDirectory();
     Q_INVOKABLE void requestMotion(int token,const QString& request);
 signals:
+    void multicamFinished(const QString& resultJson);
+    void workspaceToolFinished(const QString& tool,const QString& resultJson);
     void motionFinished(int token,const QString& response);
     void stripReady(const QString& id);
     void binInfoReady(const QString& id, const QString& info);
@@ -465,6 +477,9 @@ private:
     manduo::SourceTime sourceFromFrames(int64_t frames, const manduo::Rational& rate) const;
     bool placeFromMarks(bool overwrite,bool push=false,bool preview=false);
     bool extractTimeline(bool gap,bool preview=false);
+    manduo::project::DbPtr timelineLease_;
+    struct GestureCheck { int expected; bool preview; };
+    const GestureCheck* gestureCheck_ = nullptr;
     std::vector<manduo::Command> rangeOps_;
     std::weak_ptr<manduo::application::Session> rangeSession_;
     std::string rangeSequence_;
@@ -503,6 +518,7 @@ private:
     QSettings appSettings() const;
     void finishCanvasChange();
     bool canvasDirty() const;
+    QHash<QString,std::shared_ptr<std::atomic_bool>> toolTokens_;
     std::shared_ptr<manduo::application::Session> session_;
     AgentRunMonitor agentMonitor_;
     std::shared_ptr<std::atomic_bool> recognition_;
@@ -614,6 +630,9 @@ private:
     void clearProxySelection();
     std::shared_ptr<std::atomic<int>> proxyTask_;
     QString proxyFile_,proxyKey_,proxyCache_;
+#ifdef MANDUO_HAS_MEDIA
+    std::unordered_map<manduo::Id,manduo::media::ProgramProxy> programProxies_;
+#endif
     int sourceLength_ = 0, programLength_ = 0;
     manduo::Rational sourceRate_{24,1};
     double clockFps_ = 24.;

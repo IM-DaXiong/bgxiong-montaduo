@@ -133,6 +133,7 @@ struct SourceClock {
         const auto info = probeLocal(file, projectRate);
         clock.fps = (info.fps.num > 0 && info.fps.den > 0) ? info.fps.reduced() : Rational{24, 1};
         clock.timeBase = (info.timeBase.num > 0 && info.timeBase.den > 0) ? info.timeBase.reduced() : Rational{1, 24};
+        clock.streamIndex = info.streamIndex;
         clock.streamStartPts = info.start;
         clock.durationPts = info.duration;
         clock.width = info.width;

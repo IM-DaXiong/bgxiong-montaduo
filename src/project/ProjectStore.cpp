@@ -1,3 +1,4 @@
+#include "application/EditRevert.h"
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -17,6 +18,7 @@
 #endif
 
 #include "ProjectStore.h"
+#include "SourceIdentity.h"
 #include "domain/SpeedMap.h"
 #include "application/RoughCutRun.h"
 #include "Schema.h"
@@ -855,7 +857,8 @@ void ProjectStore::saveRateCopy(const std::filesystem::path& destination,Rationa
 
 PreviewResult ProjectStore::preview(const EditBatch& batch) const { return preview(batch,nullptr); }
 
-PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion* sound) const {
+PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion* sound,
+                                    nlohmann::json* detail) const {
     PreviewResult result;
     std::lock_guard lock(*mutex_);
     const auto seq = readSequence(db_.get(),batch.sequenceId);
@@ -871,7 +874,7 @@ PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion
         result.error->actual = seq.revision;
         return result;
     }
-    const auto applied = applyBatch(seq, batch.operations);
+    const auto applied = application::applyForStore(db_.get(),seq,batch,detail);
     if (!applied.ok) {
         result.error = applied.error;
         return result;
@@ -879,6 +882,28 @@ PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion
     if ((result.error=validateEdits(seq,applied.sequence,sound))) return result;
     result.ok = true;
     result.changes = applied.changes;
+    return result;
+}
+
+// Keep the mouse gesture out of the project database transaction. The sidecar
+// holds only a SQLite RESERVED lock. A crash releases it without a stale timer.
+DbPtr ProjectStore::tryTimelineLease() const {
+    sqlite3* raw = nullptr;
+    const auto path = pathToUtf8(root_ / ".timeline-gesture");
+    const int opened = sqlite3_open_v2(path.c_str(), &raw,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW, nullptr);
+    DbPtr lease(raw);
+    check(opened, raw, "open timeline lease");
+    const int rc = sqlite3_exec(raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+    if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) return {};
+    check(rc, raw, "acquire timeline lease");
+    return lease;
+}
+
+static CommitResult gestureBusy() {
+    CommitResult result;
+    result.conflictCode = "timeline_gesture_active";
+    result.error = OperationError{-1, "timeline_gesture_active", "正在调整时间线，请在松手后按最新版本重试"};
     return result;
 }
 
@@ -902,6 +927,9 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
                                        {"expectedRevision", batch.expectedRevision},
                                        {"operations", ops}};
             if (batch.runId) incoming["runId"] = *batch.runId;
+            if (batch.multicamJson) incoming["multicamJson"] = *batch.multicamJson;
+            if (batch.reason) incoming["reason"] = *batch.reason;
+            if (batch.revertTarget) incoming["revertTarget"] = *batch.revertTarget;
             if (sound) incoming["sfxProof"] = sound->proof;
             if (payload != incoming.dump()) {
                 result.conflictCode = "request_payload_conflict";
@@ -940,7 +968,8 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
         result.error->actual = before.revision;
         return result;
     }
-    const auto applied = applyBatch(before, batch.operations);
+    nlohmann::json detail=nlohmann::json::array();
+    const auto applied = application::applyForStore(db_.get(),before,batch,&detail);
     if (!applied.ok) {
         result.error = applied.error;
         return result;
@@ -954,6 +983,8 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
         const SoundInsertion* insertion;
         ~MediaGuard() { if (insertion && insertion->discardNewMedia) insertion->discardNewMedia(); }
     } guard{sound};
+    const auto lease = tryTimelineLease();
+    if (!lease) return gestureBusy();
     {
         auto existing = prepare(db_.get(), "SELECT status, receipt, payload FROM edit_batch WHERE request_id=?");
         bindText(existing.get(), 1, batch.requestId);
@@ -968,6 +999,9 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
                                        {"expectedRevision", batch.expectedRevision},
                                        {"operations", ops}};
             if (batch.runId) incoming["runId"] = *batch.runId;
+            if (batch.multicamJson) incoming["multicamJson"] = *batch.multicamJson;
+            if (batch.reason) incoming["reason"] = *batch.reason;
+            if (batch.revertTarget) incoming["revertTarget"] = *batch.revertTarget;
             if (sound) incoming["sfxProof"] = sound->proof;
             if (payload != incoming.dump()) {
                 result.conflictCode = "request_payload_conflict";
@@ -1057,6 +1091,9 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
                               {"expectedRevision", batch.expectedRevision},
                               {"operations", ops}};
     if (batch.runId) payload["runId"] = *batch.runId;
+    if (batch.multicamJson) payload["multicamJson"] = *batch.multicamJson;
+    if (batch.reason) payload["reason"] = *batch.reason;
+    if (batch.revertTarget) payload["revertTarget"] = *batch.revertTarget;
     if (sound) payload["sfxProof"] = sound->proof;
     auto rec = prepare(db_.get(),
                        "INSERT OR REPLACE INTO edit_batch(request_id,sequence_id,expected_revision,new_revision,status,"
@@ -1140,6 +1177,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* 
     auto pending = undo_;
     stageUndo(pending, before.revision, before, batch.requestId);
     appendHistory(db_.get(), pending);
+    application::recordEditDetail(db_.get(),batch,next,detail);
     if (const char* crash = std::getenv("MANDUO_TEST_CRASH")) {
         // Acceptance hook: abort without running Transaction::commit so WAL recovery
         // must restore the complete pre-transaction revision.
@@ -1233,6 +1271,9 @@ static nlohmann::json currentAliasExtras(sqlite3* db, const nlohmann::json& snap
 
 CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
+    const auto lease = tryTimelineLease();
+    if (!lease) return gestureBusy();
     undo_.clear();
     redo_.clear();
     loadHistory(db_.get(), undo_, redo_);
@@ -1258,7 +1299,6 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
     auto restored = sequenceFromJson(before);
     restored.revision = current + 1;
     auto live = readSequence(db_.get(), restored.sequenceId);
-    Transaction tx(db_.get());
     persistSequence(db_.get(), restored);
     auto rev = prepare(db_.get(), "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
     bindInt64(rev.get(), 1, restored.revision);
@@ -1290,6 +1330,9 @@ CommitResult ProjectStore::undo(const Id& undoToken, const Id& requestId) {
 
 CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     std::lock_guard lock(*mutex_);
+    Transaction tx(db_.get());
+    const auto lease = tryTimelineLease();
+    if (!lease) return gestureBusy();
     undo_.clear();
     redo_.clear();
     loadHistory(db_.get(), undo_, redo_);
@@ -1331,7 +1374,6 @@ CommitResult ProjectStore::redo(const Id& undoToken, const Id& requestId) {
     }
     const auto live = readSequence(db_.get(), restored.sequenceId);
     restored.revision = current + 1;
-    Transaction tx(db_.get());
     persistSequence(db_.get(), restored);
     auto rev = prepare(db_.get(), "INSERT INTO revision(revision,created_at,request_id,summary) VALUES(?,?,?,?)");
     bindInt64(rev.get(), 1, restored.revision);
@@ -1443,15 +1485,34 @@ nlohmann::json ProjectStore::loadReceipt(const Id& requestId) const {
 }
 
 
-void ProjectStore::upsertAsset(const AssetVersionRecord& record) {
+static void prepareSource(AssetVersionRecord& rec) {
+    if (!rec.mediaObjectId || !rec.originalPath || rec.originalPath->empty()) return;
+    const auto path=pathFromUtf8(*rec.originalPath);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path,ec)) return;
+    if (!rec.byteSize) rec.byteSize=static_cast<int64_t>(std::filesystem::file_size(path));
+    if (!rec.sha256 || rec.sha256->empty() || *rec.sha256=="unknown") rec.sha256=sha256File(path);
+#ifdef MANDUO_MEDIA_PROBE
+    if (!rec.sourceIdentity) {
+        const auto info=media::probeLocal(path);
+        if (info.video || info.audio || info.still) rec.sourceIdentity=sourceIdentity(info,path);
+    }
+#endif
+}
+
+void ProjectStore::upsertAsset(const AssetVersionRecord& supplied) {
+    auto record=supplied;
+    prepareSource(record);
     std::lock_guard lock(*mutex_);
     Transaction tx(db_.get());
     upsertAssetUnlocked(db_.get(), record);
     tx.commit();
 }
 
-void ProjectStore::upsertAssets(const std::vector<AssetVersionRecord>& records) {
-    if (records.empty()) return;
+void ProjectStore::upsertAssets(const std::vector<AssetVersionRecord>& supplied) {
+    if (supplied.empty()) return;
+    auto records=supplied;
+    for (auto& record:records) prepareSource(record);
     std::lock_guard lock(*mutex_);
     Transaction tx(db_.get());
     for (const auto& record : records) {
@@ -1540,6 +1601,7 @@ void ProjectStore::upsertAssetUnlocked(sqlite3* db, const AssetVersionRecord& re
     bindTextOrNull(stmt.get(), 15, record.draftJson);
     bindTextOrNull(stmt.get(), 16, record.intentSourceJson);
     check(sqlite3_step(stmt.get()), db, "asset_version");
+    saveSourceIdentity(db,rec);
     if (record.kind) {
         auto info = prepare(db, "INSERT OR REPLACE INTO asset_media_info VALUES(?,?,?,?,?)");
         bindText(info.get(), 1, record.assetVersionId);

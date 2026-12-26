@@ -141,6 +141,9 @@ struct EditBatch {
     Id requestId;
     std::optional<Id> runId;
     std::vector<Command> operations;
+    std::optional<std::string> multicamJson;
+    std::optional<std::string> reason;
+    std::optional<std::string> revertTarget; // internal only, never accept a serialized patch
 };
 
 struct OperationError {

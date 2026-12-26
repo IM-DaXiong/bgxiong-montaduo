@@ -1,2 +1,2 @@
 #pragma once
-inline constexpr char connectionGuide[] = R"MD_GUIDE(@guide_text@)MD_GUIDE";
+inline constexpr char connectionGuide[] = { @guide_bytes@ };

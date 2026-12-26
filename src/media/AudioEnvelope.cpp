@@ -14,13 +14,14 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
+#include <libswresample/swresample.h>
 }
 
 namespace manduo::media {
 namespace {
 template<class T> T sample(const uint8_t* p) {T value;std::memcpy(&value,p,sizeof(T));return value;}
 
-template<class Emit> bool decode(const std::filesystem::path& file,Emit emit) {
+template<class Emit> bool decode(const std::filesystem::path& file,Emit emit,int* streamIndex=nullptr) {
     AVFormatContext* raw=nullptr;
     AVDictionary* options=nullptr;
     av_dict_set(&options,"protocol_whitelist","file",0);
@@ -33,6 +34,7 @@ template<class Emit> bool decode(const std::filesystem::path& file,Emit emit) {
     const AVCodec* codec=nullptr;
     int stream=av_find_best_stream(raw,AVMEDIA_TYPE_AUDIO,-1,-1,&codec,0);
     if (stream<0 || !codec) return false;
+    if (streamIndex) *streamIndex=stream;
     auto release=[](AVCodecContext* c){avcodec_free_context(&c);};
     std::unique_ptr<AVCodecContext,decltype(release)> decoder(avcodec_alloc_context3(codec),release);
     if (!decoder || avcodec_parameters_to_context(decoder.get(),raw->streams[stream]->codecpar)<0) return false;
@@ -218,6 +220,80 @@ struct Summary {
         return true;
     }
 };
+}
+
+std::vector<float> alignmentEnvelope(const std::filesystem::path& path, int windowMs,
+                                     const std::atomic_bool* cancel, int* audioStream) {
+    // Store window moments, not a second copy of long recordings. Subtract the
+    // global DC component before measuring each RMS as the reference does.
+    struct Window { double sum{}, squares{}; int64_t count{}; };
+    std::vector<Window> blocks;
+    const int64_t width = int64_t(windowMs) * 16;
+    if (width < 1) throw std::invalid_argument("invalid alignment window");
+    int64_t samples = 0;
+    double sum = 0;
+    int rate = 0;
+    auto release=[](SwrContext* s){ swr_free(&s); };
+    std::unique_ptr<SwrContext, decltype(release)> swr(nullptr, release);
+    std::vector<float> input;
+    auto convert=[&](bool flush) {
+        int16_t out[4096];
+        do {
+            auto* dest = reinterpret_cast<uint8_t*>(out);
+            const auto* src = reinterpret_cast<const uint8_t*>(input.data());
+            const int count = swr_convert(swr.get(), &dest, 4096, flush ? nullptr : &src, int(input.size()));
+            if (count < 0) return false;
+            for (int i=0; i<count; ++i) {
+                if (samples % width == 0) blocks.emplace_back();
+                const double v = out[i] / 32768.;
+                auto& b = blocks.back();
+                b.sum += v;
+                b.squares += v*v;
+                ++b.count;
+                sum += v;
+                ++samples;
+            }
+            if (count == 0) break;
+        } while (flush);
+        input.clear();
+        return true;
+    };
+    double mono = 0;
+    const bool decoded = decode(path, [&](float value, int hz, int channels, int index) {
+        if (!rate) {
+            rate = hz;
+            AVChannelLayout layout = AV_CHANNEL_LAYOUT_MONO;
+            SwrContext* raw = nullptr;
+            int rc = swr_alloc_set_opts2(&raw, &layout, AV_SAMPLE_FMT_S16, 16000,
+                                          &layout, AV_SAMPLE_FMT_FLT, rate, 0, nullptr);
+            swr.reset(raw);
+            if (rc < 0 || !raw || swr_init(raw) < 0) return false;
+        }
+        if (rate != hz) return false;
+        mono += value;
+        if (index + 1 == channels) {
+            input.push_back(float(mono / channels));
+            mono = 0;
+            if (input.size() >= 2048) return !(cancel && cancel->load()) && convert(false);
+        }
+        return true;
+    }, audioStream);
+    if (!decoded || !swr || (!input.empty() && !convert(false)) || !convert(true) || blocks.size() < 8) return {};
+    const double mean = sum / samples;
+    std::vector<float> result;
+    result.reserve(blocks.size());
+    double average = 0, energy = 0;
+    for (const auto& b : blocks) {
+        double rms = std::sqrt(std::max(0., (b.squares - 2*mean*b.sum)/b.count + mean*mean));
+        result.push_back(float(rms));
+        average += rms;
+    }
+    average /= blocks.size();
+    for (auto& v : result) { v -= float(average); energy += v*v; }
+    const double deviation = std::sqrt(energy / blocks.size());
+    if (deviation <= 1e-6) return {};
+    for (auto& v : result) v /= float(deviation);
+    return result;
 }
 
 std::vector<Envelope> audioEnvelope(const std::filesystem::path& path,const std::string& identity,

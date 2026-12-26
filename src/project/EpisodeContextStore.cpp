@@ -1,4 +1,5 @@
 #include "ProjectStore.h"
+#include "SourceIdentity.h"
 #include "SearchNormalize.h"
 #include "Sha256.h"
 #include "common/PathUtf8.h"
@@ -442,6 +443,10 @@ nlohmann::json ProjectStore::getAssetDetail(const Id& assetVersionId, bool inclu
         {"stage", a.stage ? nlohmann::json(*a.stage) : nlohmann::json(nullptr)},
         {"draft", a.draftJson ? parseJsonOr(*a.draftJson, nullptr) : nlohmann::json(nullptr)}
     };
+
+    if (a.sha256) {
+        if (auto facts=readSourceIdentity(db_.get(),assetVersionId,*a.sha256)) detail["sourceIdentity"]=*facts;
+    }
 
     // Import intent layer (latest)
     {

@@ -1,4 +1,5 @@
 ﻿#include "ProjectStore.h"
+#include "SourceIdentity.h"
 #include "media/MediaProbe.h"
 #include "Schema.h"
 #include "SearchNormalize.h"
@@ -631,6 +632,7 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
             }
 #ifdef MANDUO_MEDIA_PROBE
             const auto info = media::probeLocal(path);
+            rec.sourceIdentity=sourceIdentity(info,path);
             const bool picture = info.still, audio = info.audio && !info.video, video = info.video;
             const bool readable = info.frames>0;
 #else
@@ -654,6 +656,8 @@ int ProjectStore::importCanvas(const nlohmann::json& snapshot, bool refreshCurre
         if (!mixed && rec.originalPath) {
             const auto info = media::probeLocal(pathFromUtf8(*rec.originalPath));
             if (info.frames>0) {
+                rec.sourceIdentity=sourceIdentity(info,pathFromUtf8(*rec.originalPath));
+                rec.sha256=sha256File(pathFromUtf8(*rec.originalPath));
                 rec.kind = info.still ? MediaKind::Image : info.video ? MediaKind::Video : MediaKind::Audio;
                 rec.durationTicks = info.duration;
                 rec.timeBase = info.timeBase;

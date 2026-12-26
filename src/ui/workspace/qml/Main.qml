@@ -8,6 +8,15 @@ import Manduo
 ApplicationWindow {
     id: root
     objectName: "mainWindow"
+    MdEditReview {
+        id: reviewDialog
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        onLocate: frame => timelineSurface.panTo(frame * timelineSurface.pixelsPerFrame
+            - (timelineSurface.width - timelineSurface.nameWidth) * 0.2)
+    }
+    MdExchange { id: exchangeDialog; parent: Overlay.overlay; anchors.centerIn: parent }
+    MdMulticam { id: multicamDialog; parent: Overlay.overlay; anchors.centerIn: parent }
     MdProjectLibrary { id: projectLibrary }
     MdMotionProject { id: motion; anchors.centerIn: parent; width: Math.min(root.width-32,700) }
     MdCaptions { id: subtitles; anchors.centerIn: parent; width: Math.min(root.width-32,930); height: Math.min(root.height-32,590) }
@@ -374,6 +383,8 @@ ApplicationWindow {
                         Action { text: "打开工程"; onTriggered: backend.openProjectPrompt("") }
                         Action { text: "项目管理"; onTriggered: projectLibrary.open() }
                         Action { text: "导入目录…"; enabled: !backend.importing && !backend.canvasBusy; onTriggered: backend.importDirectoryPrompt() }
+                        Action { text: "修改记录…"; enabled: backend.projectPath.length > 0; onTriggered: reviewDialog.open() }
+                        Action { text: "多机位剪辑…"; enabled: backend.projectPath.length > 0; onTriggered: multicamDialog.open() }
                         Action { text: "动态模板…"; enabled: backend.projectPath.length > 0; onTriggered: motion.open() }
                         Action { text: "标题与字幕…"; enabled: backend.projectPath.length > 0; onTriggered: subtitles.editCue(-1) }
                         Action { text: "打包工程及原件"; enabled: !backend.canvasBusy && backend.projectPath.length > 0; onTriggered: backend.saveCopyPrompt(true) }
@@ -414,7 +425,7 @@ ApplicationWindow {
                                     }
                                 }
                             }
-                            onObjectAdded: function(index, object) { projectMenu.insertItem(13 + index, object) }
+                            onObjectAdded: function(index, object) { projectMenu.insertItem(15 + index, object) }
                             onObjectRemoved: function(index, object) { projectMenu.removeItem(object) }
                         }
                         MenuItem {
@@ -439,6 +450,7 @@ ApplicationWindow {
                     }
                 }
                 MdAgentActivity {
+                    onReviewRequested: reviewDialog.open()
                     Layout.preferredWidth: Math.min(560, Math.max(280, parent.width * 0.42))
                     Layout.preferredHeight: 34
                     Layout.alignment: Qt.AlignVCenter
@@ -472,6 +484,7 @@ ApplicationWindow {
                         id: exportMenu
                         objectName: "headerExportMenu"
                         MenuItem { text: "导出成片与队列"; onTriggered: renderDialog.open() }
+                        MenuItem { text: "导出时间线…"; onTriggered: exchangeDialog.open() }
                         MenuItem { text: "导出交换 JSON"; onTriggered: backend.exportProjectPrompt() }
                     }
                 }

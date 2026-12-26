@@ -4,8 +4,12 @@
 #include <vector>
 #include <string>
 #include <cmath>
+#include <atomic>
 
 namespace manduo::media {
+// Centred 16 kHz mono RMS envelope for alignment. One value per time window.
+std::vector<float> alignmentEnvelope(const std::filesystem::path& path, int windowMs,
+                                     const std::atomic_bool* cancel, int* audioStream = nullptr);
 struct Envelope {
     float low{}, high{};
     double squares{};

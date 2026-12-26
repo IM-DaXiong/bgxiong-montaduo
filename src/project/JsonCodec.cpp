@@ -244,6 +244,8 @@ nlohmann::json commandToJson(const Command& command) {
 
 EditBatch batchFromJson(const nlohmann::json& j) {
     EditBatch batch;
+    if(j.contains("reason")) batch.reason=j.at("reason").get<std::string>();
+    if(j.contains("revertTarget") || j.contains("multicamJson")) throw std::runtime_error("internal batch fields");
     batch.projectId = j.at("projectId").get<std::string>();
     batch.sequenceId = j.at("sequenceId").get<std::string>();
     batch.expectedRevision = j.at("expectedRevision").get<int64_t>();

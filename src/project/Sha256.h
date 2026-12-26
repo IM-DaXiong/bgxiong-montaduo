@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -49,13 +50,17 @@ inline void transform(uint32_t state[8], const uint8_t block[64]) {
 
 }  // namespace sha256_detail
 
-inline std::string sha256File(const std::filesystem::path& path) {
+#ifdef _WIN32
+std::string sha256File(const std::filesystem::path& path,const std::atomic_bool* cancel=nullptr);
+#else
+inline std::string sha256File(const std::filesystem::path& path,const std::atomic_bool* cancel=nullptr) {
     uint32_t state[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     std::ifstream in(path, std::ios::binary);
     if (!in) return {};
     std::array<uint8_t, 64> block{};
     uint64_t total = 0;
     while (in) {
+        if(cancel && cancel->load()) return {};
         in.read(reinterpret_cast<char*>(block.data()), block.size());
         const auto n = static_cast<size_t>(in.gcount());
         total += n;
@@ -75,17 +80,15 @@ inline std::string sha256File(const std::filesystem::path& path) {
             break;
         }
     }
-    if (total == 0) {
-        std::array<uint8_t, 64> last{};
-        last[0] = 0x80;
-        sha256_detail::transform(state, last.data());
-    }
+    if(in.bad() || !in.eof()) return {};
     std::ostringstream os;
     os << std::hex << std::setfill('0');
     for (int i = 0; i < 8; ++i) os << std::setw(8) << state[i];
     return os.str();
 }
 
+
+#endif
 
 inline std::string sha256Bytes(const std::string& data) {
     uint32_t state[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};

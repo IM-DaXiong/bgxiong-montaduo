@@ -58,6 +58,7 @@ struct AssetVersionRecord {
     std::string sceneSummary;
     std::string roleSummary;
     std::string moodSummary;
+    std::optional<nlohmann::json> sourceIdentity;
     int frames(const Rational& fps) const {
         if (!kind) return durationTicks>0 && durationTicks<=INT32_MAX ? static_cast<int>(durationTicks) : 0;
         try {
@@ -203,11 +204,14 @@ public:
     Sequence loadSequence(const Id& sequenceId) const;
     std::vector<Id> sequenceIds() const;
     int64_t currentRevision() const;
+    // Cross-process, nonblocking. Closing the handle releases the gesture.
+    DbPtr tryTimelineLease() const;
 
     // Preview does not write. Commit applies in a short transaction, increments revision once,
     // and records an idempotent receipt keyed by requestId.
     PreviewResult preview(const EditBatch& batch) const;
-    PreviewResult preview(const EditBatch& batch, const SoundInsertion* sound) const;
+    PreviewResult preview(const EditBatch& batch, const SoundInsertion* sound,
+                          nlohmann::json* detail = nullptr) const;
     CommitResult commit(const EditBatch& batch);
     CommitResult commit(const EditBatch& batch, const SoundInsertion* sound);
     CommitResult undo(const Id& undoToken, const Id& requestId);

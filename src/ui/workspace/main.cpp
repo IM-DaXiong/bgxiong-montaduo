@@ -501,6 +501,10 @@ static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
     collectNamed(root, "headerSave", saveButtons);
     for (auto* b : saveButtons) addAction(b);
     for (auto* b : transportBtns) addAction(b);
+    if (!programMon.isEmpty()) {
+        if (auto* audition = programMon.front()->findChild<QObject*>("auditionAction"))
+            actionIds.insert(audition->property("actionId").toString());
+    }
     std::cout << "ui_toolbar=" << toolbar.size()
               << " workspaceHeader=" << header.size()
               << " headerBrand=" << brand.size()
@@ -563,6 +567,13 @@ static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
             std::cout << "MISSING visible action button " << id << "\n";
             ok = false;
         }
+    }
+    QVector<QQuickItem*> speakers, volumes;
+    collectNamed(root, "muteControl", speakers);
+    collectNamed(root, "monitorVolumeControl", volumes);
+    if (speakers.size() != 2 || volumes.size() != 2) {
+        std::cout << "MISSING source/program monitoring controls\n";
+        ok = false;
     }
     if (visibleTools < 8) {
         std::cout << "too few visible tool buttons\n";
@@ -721,14 +732,14 @@ static int inspectWorkspaceUi(QQmlApplicationEngine& engine) {
         std::cout << "transport buttons are not a uniform 28px-tall hit-box row (play may be 32px wide)\n";
         ok = false;
     } else {
-        // First, I, previous, play, next, O, last, plus program audition. Loop and menu have dedicated names.
+        // First, I, previous, play, next, O, last. Loop and menu have dedicated names.
         int sourceVis = 0, programVis = 0;
         for (auto* b : transportBtns) {
             if (!b->isVisible()) continue;
             if (!sourceMon.isEmpty() && isUnder(b, sourceMon.front())) sourceVis++;
             if (!programMon.isEmpty() && isUnder(b, programMon.front())) programVis++;
         }
-        if (sourceVis != 7 || programVis != 8) {
+        if (sourceVis != 7 || programVis != 7) {
             std::cout << "unexpected visible transport button counts source=" << sourceVis
                       << " program=" << programVis << "\n";
             ok = false;
@@ -1640,7 +1651,7 @@ static int runProjectSwitchSelfTest(Backend& backend) {
         const auto bridge = QDir(bridgeFix.path()).filePath(QStringLiteral("bridge"));
         QDir().mkpath(bridge);
         const auto projectId = QString::fromLatin1(QCryptographicHash::hash(
-            QByteArrayLiteral("v02-canvas"), QCryptographicHash::Sha256).toHex());
+            QUuid::createUuid().toRfc4122(), QCryptographicHash::Sha256).toHex());
         const auto versionId = QString::fromLatin1(QCryptographicHash::hash(
             QByteArrayLiteral("v02-version"), QCryptographicHash::Sha256).toHex());
         QJsonObject canvas;
@@ -1699,7 +1710,8 @@ static int runProjectSwitchSelfTest(Backend& backend) {
         }
         const auto dirtyPath = backend.projectPath();
         bool asked = false;
-        QObject::connect(&backend, &Backend::confirmCanvasChange, &backend,
+        QObject confirmation;
+        QObject::connect(&backend, &Backend::confirmCanvasChange, &confirmation,
                          [&](const QString&, const QString& purpose) {
                              asked = true;
                              Q_UNUSED(purpose);
@@ -1735,11 +1747,30 @@ static int runProjectSwitchSelfTest(Backend& backend) {
             std::cout << "v02 discard did not open A path=" << backend.projectPath().toStdString() << "\n";
             return 70;
         }
-        // Save-fail: reopen dirty canvas path is hard here; verify cancel after failed save path via
-        // resolving save when canSaveCanvas is false without picker by forcing cancel semantics.
-        // Explicit save-fail without nested folder picker: invoke save action then cancel is covered
-        // by resolveCanvasChange("cancel") above. Mark save-fail path as exercised for non-canvas id
-        // branch when canSaveCanvas is false and picker cancelled — already returns without switching.
+        auto restoreCanvas = [&] {
+            if (backend.canSaveCanvas()) return false;
+            backend.syncCanvas();
+            if (!backend.canvasBusy() || backend.openRecentProject(b)) return false;
+            QFile request(QDir(bridge).filePath("request"));
+            if (!request.open(QIODevice::ReadOnly)) return false;
+            const auto token=QString::fromLatin1(request.readAll()).trimmed();
+            request.close();
+            if (token.isEmpty() || writeBridgeReply(bridge,token,canvas).isEmpty()) return false;
+            return waitUntil(backend,[&] {
+                return !backend.canvasBusy() && backend.canSaveCanvas() && backend.projectId()==projectId;
+            },30000);
+        };
+        if (!restoreCanvas() || !backend.setMarker(7,"save-before-switch")) return 71;
+        asked=false;
+        if (!backend.openRecentProject(b) || !asked || backend.openRecentProject(a)) return 72;
+        backend.resolveCanvasChange("save");
+        if (!backend.canvasBusy() || backend.openRecentProject(a) ||
+            !waitUntil(backend,[&] {
+                return !backend.canvasBusy() && QFileInfo(backend.projectPath()).canonicalFilePath()
+                    == QFileInfo(b).canonicalFilePath();
+            },30000)) return 73;
+        if (!restoreCanvas() || !backend.sequenceJson().contains("save-before-switch")) return 74;
+        std::cout << "PASS dirty cancel, discard, save, block concurrent switch and restore saved canvas" << std::endl;
     }
 
 
@@ -1952,6 +1983,141 @@ static int runTimelineSelfTest(QQuickWindow& window, Backend& backend, const QSt
     drag(movedClip->mapToScene({64, 14}), {-8, 0}, Qt::LeftButton);
     if (!waitFor([&] { return firstBegin() == 71; }, 5000)) return 86;
     std::cout << "tall media pool alignment, preserved playhead, snap-on and snap-off commits passed" << std::endl;
+    if (!qEnvironmentVariableIntValue("MANDUO_TIMELINE_GESTURE_QA")) return 0;
+
+    const auto layoutRevision = backend.revision();
+    auto* ticks = item(root, "timelineTicks");
+    auto* mainSplit = item(root, "previewTimelineSplit");
+    auto* mainGrip = mainSplit ? mainSplit->property("splitHandle").value<QQuickItem*>() : nullptr;
+    auto* a3 = item(root, "timelineTrack.A3");
+    if (!mainGrip || !ticks || !a3) return 201;
+    const auto filled = [&](const char* outerVideo="timelineTrack.V3", const char* outerAudio="timelineTrack.A3") {
+        auto* top = item(root,outerVideo);
+        auto* bottom = item(root,outerAudio);
+        auto* video = item(root,"timelineTrack.V1");
+        auto* audio = item(root,"timelineTrack.A1");
+        return top && bottom && video && audio && y(top) <= y(split) + 1
+            && std::abs(y(video) + video->height() - y(splitHandle)) <= 1
+            && std::abs(y(audio) - y(splitHandle) - splitHandle->height()) <= 1
+            && y(bottom) + bottom->height() >= y(split) + split->height() - 1;
+    };
+    const auto originalPane = split->height();
+    drag(mainGrip->mapToScene({250,3}), {0,-250}, Qt::LeftButton);
+    if (!waitFor([&]{return split->height()>originalPane+80 && filled();}, 1500)) return 202;
+    if (!window.grabWindow().save(QDir(evidence).filePath("expanded-tracks.png"))) return 203;
+    const auto videoHeight = v1->height();
+    drag(splitHandle->mapToScene({310,3}), {0,50}, Qt::LeftButton);
+    if (!waitFor([&]{return v1->height()>videoHeight && filled();}, 1500)) return 204;
+    if (std::abs(backend.layoutValue("timelineTrackSplit",0).toDouble()-split->property("ratio").toDouble())>1e-5) return 205;
+    if (!QMetaObject::invokeMethod(mainSplit,"reset") || !QMetaObject::invokeMethod(split,"reset")) return 206;
+    if (!waitFor([&]{return std::abs(split->height()-originalPane)<=1 && filled();}, 1500)) return 207;
+    const auto zoom = [&](double value){
+        return QMetaObject::invokeMethod(timeline,"zoomAt",Q_ARG(QVariant,QVariant(value)),
+            Q_ARG(QVariant,timeline->property("nameWidth")));
+    };
+    if (!zoom(1) || ticks->property("frameStep").toInt()!=1) return 208;
+    QElapsedTimer zoomTimer;
+    zoomTimer.start();
+    int zoomCount = 0;
+    qint64 maxZoomMs = 0;
+    while (zoomTimer.elapsed() < 2000) {
+        const auto start = zoomTimer.elapsed();
+        if (!zoom((zoomCount%20+1)*.4)) return 209;
+        QCoreApplication::processEvents();
+        maxZoomMs = std::max(maxZoomMs,zoomTimer.elapsed()-start);
+        ++zoomCount;
+        QThread::msleep(12);
+    }
+    std::cout << "timeline_zoom count=" << zoomCount << " max_ms=" << maxZoomMs << std::endl;
+    if (!zoom(8) || zoomCount < 20 || backend.revision()!=layoutRevision) return 210;
+
+    for (const auto* id : {"first", "audio-clip"}) {
+        const auto name = QByteArray("timelineClip.") + id;
+        for (int i=0; i<10; ++i) {
+            if (!waitFor([&] {
+                auto* candidate = item(root,name.constData());
+                return candidate && candidate->isEnabled() && candidate->opacity()>0;
+            },3000)) return 211;
+            auto* clip = item(root,name.constData());
+            const auto previous = clipRanges(backend.sequenceJson())[id];
+            const auto before = backend.revision();
+            const bool left = i%2==0;
+            const int delta = (i%4<2 ? 1 : -1) * (left ? 1 : -1);
+            const auto start = clip->mapToScene({left ? 3. : clip->width()-3, clip->height()/2});
+            const auto destination = start + QPointF(delta*8,0);
+            const auto targetWidth = clip->width() + (left ? -delta : delta)*8;
+            mouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+            mouse(QEvent::MouseMove,destination,Qt::NoButton,Qt::LeftButton);
+            if (!waitFor([&]{return std::abs(clip->width()-targetWidth)<.1;},1500)
+                || backend.revision()!=before) {
+                qWarning() << "trim draft" << id << i << start << clip->width() << targetWidth
+                           << backend.trimBounds(id) << backend.statusText() << timeline->property("clipCaptured")
+                           << timeline->property("assetGesture") << timeline->property("reloadDeferred");
+                window.grabWindow().save(QDir(evidence).filePath("trim-failure.png"));
+                return 212;
+            }
+            mouse(QEvent::MouseButtonRelease,destination,Qt::LeftButton,Qt::NoButton);
+            if (!waitFor([&]{return backend.revision()!=before;},3000)) return 213;
+            const auto actual = clipRanges(backend.sequenceJson())[id];
+            if (backend.revision()!=before+1 || actual.first!=previous.first+(left ? delta : 0)
+                || actual.second!=previous.second+(left ? 0 : delta)) return 214;
+        }
+    }
+    const auto after = backend.revision();
+    auto* clip = item(root,"timelineClip.first");
+    if (!clip) return 215;
+    const double oldWidth = clip->width();
+    const auto start = clip->mapToScene({3.,clip->height()/2});
+    const auto destination = start + QPointF(16,0);
+    mouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+    mouse(QEvent::MouseMove,destination,Qt::NoButton,Qt::LeftButton);
+    if (!waitFor([&]{return std::abs(clip->width()-oldWidth+16)<.1;},1500)) return 216;
+    for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+        QKeyEvent event(type,Qt::Key_Escape,Qt::NoModifier);
+        QCoreApplication::sendEvent(&window,&event);
+    }
+    mouse(QEvent::MouseButtonRelease,destination,Qt::LeftButton,Qt::NoButton);
+    if (!waitFor([&]{return std::abs(clip->width()-oldWidth)<.1;},1500)
+        || backend.revision()!=after) return 217;
+    if (backend.trimSelected(74,110,"first",after-1,backend.projectPath()) ||
+        backend.trimSelected(74,110,"first",after,backend.projectPath()+"/other") ||
+        backend.trimSelected(72,501,"first",after,backend.projectPath()) ||
+        backend.revision()!=after) return 218;
+    if (!backend.setTrackLocked("V1",true) ||
+        backend.trimSelected(74,110,"first",after+1,backend.projectPath()) ||
+        backend.revision()!=after+1 || !backend.setTrackLocked("V1",false)) return 219;
+    // Simulate a writer that had already passed admission at mouse-down.
+    auto* raced = item(root,"timelineClip.first");
+    auto* dialog = window.findChild<QObject*>("timelineConflict");
+    if (!raced || !dialog) return 223;
+    const auto base = backend.revision();
+    const auto press = raced->mapToScene({3.,raced->height()/2});
+    const auto release = press+QPointF(8,0);
+    mouse(QEvent::MouseButtonPress,press,Qt::LeftButton,Qt::LeftButton);
+    mouse(QEvent::MouseMove,release,Qt::NoButton,Qt::LeftButton);
+    if (!waitFor([&]{return std::abs(raced->width()-oldWidth+8)<.1;},1500)) return 224;
+    if (backend.setMarker(10,"blocked") || backend.undo() || backend.redo() || backend.revision()!=base) return 225;
+    backend.endTimelineGesture();
+    if (!backend.setMarker(11,"concurrent") || backend.revision()!=base+1) return 226;
+    mouse(QEvent::MouseButtonRelease,release,Qt::LeftButton,Qt::NoButton);
+    if (!waitFor([&]{return dialog->property("visible").toBool();},2000) ||
+        backend.revision()!=base+1 || clipRanges(backend.sequenceJson())["first"].first!=72) return 227;
+    if (!window.grabWindow().save(QDir(evidence).filePath("gesture-conflict.png"))) return 228;
+    if (!QMetaObject::invokeMethod(dialog,"reviewDraft") || backend.revision()!=base+1 ||
+        !dialog->property("visible").toBool()) return 229;
+    if (!QMetaObject::invokeMethod(dialog,"reviewDraft") || backend.revision()!=base+2 ||
+        clipRanges(backend.sequenceJson())["first"].first!=73 ||
+        !backend.sequenceJson().contains("concurrent")) return 230;
+    if (!backend.undo() || clipRanges(backend.sequenceJson())["first"].first!=72 ||
+        !backend.redo() || clipRanges(backend.sequenceJson())["first"].first!=73) return 231;
+    std::cout << "PASS gesture lease, retained draft, explicit preview, apply, undo and redo" << std::endl;
+    if (!backend.editTrack("V3","remove","1") || !backend.editTrack("A3","remove","0") ||
+        !waitFor([&]{return filled("timelineTrack.V2","timelineTrack.A2");},1500)) return 220;
+    if (!backend.editTrack("V2","remove","1") || !backend.editTrack("A2","remove","0") ||
+        !waitFor([&]{return filled("timelineTrack.V1","timelineTrack.A1");},1500)) return 221;
+    if (!window.grabWindow().save(QDir(evidence).filePath("single-pair.png"))) return 222;
+    std::cout << "PASS Esc, collision, lock, 2+2 and 1+1 track layouts" << std::endl;
+    std::cout << "PASS pane fill, reset, 1px ticks, 20 live edge trims and stale guards" << std::endl;
     return 0;
 }
 
@@ -2299,12 +2465,15 @@ int main(int argc, char* argv[]) {
     if (arguments.contains("--self-test-latency")) {
         QTemporaryDir tmp;
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
-        const bool program=arguments.contains("timeline");
+        bool program=arguments.contains("timeline");
+        const bool proxyProgram=arguments.contains("proxy-program");
+        const int rateNum=proxyProgram?arguments.value(arguments.size()-3).toInt():24;
+        const int rateDen=proxyProgram?arguments.value(arguments.size()-2).toInt():1;
         QElapsedTimer t;
         t.start();
         if (program) {
             if (!backend.openProject(arguments.last())) return 269;
-        } else if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"bench","Test",1920,1080,24,1) ||
+        } else if (!tmp.isValid() || !backend.createProject(tmp.filePath("test"),"bench","Test",1920,1080,rateNum,rateDen) ||
                    !backend.importFiles({arguments.last()}) || backend.sourceDurationFrames()!=120) return 270;
         backend.activateMonitor(program?"program":"source");
         std::cout<<(program?"timeline":"source")<<" open_ms="<<t.elapsed()<<std::endl;
@@ -2313,7 +2482,7 @@ int main(int argc, char* argv[]) {
             for (int i=0;i<=100;++i) {
                 const int n=arguments.contains("reverse-edges")
                     ? (i<51 ? 119-i : 100-i)
-                    : (i*433+11)%(program?24000:120);
+                    : (i*433+11)%(program && !proxyProgram?24000:120);
                 auto image=[&]{return program?backend.programFrame():backend.sourceFrame();};
                 auto prior=image().cacheKey();
                 t.restart();
@@ -2350,6 +2519,42 @@ int main(int argc, char* argv[]) {
             t.restart();
             while (backend.proxyState()=="building" && t.elapsed()<120000) {app.processEvents();QThread::msleep(5);}
             if (backend.proxyState()!="proxy" || !measure("proxy",1920)) return 272;
+            if (proxyProgram) {
+                const auto id=backend.selectedAssetId();
+                if (!backend.dropOnTimeline(id,0,"V1")) return 411;
+                backend.activateMonitor("program");
+                program=true;
+                const auto revision=backend.revision();
+                if (!measure("program-proxy",1920)) return 412;
+                const auto waitForProxy=[&] {
+                    t.restart();
+                    while (backend.proxyState()=="building" && t.elapsed()<120000) {app.processEvents();QThread::msleep(5);}
+                };
+                backend.proxyAction("original");
+                backend.proxyAction("use");
+                waitForProxy();
+                if (backend.proxyState()!="proxy") return 413;
+                backend.proxyAction("original");
+                QDir cache(tmp.filePath("test/cache/proxy"));
+                const auto files=cache.entryList({"*.mdp"},QDir::Files);
+                if (files.size()!=1) return 414;
+                QFile bad(cache.filePath(files.first()));
+                if (!bad.open(QIODevice::ReadWrite) || !bad.seek(bad.size()/2)) return 415;
+                const auto byte=bad.read(1);
+                if (byte.isEmpty() || !bad.seek(bad.size()/2) || !bad.putChar(byte.at(0)^0x7f)) return 416;
+                bad.close();
+                backend.proxyAction("use");
+                waitForProxy();
+                if (backend.proxyState()!="original") return 417;
+                backend.proxyAction("clear");
+                if (bad.exists() || QFileInfo::exists(bad.fileName()+".json")) return 418;
+                backend.proxyAction("build");
+                backend.proxyAction("pause");
+                if (backend.proxyState()!="paused") return 419;
+                backend.proxyAction("cancel");
+                if (backend.proxyState()!="original" || revision!=backend.revision()) return 420;
+                std::cout<<"PASS proxy reuse, corruption, cleanup, pause, cancel, stable revision"<<std::endl;
+            }
         }
         return 0;
     }
@@ -2494,7 +2699,7 @@ int main(int argc, char* argv[]) {
         if (!tmp.isValid()) return 170;
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
         const auto input=arguments.last();
-        if (!backend.createProject(tmp.filePath("export"),"export","Export",320,180) ||
+        if (!backend.createProject(tmp.filePath("export"),"export","Export",320,180,24,1) ||
             !backend.importFiles({input}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 171;
         const auto revision=backend.revision();
         auto render=[&](QString path) {
@@ -3479,7 +3684,7 @@ int main(int argc, char* argv[]) {
         auto* win=qobject_cast<QQuickWindow*>(engine.rootObjects().front());
         QTemporaryDir tmp;
         backend.setSettingsFileForTest(tmp.filePath("settings.ini"));
-        if (!win || !tmp.isValid() || !backend.createProject(tmp.filePath("demo"),"demo","QA",640,360) ||
+        if (!win || !tmp.isValid() || !backend.createProject(tmp.filePath("demo"),"demo","QA",640,360,24,1) ||
             !backend.importFiles({arguments.last()}) || !backend.dropOnTimeline(backend.selectedAssetId(),0,"V1")) return 221;
         const auto rows=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["videoTracks"].toArray();
         backend.selectClip(rows.first().toObject()["clips"].toArray().first().toObject()["clipId"].toString());
@@ -3519,6 +3724,82 @@ int main(int argc, char* argv[]) {
                 settle();return true;
             };
             auto click=[&](QQuickItem* item){return item && drag(item,item->width()/2,item->width()/2);};
+            if (arguments.contains("--self-test-review-exchange")) {
+                auto* review=win->findChild<QObject*>("editReview");
+                auto* exchange=win->findChild<QObject*>("exchangeDialog");
+                if (!review || !exchange) return 431;
+                std::function<QQuickItem*(QQuickItem*,const QString&)> findLabel =
+                    [&](QQuickItem* node,const QString& label) -> QQuickItem* {
+                        if (!node || !node->isVisible() || !node->isEnabled()) return nullptr;
+                        if (node->property("text").toString()==label && node->width()>0) return node;
+                        for (auto* child:node->childItems())
+                            if (auto* found=findLabel(child,label)) return found;
+                        return nullptr;
+                    };
+                auto choose=[&](const QString& label){return click(findLabel(root,label));};
+                auto ready=[&](QObject* dialog) {
+                    return waitUntil(backend,[&]{return dialog->property("visible").toBool()
+                        && !dialog->property("busy").toBool();},10000);
+                };
+                auto failed=[&](int code){
+                    capture(QString("failed-%1.png").arg(code));
+                    std::cerr<<"review/exchange "<<code<<" "<<review->property("message").toString().toStdString()
+                             <<" "<<backend.statusText().toStdString()<<std::endl;
+                    return code;
+                };
+                const int before=backend.revision();
+                const auto history=[&] {
+                    return choose("工程  /  "+backend.projectName()) && choose("修改记录…") && ready(review);
+                };
+                backend.setPlayhead(48);
+                if (!history() || !capture("history.png") || !choose("新增标记　30 帧　开场") ||
+                    backend.playhead()!=30 || !history()) return failed(432);
+                if (!choose("预演这一步") || !ready(review) || backend.revision()!=before ||
+                    !findLabel(root,"确认回退") || !findLabel(root,"删除标记　30 帧　开场") ||
+                    !capture("preview.png")) return failed(433);
+                if (!choose("确认回退") || !ready(review) || backend.revision()!=before+1 ||
+                    backend.sequenceJson().contains("开场") || !capture("reverted.png")) return failed(434);
+                if (!QMetaObject::invokeMethod(review,"close")) return failed(435);
+                settle();
+                if (!backend.undo() || !backend.sequenceJson().contains("开场") ||
+                    !backend.redo() || backend.sequenceJson().contains("开场")) return failed(436);
+                const auto clips=QJsonDocument::fromJson(backend.sequenceJson().toUtf8()).object()["videoTracks"]
+                    .toArray().first().toObject()["clips"].toArray();
+                if (clips.isEmpty()) return failed(440);
+                backend.selectClip(clips.first().toObject()["clipId"].toString());
+                if (!backend.deleteSelected()) return failed(441);
+                backend.setPlayhead(48);
+                if (!history() || !capture("deleted.png") || !click(lookup(root,"reviewChange")) ||
+                    backend.playhead()!=0 || !backend.selectedClipId().isEmpty() || !backend.undo()) return failed(442);
+                const int revision=backend.revision();
+                if (!click(lookup(root,"headerExport")) || !choose("导出时间线…") ||
+                    !ready(exchange)) return failed(437);
+                QJsonObject reply;
+                QObject lifetime;
+                QObject::connect(&backend,&Backend::workspaceToolFinished,&lifetime,
+                    [&](const QString& name,const QString& output){
+                        if (name=="exchange") {
+                            reply=QJsonDocument::fromJson(output.toUtf8()).object();
+                            std::cout<<output.toStdString()<<std::endl;
+                        }
+                    });
+                for (auto format:{"达芬奇 OTIO","FCPXML","Final Cut Pro 7 XML"}) {
+                    reply={};
+                    if (!choose(format) || !choose("检查原片") || !ready(exchange) || !reply["ok"].toBool()
+                        || !reply["preview"].toBool() || reply["revision"].toInt()!=revision ||
+                        reply["clipCount"].toInt()!=2 || !findLabel(root,"选择目录并导出") ||
+                        !capture(reply["format"].toString()+"-check.png")) return failed(438);
+                    if (!arguments.contains("--select-exchange-folder")) continue;
+                    const auto type=reply["format"].toString();
+                    reply={};
+                    if (!choose("选择目录并导出") || !ready(exchange) || !reply["ok"].toBool() ||
+                        reply["preview"].toBool() || reply["format"].toString()!=type ||
+                        !QFileInfo(reply["timelinePath"].toString()).isFile() ||
+                        backend.revision()!=revision || !capture(type+"-export.png")) return failed(439);
+                }
+                std::cout<<"PASS history preview, revert, undo, redo and three exchange formats"<<std::endl;
+                return 0;
+            }
             if (arguments.contains("--self-test-source-drop")) {
                 auto* source=lookup(root,"sourceImage");
                 auto* timeline=lookup(root,"timeline");
@@ -3586,7 +3867,12 @@ int main(int argc, char* argv[]) {
                 range=audio["timeline"].toObject();
                 if (range["begin"].toInt()!=264 || range["end"].toInt()!=288 ||
                     audio["sourceEnd"].toObject()["pts"].toInt()!=48000 || tracks("videoTracks").size()!=1) return 385;
-                if (!win->grabWindow().save(QDir(layoutOut).filePath("wave-drop.png"))) return 386;
+                // Track insertion precedes the workspace animation releasing the new clip for interaction.
+                const auto waveId = "timelineClip."+audio["clipId"].toString();
+                if (!waitUntil(backend,[&] {
+                    auto* wave=lookup(root,waveId);
+                    return wave && wave->isEnabled() && wave->opacity()>0;
+                },3000) || !win->grabWindow().save(QDir(layoutOut).filePath("wave-drop.png"))) return 386;
                 if (arguments.contains("--single-clip")) {
                     backend.selectClip(tracks("videoTracks").first().toObject()["clipId"].toString());
                     if (!backend.deleteSelected() || !tracks("videoTracks").isEmpty() || tracks("audioTracks").size()!=1) return 391;
@@ -3625,7 +3911,11 @@ int main(int argc, char* argv[]) {
                         QElapsedTimer elapsed;elapsed.start();
                         measure(dropped,QEvent::MouseButtonRelease,pt+6*step);
                         while (backend.revision()==before && elapsed.elapsed()<2000) app.processEvents(QEventLoop::AllEvents,5);
-                        if (backend.revision()!=before+1) return 388;
+                        if (backend.revision()!=before+1) {
+                            qWarning() << "drag commit" << i << before << backend.statusText();
+                            win->grabWindow().save(QDir(layoutOut).filePath("drag-failure.png"));
+                            return 388;
+                        }
                         commit.append(elapsed.nsecsElapsed()/1.e6);
                         app.processEvents();
                     }

@@ -81,7 +81,7 @@ def main():
         root = Path(raw)
         proj = root / "proj"
         proj.mkdir()
-        created = run(["create", str(proj), "p1-resilience", "Resilience"])[1]
+        created = run(["create", str(proj), "p1-resilience", "Resilience", "24", "1"])[1]
         assert created["ok"] and created["revision"] == 0
         project_id = created["projectId"]
         fixture = Path(__file__).resolve().parents[1] / "fixtures" / "media" / "p0_1080p24_longgop.mp4"
@@ -152,7 +152,7 @@ def main():
 
         crash_proj = root / "crash"
         crash_proj.mkdir()
-        run(["create", str(crash_proj), "p1-crash", "Crash"])
+        run(["create", str(crash_proj), "p1-crash", "Crash", "24", "1"])
         run(["import-asset", str(crash_proj), "av-primary", "primary", str(fixture)])
         run(["commit", str(crash_proj), str(write_json(root / "crash-insert.json", batch(
             "crash-insert", "p1-crash", 0, [insert_op("clip-c", 0, 96)]

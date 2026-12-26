@@ -14,6 +14,7 @@ struct SpeechAnalysisOptions {
     double startSec{0.0};
     double durationSec{0.0};       // 0 = to end of media
     std::string language{"zh"};
+    std::string modelId;           // Optional installed Any2Text configuration ID
     std::string asrCommand;        // executable path for Any2Text stdio JSON-RPC service
     std::vector<std::string> asrArgs;
     std::string ffmpegExecutable{"ffmpeg"};

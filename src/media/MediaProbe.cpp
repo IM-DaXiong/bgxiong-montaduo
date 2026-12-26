@@ -8,6 +8,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/display.h>
+#include <libavutil/timecode.h>
 }
 
 namespace manduo::media {
@@ -81,6 +82,7 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
         out.channels = codec->ch_layout.nb_channels;
     }
     auto* stream = raw->streams[out.video ? v : a];
+    out.streamIndex = stream->index;
     out.streamBitRate = stream->codecpar->bit_rate;
     out.fps = projectRate;
     if (out.video) {
@@ -106,8 +108,40 @@ SourceInfo probeLocal(const std::filesystem::path& file, Rational projectRate) {
         const auto average = stream->avg_frame_rate;
         if (average.num>0 && average.den>0) out.measuredFps=av_q2d(average);
         else if (rate.num>0 && rate.den>0) out.measuredFps=av_q2d(rate);
-        if (rate.num>0 && rate.den>0 && av_q2d(rate)>=1 && av_q2d(rate)<=240)
+        if (rate.num>0 && rate.den>0 && av_q2d(rate)>=1 && av_q2d(rate)<=240) {
             out.fps=Rational::reduced(rate.num,rate.den);
+            out.sourceRateKnown=true;
+        }
+        // A valid zero timecode differs from an absent tag. Never synthesize one from stream PTS.
+        auto readTags = [&](const AVDictionary* tags,const std::string& origin) {
+            if (const auto* tag=av_dict_get(tags,"timecode",nullptr,0);tag && tag->value && *tag->value) {
+                if (!out.timecode.empty() && out.timecode!=tag->value) out.timecodeConflict=true;
+                if (out.timecode.empty()) {
+                    out.timecode=tag->value;
+                    out.timecodeSource=origin;
+                }
+            }
+            for (const char* key : {"reel_name","reel","com.apple.quicktime.reel"}) {
+                if (auto* tag=av_dict_get(tags,key,nullptr,0);tag && tag->value && *tag->value) {
+                    if (!out.reel.empty() && out.reel!=tag->value) out.reelConflict=true;
+                    if (out.reel.empty()) out.reel=tag->value;
+                }
+            }
+        };
+        readTags(stream->metadata,"video");
+        readTags(raw->metadata,"container");
+        for (unsigned i=0;i<raw->nb_streams;++i) {
+            const auto* st=raw->streams[i];
+            if (st!=stream && (st->codecpar->codec_type==AVMEDIA_TYPE_DATA ||
+                               st->codecpar->codec_type==AVMEDIA_TYPE_VIDEO))
+                readTags(st->metadata,"stream-"+std::to_string(i));
+        }
+        if (!out.timecodeConflict && !out.timecode.empty() && out.sourceRateKnown) {
+            AVTimecode tc{};
+            char canonical[AV_TIMECODE_STR_SIZE]{};
+            if (av_timecode_init_from_string(&tc,rate,out.timecode.c_str(),nullptr)>=0 &&
+                out.timecode==av_timecode_make_string(&tc,canonical,0)) out.timecodeFrame=tc.start;
+        }
         out.variable = stream->avg_frame_rate.num>0 && stream->r_frame_rate.num>0 &&
                        av_cmp_q(stream->avg_frame_rate,stream->r_frame_rate)!=0;
     }

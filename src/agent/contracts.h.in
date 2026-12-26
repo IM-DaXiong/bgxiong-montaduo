@@ -7,3 +7,4 @@ inline constexpr char jobSchemaText[] = { @job_schema_bytes@ };
 inline constexpr char decisionsSchemaText[] = { @decisions_schema_bytes@ };
 inline constexpr char episodeReviewSchemaText[] = { @episode_review_schema_bytes@ };
 inline constexpr char shotManifestSchemaText[] = { @shot_manifest_schema_bytes@ };
+inline constexpr char receiptViewSchemaText[] = { @receipt_view_schema_bytes@ };

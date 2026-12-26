@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -18,10 +19,19 @@ struct EncodeSettings {
     std::function<void(int)> progress;
 };
 
+// Supplied only by preview graphs. Audio and delivery always use MediaInput::path.
+struct ProgramProxy {
+    std::filesystem::path file;
+    std::string sourceHash;
+    Rational rate;
+    int count{};
+};
+
 struct MediaInput {
     std::filesystem::path path;
     std::string kind{"legacy"};
     bool hasAudio{true};
+    std::optional<ProgramProxy> proxy;
 };
 using MediaInputs = std::unordered_map<std::string,MediaInput>;
 

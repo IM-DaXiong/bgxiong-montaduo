@@ -150,7 +150,7 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="manduo-p4-", dir=str(OUT_DIR)))
     evidence: dict = {"work": str(work), "fixture": str(FIXTURE), "cli": str(CLI)}
 
-    created = run(["create", str(work / "proj"), "p4cuts", "P4 Cuts"])
+    created = run(["create", str(work / "proj"), "p4cuts", "P4 Cuts", "24", "1"])
     assert created["ok"] and created["revision"] == 0, created
     run(["import-asset", str(work / "proj"), "av-hardcuts", "hardcuts", str(FIXTURE)])
     placed = insert_clip(work / "proj", "p4cuts", 0, "av-hardcuts", "clip-hard", 0, 96, "place-hardcuts")

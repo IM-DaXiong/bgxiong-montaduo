@@ -12,6 +12,10 @@ struct SourceInfo {
     bool video{}, audio{}, still{}, variable{};
     double measuredFps{};
     int64_t streamBitRate{};
+    int streamIndex{-1};
+    std::string timecode, reel, timecodeSource;
+    int64_t timecodeFrame{-1};
+    bool timecodeConflict{}, reelConflict{}, sourceRateKnown{};
 };
 std::vector<int64_t> presentationTimes(const std::filesystem::path&, const SourceInfo&);
 struct AudioStreamInfo {
