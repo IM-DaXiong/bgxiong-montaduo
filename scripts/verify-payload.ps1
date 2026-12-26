@@ -7,7 +7,10 @@ function Test-ManduoPayload([string]$Payload) {
         }
     }
     foreach ($name in @('manduo-app.exe','manduo-cli.exe','manduo-mcp.exe')) {
-        $hash = (Get-FileHash -LiteralPath (Join-Path $Payload $name) -Algorithm SHA256).Hash
+        $stream = [IO.File]::OpenRead((Join-Path $Payload $name))
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $sha.Dispose(); $stream.Dispose() }
         if ($hash -ne $r.programs.$name -or ($name -eq 'manduo-app.exe' -and $hash -ne $r.executableSha256)) {
             throw "Manduo digest mismatch: $name"
         }

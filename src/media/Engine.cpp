@@ -1455,7 +1455,9 @@ bool Engine::buildGraph(const Sequence& sequence, const std::vector<std::filesys
             const bool isVideo = track.kind == TrackKind::Video;
             const auto& tr = clip.transform;
 #ifdef MANDUO_STILL_IMAGE
-            if (isVideo && tr!=Transform{tr.scale,tr.rotationDeg,tr.x,tr.y}) {
+            // Apply static geometry with the same renderer as keyed geometry. The
+            // stock affine filter can return unchanged frames on this MLT build.
+            if (isVideo && tr != Transform{}) {
                 const auto origin=ticksToProjectFrame(clip.sourceStart.pts,clip.sourceStart.timeBase,sequence.frameRate);
                 if (!attachVisual(prod,{tr,double(width),double(height),double(start),double(clip.timeline.duration()),double(origin),clipSpeedMap}))
                     ++failed;

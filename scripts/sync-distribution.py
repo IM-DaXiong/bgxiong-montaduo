@@ -9,17 +9,24 @@ from urllib.parse import urlsplit
 
 def validate(data):
     c = json.loads(data)
-    assert c["schemaVersion"] == 1 and c["product"] == "bgxiong-manduo" and c["platform"] == "windows-x64"
+    if not (c["schemaVersion"] == 1 and c["product"] == "bgxiong-manduo" and c["platform"] == "windows-x64"):
+        raise ValueError("Invalid Manduo distribution configuration")
     u = urlsplit(c["cdnBase"])
-    assert u.scheme == "https" and u.hostname and not (u.username or u.password or u.query or u.fragment)
-    assert re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?/([A-Za-z0-9_-][A-Za-z0-9._-]*/)*", c["cdnBase"])
-    assert c["installer"].count("{version}") == 1 and c["installer"].endswith(".exe")
-    assert re.fullmatch(r"[.][a-zA-Z0-9_-]+", c["signatureSuffix"])
+    if not (u.scheme == "https" and u.hostname and not (u.username or u.password or u.query or u.fragment)):
+        raise ValueError("Invalid Manduo distribution configuration")
+    if not (re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?/([A-Za-z0-9_-][A-Za-z0-9._-]*/)*", c["cdnBase"])):
+        raise ValueError("Invalid Manduo distribution configuration")
+    if not (c["installer"].count("{version}") == 1 and c["installer"].endswith(".exe")):
+        raise ValueError("Invalid Manduo distribution configuration")
+    if not (re.fullmatch(r"[.][a-zA-Z0-9_-]+", c["signatureSuffix"])):
+        raise ValueError("Invalid Manduo distribution configuration")
     for key in ("directory", "manifest", "installer", "checksums", "stageDir", "releaseDir"):
         name = c[key].replace("{version}", "1") if key == "installer" else c[key]
         assert re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", name) and not name.endswith(".")
-    assert c["stageDir"].startswith("cdn-") and c["releaseDir"].startswith("release-")
-    assert len({c["manifest"], c["manifest"] + c["signatureSuffix"], c["checksums"]}) == 3
+    if not (c["stageDir"].startswith("cdn-") and c["releaseDir"].startswith("release-")):
+        raise ValueError("Invalid Manduo distribution configuration")
+    if not (len({c["manifest"], c["manifest"] + c["signatureSuffix"], c["checksums"]}) == 3):
+        raise ValueError("Invalid Manduo distribution configuration")
     return c
 
 
