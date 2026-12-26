@@ -251,6 +251,7 @@ ApplicationWindow {
     }
 
     Rectangle {
+        id: workspaceFrame
         objectName: "workspaceFrame"
         anchors.fill: parent
         z: 10
@@ -640,6 +641,8 @@ ApplicationWindow {
                     anchors.right: parent.right
                     anchors.top: parent.top
                     anchors.bottom: actionBar.top
+                    // The window frame is painted above both monitor layouts.
+                    anchors.rightMargin: workspaceFrame.border.width
                     defaultRatio: 0.5
                     minRatio: 0.22
                     maxRatio: 0.78

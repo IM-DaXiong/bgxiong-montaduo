@@ -317,7 +317,7 @@ static void collectButtons(QQuickItem* item, QVector<QQuickItem*>& out) {
     for (auto* c : children) collectButtons(c, out);
 }
 
-static int runLayoutPass(QGuiApplication& app, QQmlApplicationEngine& engine, const QString& outDir, const QString& scaleLabel) {
+static int runLayoutPass(QGuiApplication& app, QQmlApplicationEngine& engine, Backend& backend, const QString& outDir, const QString& scaleLabel) {
     if (engine.rootObjects().isEmpty()) {
         std::cout << "layout: no root objects\n";
         return 17;
@@ -330,6 +330,23 @@ static int runLayoutPass(QGuiApplication& app, QQmlApplicationEngine& engine, co
     QDir().mkpath(outDir);
     const qreal dpr = win->devicePixelRatio();
     std::cout << "layout_scale=" << scaleLabel.toStdString() << " devicePixelRatio=" << dpr << "\n";
+    auto* program = win->findChild<QQuickItem*>("programMonitor");
+    if (!program) return 18;
+    const auto skin = backend.displaySkin();
+    const auto frameColor = QColor(skin.value("windowFrame").toString());
+    // Check the composited image: QML geometry alone cannot detect an overlaid frame.
+    const auto checkEdge = [&](const QImage& image, const QString& token) {
+        if (image.isNull()) return false;
+        const auto expected = QColor(skin.value(token).toString());
+        const auto center = program->mapToScene(program->boundingRect().center());
+        const int y = qRound(center.y() * image.devicePixelRatio());
+        const int edge = image.width() - 1;
+        if (!image.valid(edge, y) || image.pixelColor(edge, y) != frameColor) return false;
+        for (int x = edge - 1; x >= edge - qCeil(2 * image.devicePixelRatio()); --x)
+            if (image.pixelColor(x, y) == expected) return true;
+        std::cout << "missing program monitor right edge: " << token.toStdString() << "\n";
+        return false;
+    };
     const int widths[] = {1024, 1440, 1920};
     bool ok = true;
     for (int width : widths) {
@@ -350,7 +367,13 @@ static int runLayoutPass(QGuiApplication& app, QQmlApplicationEngine& engine, co
             minH = std::min(minH, bh);
             if (bw >= 24 && bh >= 24) usable++;
         }
+        backend.activateMonitor("source");
+        app.processEvents();
+        if (!checkEdge(win->grabWindow(), "border")) ok = false;
+        backend.activateMonitor("program");
+        app.processEvents();
         const auto img = win->grabWindow();
+        if (!checkEdge(img, "accentFill")) ok = false;
         const auto png = QString("%1/layout-%2-w%3.png").arg(outDir, scaleLabel).arg(width);
         const bool saved = img.save(png);
         std::cout << "width=" << width << " actual=" << win->width() << "x" << win->height()
@@ -371,7 +394,7 @@ static int runLayoutPass(QGuiApplication& app, QQmlApplicationEngine& engine, co
     return ok ? 0 : 18;
 }
 
-static int runLayoutSelfTest(QGuiApplication& app, QQmlApplicationEngine& engine, const QString& outDir, bool childOnly) {
+static int runLayoutSelfTest(QGuiApplication& app, QQmlApplicationEngine& engine, Backend& backend, const QString& outDir, bool childOnly) {
     QElapsedTimer loadTimer;
     loadTimer.start();
     while (engine.rootObjects().isEmpty() && loadTimer.elapsed() < 8000)
@@ -381,7 +404,7 @@ static int runLayoutSelfTest(QGuiApplication& app, QQmlApplicationEngine& engine
         return 17;
     }
     const QString scale = qEnvironmentVariable("MANDUO_LAYOUT_SCALE", QStringLiteral("native"));
-    const int rc = runLayoutPass(app, engine, outDir, scale);
+    const int rc = runLayoutPass(app, engine, backend, outDir, scale);
     if (rc != 0) return rc;
     if (childOnly || !qEnvironmentVariable("MANDUO_LAYOUT_SCALE").isEmpty()) {
         std::cout << "Manduo layout self-test: " << scale.toStdString() << " widths passed\n";
@@ -3668,7 +3691,7 @@ int main(int argc, char* argv[]) {
         backend.createProject(QDir(layoutOut).filePath("empty"),"empty","Empty",640,360);
         return 0;
     }
-    if (selfTestLayout) return runLayoutSelfTest(app, engine, layoutOut, layoutChild);
+    if (selfTestLayout) return runLayoutSelfTest(app, engine, backend, layoutOut, layoutChild);
     if ((selfTest || selfTestLaunch) && !selfTestMonitors) {
         if (engine.rootObjects().isEmpty()) {
             std::cout << "Manduo UI self-test FAILED: QML root was not created\n";

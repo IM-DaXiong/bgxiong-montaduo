@@ -50,8 +50,8 @@ Item {
     Rectangle {
         anchors.fill: parent
         color: "transparent"
-        border.width: root.focusedDeck ? 1 : 0
-        border.color: backend.displaySkin.accentFill
+        border.width: 1
+        border.color: root.focusedDeck ? backend.displaySkin.accentFill : backend.displaySkin.border
 
         ColumnLayout {
             anchors.fill: parent
