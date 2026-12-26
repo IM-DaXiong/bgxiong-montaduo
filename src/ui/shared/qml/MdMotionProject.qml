@@ -21,6 +21,7 @@ MdDialog {
     property var ready: null
     property var media: []
     property int attempts: 0
+    property bool edited: false
     function resetPreview() {
         poll.stop()
         ready = null
@@ -87,6 +88,7 @@ MdDialog {
         plan.text = activePlan
         planRevision = 0
         draft = data.draft
+        edited = false
         projectInput.text = data.project.motionProjectId
         sourceInput.text = data.source.sourceId
         draftRevision = draft.latestValidRevision
@@ -149,6 +151,13 @@ MdDialog {
                     return
                 }
                 panel.planRevision = r.data.planRevision
+                panel.activePlan = r.data.packagingPlanId
+                panel.rows = Object.keys(r.data.plan?.cards || {}).filter(k =>
+                    r.data.plan.cards[k].packagingPlanId === panel.activePlan)
+                if (panel.rows.length && !panel.rows.includes(panel.selected)) {
+                    panel.selected = panel.rows[0]
+                    titleInput.text = r.data.plan.cards[panel.selected]?.props?.title || ""
+                }
                 panel.status = "草稿版本 " + panel.draftRevision + " · 方案版本 " + panel.planRevision
             } else if (action === "motion.packaging.preview") {
                 if (r.data.status === "ready") {
@@ -185,6 +194,14 @@ MdDialog {
                 onClicked:panel.run("local.media")
                 MdMenu {
                     id:mediaMenu
+                    MenuItem {
+                        text:"添加全部可用素材"
+                        enabled:!!panel.draft && panel.can("motion.packaging.media.index")
+                        visible:panel.media.length > 1
+                        height:visible ? implicitHeight : 0
+                        onTriggered:panel.run("motion.packaging.media.index",{motionProjectId:projectInput.text,
+                            assetIds:panel.media.map(item=>item.assetId)})
+                    }
                     Instantiator {
                         model:panel.media
                         delegate:MenuItem {
@@ -193,7 +210,7 @@ MdDialog {
                             enabled:!!panel.draft && panel.can("motion.packaging.media.index")
                             onTriggered:panel.run("motion.packaging.media.index",{motionProjectId:projectInput.text,assetIds:[modelData.assetId]})
                         }
-                        onObjectAdded:function(i,o){mediaMenu.insertItem(i,o)}
+                        onObjectAdded:function(i,o){mediaMenu.insertItem(i+1,o)}
                         onObjectRemoved:function(i,o){mediaMenu.removeItem(o)}
                     }
                 }
@@ -211,8 +228,10 @@ MdDialog {
         RowLayout {
             visible:!!panel.draft
             Field { id:card; text:panel.selected; placeholderText:"图卡 ID"
-                onTextEdited: { panel.selected=text; titleInput.text=panel.draft?.state?.cards?.[text]?.props?.title || "" } }
-            Field { id:titleInput; objectName:"motionTitle"; placeholderText:"图卡标题" }
+                onTextEdited: { panel.edited=false; panel.resetPreview(); panel.selected=text; titleInput.text=panel.draft?.state?.cards?.[text]?.props?.title || "" } }
+            Field { id:titleInput; objectName:"motionTitle"; placeholderText:"图卡标题"
+                onTextEdited:{panel.edited=true; panel.resetPreview()}
+            }
             MdButton { objectName:"saveMotionDraft"; text:"保存"; primary:true
                 enabled:(panel.activePlan ? (panel.planRevision>0 && panel.can("motion.packaging.plan.update"))
                                          : panel.can("motion.project.save")) && panel.selected.trim().length>0 && !!panel.draft
@@ -223,7 +242,7 @@ MdDialog {
             visible:!!panel.draft && !!panel.caps.actions?.includes("motion.packaging.plan.get")
             Field { id:plan; placeholderText:"包装方案 ID"; onTextEdited:{panel.planRevision=0; panel.resetPreview()} }
             MdButton { text:"读取方案"; enabled:!panel.busy && plan.text.trim().length>0; onClicked:panel.loadPlan() }
-            MdButton { text:"预演"; enabled:panel.can("motion.packaging.preview") && panel.planRevision>0 && !poll.running
+            MdButton { objectName:"previewMotionPlan"; text:"预演"; enabled:!panel.edited && panel.can("motion.packaging.preview") && panel.planRevision>0 && !poll.running
                 onClicked:{
                     panel.resetPreview()
                     panel.previewParams={motionProjectId:projectInput.text,sourceId:sourceInput.text,packagingPlanId:plan.text.trim(),
@@ -232,11 +251,14 @@ MdDialog {
                 }
             }
             MdButton {
-                primary:true; text:"添加到时间线"; enabled:!!panel.ready && panel.can("motion.packaging.preflight")
+                primary:true; text:"添加到时间线"
+                enabled:!!panel.ready && !panel.edited && !!panel.draft
+                        && panel.can("motion.packaging.preview") && panel.can("motion.packaging.preflight")
                 onClicked:panel.run("local.place",Object.assign({},panel.previewParams,{confirmedBundleId:panel.ready.bundleId}))
             }
         }
         Image {
+            objectName:"motionThumbnail"
             visible:!!panel.ready && !!panel.draft
             Layout.fillWidth:true
             Layout.preferredHeight:140

@@ -175,7 +175,13 @@ Json sync(Store& store, const Sequence& seq, int64_t revision, bool send, bool o
         return out;
     }
     // Explicit reconciliation also checks for a host reset, even after a local ack.
-    auto result = creator({"call","motion.storage.reconcile","--file","-"},payload.dump());
+    auto request = payload;
+    // Keep the native receipt intact. Creator accepts only its declared envelope.
+    request.erase("schemaVersion");
+    request.erase("sequenceId");
+    if (request.at("reason").is_null()) request.erase("reason");
+    request["requestId"] = id;
+    auto result = creator({"call","motion.storage.reconcile","--file","-"},request.dump());
     out["host"] = result;
     if (!result.value("ok",false) || !result.contains("data") || !result.at("data").contains("referenceRevision")
         || result["data"].value("released",0) != 0 || result["data"].value("markedUnknown",0) != 0
@@ -283,6 +289,10 @@ Json MotionProjectClient::request(Store& store, const Json& args) try {
             Json item=*it;
             item["mediaRef"]=binding.at("mediaRef");
             selected.push_back(std::move(item));
+        }
+        if (!params.contains("requestId")) {
+            params["requestId"]="manduo-"+project::sha256Bytes(
+                Json::array({pid,seqId,revision,selected}).dump());
         }
         params["manduoCatalog"]={{"projectId",externalProjectId(store)},{"timelineId",seqId},{"items",selected}};
     }

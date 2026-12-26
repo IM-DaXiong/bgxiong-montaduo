@@ -3050,7 +3050,8 @@ int main(int argc, char* argv[]) {
         backend.openHostCanvas(hostCanvas);
     });
     // Drive the real QML and Creator transport on an explicitly opened project.
-    // This probe only reads. It never creates a draft or performs a delivery.
+    // Read only by default. An explicit opt-in drives the same Save and Preview
+    // controls used in this dialog. No draft creation or delivery is performed.
     if (arguments.contains("--self-test-motion")) {
         const int i = arguments.indexOf("--self-test-motion");
         if (backend.projectPath().isEmpty() || engine.rootObjects().isEmpty() || i+1>=arguments.size()) return 410;
@@ -3067,7 +3068,7 @@ int main(int argc, char* argv[]) {
             },65000);
         };
         if (!settled()) return 413;
-        if (i+3<arguments.size()) {
+        if (i+3<arguments.size() && !arguments.at(i+2).startsWith("--")) {
             auto* project=dialog->findChild<QObject*>("motionProjectId");
             auto* source=dialog->findChild<QObject*>("motionSourceId");
             auto* read=dialog->findChild<QObject*>("readMotionDraft");
@@ -3079,6 +3080,29 @@ int main(int argc, char* argv[]) {
         auto* title=dialog->findChild<QObject*>("motionTitle");
         auto* save=dialog->findChild<QObject*>("saveMotionDraft");
         if (!title || !save) return 416;
+        const int modify = arguments.indexOf("--self-test-motion-save-preview");
+        if (modify>=0) {
+            if (modify+1>=arguments.size() || !save->property("enabled").toBool()) return 418;
+            const auto initial=dialog->property("draftRevision").toInt();
+            const auto text=arguments.at(modify+1);
+            title->setProperty("text",text);
+            if (!QMetaObject::invokeMethod(title,"textEdited")
+                || !QMetaObject::invokeMethod(save,"click")
+                || dialog->property("busy").toString().isEmpty() || !settled()) return 419;
+            if (dialog->property("draftRevision").toInt()!=initial+1
+                || title->property("text").toString()!=text) return 420;
+            auto* preview=dialog->findChild<QObject*>("previewMotionPlan");
+            auto* image=dialog->findChild<QObject*>("motionThumbnail");
+            if (!preview || !image || !preview->property("enabled").toBool()
+                || !QMetaObject::invokeMethod(preview,"click")
+                || dialog->property("busy").toString().isEmpty()) return 421;
+            if (!waitUntil(backend,[&]{
+                return image->property("visible").toBool() && image->property("status").toInt()==1;
+            },165000)) {
+                std::cerr << dialog->property("status").toString().toStdString() << std::endl;
+                return 422;
+            }
+        }
         std::cout << nlohmann::json({{"status",dialog->property("status").toString().toStdString()},
             {"title",title->property("text").toString().toStdString()},
             {"revision",dialog->property("draftRevision").toInt()},

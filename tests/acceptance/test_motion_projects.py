@@ -19,14 +19,75 @@ def cli(runtime, project, arg, env):
     return out
 
 
-def inspect_render(source, out, bundle, work):
+def inspect_every_frame(source, out, bundle, work, width, height):
+    """Compare every decoded frame to its source and the expected RGBA scene."""
+    import numpy as np
+    from PIL import Image
+    manifest = json.loads((bundle/"bundle.json").read_text("utf-8"))
+    by_frame={}
+    for scene in manifest["scenes"]:
+        start,end=scene["timing"]["startFrame"],scene["timing"]["endFrame"]
+        if len(manifest["scenes"])==1 and (width,height)==(640,360):
+            assert start==100 and end==200
+        frames = (bundle/scene["artifactRefs"][0]).resolve()
+        assert frames.is_relative_to(bundle.resolve())
+        for n in range(start,end):
+            assert n not in by_frame and 0<=n<500
+            by_frame[n]=(scene["templateRef"]["templateId"],frames/f"frame_{n-start:06}.png")
+    def decode(path):
+        return subprocess.Popen(["ffmpeg","-v","error","-threads","1","-i",path,
+            "-an","-pix_fmt","rgb24","-f","rawvideo","-"],stdout=subprocess.PIPE)
+    def pull(proc):
+        data=proc.stdout.read(width*height*3)
+        assert len(data)==width*height*3
+        return np.frombuffer(data,np.uint8).reshape(height,width,3).astype(np.float32)
+    rows=[]
+    with decode(source) as base, decode(out) as render:
+        for n in range(500):
+            ref,actual = pull(base),pull(render)
+            row={"n":n,"baseMae":float(abs(ref-actual).mean())}
+            if n in by_frame:
+                row["template"],png=by_frame[n]
+                layer=np.array(Image.open(png).convert("RGBA"),dtype=np.float32)
+                if n in (40,112,197,275,350) or any(
+                        n==s["timing"]["startFrame"]+s["timing"]["durationFrames"]//2
+                        for s in manifest["scenes"]):
+                    Image.fromarray(actual.astype(np.uint8)).save(work/f"program-{n}.png")
+                alpha=layer[:,:,3:]/255.
+                target=layer[:,:,:3]*alpha+ref*(1.-alpha)
+                foreground=alpha[:,:,0]>.8
+                if foreground.any():
+                    row["foregroundMae"]=float(abs(target-actual)[foreground].mean())
+                    row["baseForegroundMae"]=float(abs(ref-actual)[foreground].mean())
+                row["expectedMae"]=float(abs(target-actual).mean())
+            else:
+                row["expectedMae"]=row["baseMae"]
+            rows.append(row)
+        assert base.stdout.read(1)==render.stdout.read(1)==b""
+        assert base.wait()==render.wait()==0
+    (work/"all-frames.json").write_text(json.dumps(rows),encoding="utf-8")
+    errors=np.array([r["expectedMae"] for r in rows])
+    foreground=[r for r in rows if "foregroundMae" in r]
+    print("decoded",len(rows),"composition MAE",float(errors.mean()),"max",float(errors.max()),
+          "visible overlays",len(foreground),"matches",sum(r["foregroundMae"]<r["baseForegroundMae"] for r in foreground))
+    assert errors.max()<15 and errors.mean()<10
+    if len(manifest["scenes"])==1 and (width,height)==(640,360):
+        assert len(foreground)>=90 and all(r["foregroundMae"]<r["baseForegroundMae"] for r in foreground)
+    else:
+        for scene in manifest["scenes"]:
+            matched=[r for r in foreground if r["template"]==scene["templateRef"]["templateId"]
+                     and r["foregroundMae"]<r["baseForegroundMae"]]
+            assert len(matched)>scene["timing"]["durationFrames"]//2
+
+
+def inspect_render(source, out, bundle, work, width=640, height=360):
     from PIL import Image
     import numpy as np
     from test_agent_review import run_ffprobe
     meta = run_ffprobe(out)
     streams = {s["codec_type"]:s for s in meta["streams"]}
     video = streams["video"]
-    assert (video["width"],video["height"],video["r_frame_rate"],video["nb_frames"]) == (640,360,"25/1","500")
+    assert (video["width"],video["height"],video["r_frame_rate"],video["nb_frames"]) == (width,height,"25/1","500")
     assert "audio" in streams
     def extract(file, mode):
         return subprocess.check_output(["ffmpeg","-v","error","-i",file,*mode,"-"])
@@ -37,6 +98,12 @@ def inspect_render(source, out, bundle, work):
         return np.frombuffer(extract(file,["-vn","-ac","1","-ar","8000","-f","f32le"]),np.float32)[:159000]
     corr = np.corrcoef(pcm(source),pcm(out))[0,1]
     assert corr > .90, corr
+    if (width,height)!=(640,360) or len(json.loads((bundle/"bundle.json").read_text("utf-8"))["scenes"])>1:
+        results=dict(sha256=digest(out),frames=500,audioCorrelation=corr)
+        (work/"render.json").write_text(json.dumps(results,indent=2),encoding="utf-8")
+        print(results)
+        inspect_every_frame(source,out,bundle,work,width,height)
+        return
     base,render = rgb(source),rgb(out)
     manifest = json.loads((bundle/"bundle.json").read_text("utf-8"))
     png = bundle/manifest["files"][0]["relativePath"]/"frame_000050.png"
@@ -56,6 +123,7 @@ def inspect_render(source, out, bundle, work):
     (work/"render.json").write_text(json.dumps(results,indent=2),encoding="utf-8")
     assert mae < 15 and mae < unchanged and max(results[k] for k in ("before","after","outside")) < 10, results
     print(results)
+    inspect_every_frame(source,out,bundle,work,width,height)
 
 
 def replacement(runtime, work, bundle):
@@ -198,6 +266,17 @@ def assert_contains(path: pathlib.Path, needles: list[str], label: str) -> None:
     for n in needles:
         assert n in text, f"{label} ({path.name}) missing expected symbol/rule: {n}"
 
+def check_plan_receipt(saved, update, key):
+    # Creator adds an effect to a successful write only. Require it and compare
+    # every stored field against a fresh read, including all source bindings.
+    receipt=update["effect"]
+    assert receipt["outcomeState"]=="applied" and receipt["toolId"]=="motion.packaging.plan.update"
+    assert receipt["effectId"] and receipt["receiptRef"]
+    assert saved=={k:v for k,v in update.items() if k!="effect"}
+    binding=saved["plan"]["cards"][key]["bindings"][0]
+    assert (binding["sourceIn"],binding["sourceOut"],binding["muted"])==(12000,16000,True)
+
+
 def on_host(runtime, work, mode, isolated_root):
     from test_agent_review import McpClient
     import time
@@ -236,17 +315,20 @@ def on_host(runtime, work, mode, isolated_root):
     def mcp_action(action,params=None):
         return invoke("motion_project",**target,action=action,params=params or {})
     project=target=None
-    if mode=="storage":
+    if mode in ("storage","thermal-storage"):
+        real=mode=="thermal-storage"
+        prefix="thermal-" if real else ""
+        projects=["thermal"] if real else ["production","project","project-copy"]
         motion=isolated_root/"motion"
-        sha=digest(work/"sample.mp4")
+        sha=digest(work/(prefix+"sample.mp4"))
         rel=f"preview-cache/preview-{sha}.mp4"
         sample=motion/rel
         assert sample.is_file() and digest(sample)==sha
         bundles=set()
-        for path in [work/"project",work/"project-copy"]:
+        for path in (work/name for name in projects):
             bind(path)
             inv=run("local.references")
-            assert len(inv["data"]["references"])==3
+            assert len(inv["data"]["references"])==(10 if path.name in ("production","thermal") else 3)
             bundles.update(i["bundleId"] for i in inv["data"]["references"])
             denied=run("motion.storage.reconcile",readonly=True,check=False)
             assert denied["code"]=="motion_read_only"
@@ -260,60 +342,112 @@ def on_host(runtime, work, mode, isolated_root):
             assert "manduoProject" in json.dumps(v["data"]["verdict"])
         policy=creator("motion.storage.policy.get",{})
         previous=policy["minAgeHoursForCache"]
-        def age(n,rev):
-            return creator("motion.storage.policy.update",dict(policy={"minAgeHoursForCache":n},
+        old_budget=policy.get("maxTemplateSampleBytes")
+        if real:
+            assert old_budget==256*1024*1024
+            assert policy["failedTempAgeHours"]==72 and policy["prerenderAgeHours"]==720
+        def set_budget(n,budget,rev):
+            patch={"minAgeHoursForCache":n}
+            if budget is not None:
+                patch["maxTemplateSampleBytes"]=budget
+            return creator("motion.storage.policy.update",dict(policy=patch,
                 expectedPolicyVersion=rev,requestId="manduo-age-"+str(rev)))
         def item(preview):
             return next(i for i in preview["items"] if i["relPath"]==rel)
         orig=creator("motion.storage.preview",{})
-        if previous:
+        if previous or old_budget:
             assert item(orig)["action"]=="skip"
-            temp=age(0,policy["policyVersion"])
+        temp=set_budget(0,0 if old_budget is not None else None,policy["policyVersion"])
         run_id=None
         try:
+            if real:
+                def stale(token,obj,suffix):
+                    args=dict(previewToken=token,objectIds=[obj],requestId="rejected-"+suffix+"-"+sha[:16])
+                    r=subprocess.run([env["BGXIONG_CREATOR_CLI"],"--data-root",isolated_root,
+                        "--json","call","motion.storage.apply","--file","-"],input=json.dumps(args),
+                        capture_output=True,encoding="utf-8",timeout=60,env=env)
+                    rejected=json.loads(r.stdout)["structuredContent"]
+                    record("rejected-"+suffix,args,rejected)
+                    assert not rejected["ok"] and "MOTION_CLEANUP_PREVIEW_STALE" in str(rejected),rejected
+                    assert digest(sample)==sha
+                stale(orig["previewToken"],item(orig)["objectId"],"policy")
+                other=creator("motion.storage.preview",dict(categories=["failedTemp"]))
+                assert all(i["relPath"]!=rel for i in other["items"])
+                stale(other["previewToken"],item(orig)["objectId"],"outside-selection")
             plan=creator("motion.storage.preview",{})
             candidate=item(plan)
             assert candidate["action"]=="quarantine",candidate
             assert all(next(i for i in plan["items"] if i["relPath"]=="bundles/"+b)["action"]=="skip" for b in bundles)
             run("motion.storage.apply",dict(previewToken=plan["previewToken"],objectIds=[candidate["objectId"]]),readonly=True,check=False)
+            assert candidate["sizeBytes"]==sample.stat().st_size
+            if os.environ.get("MANDUO_WAIT_FOR_RESOLVE")=="1":
+                (work/(prefix+"quarantine-preview.json")).write_text(json.dumps(plan),encoding="utf-8")
+                print("preview",candidate,plan["previewToken"],flush=True)
+                ready=work/(prefix+"confirm-isolation.txt")
+                deadline=time.monotonic()+480
+                while time.monotonic()<deadline:
+                    if ready.is_file() and ready.read_text(encoding="utf-8-sig").strip()==plan["previewToken"]:
+                        break
+                    time.sleep(1)
+                else:
+                    raise AssertionError("Awaiting approval of preview")
             result=creator("motion.storage.apply",dict(previewToken=plan["previewToken"],
                            objectIds=[candidate["objectId"]],requestId="manduo-cache-"+sha[:16]))
             run_id=result["cleanupRunId"]
             assert not sample.exists() and result["quarantinedCount"]==1
             print("quarantined",run_id,result["quarantinedBytes"],flush=True)
-            for name in ["project","project-copy"]:
+            if os.environ.get("MANDUO_WAIT_FOR_RESOLVE")=="1":
+                (work/(prefix+"quarantine-window.txt")).write_text(run_id,encoding="utf-8")
+            for name in projects:
                 bind(work/name)
                 c=McpClient(runtime/"manduo-mcp.exe",env)
                 try:
                     invoke("open_project",path=str(project))
                     material=mcp_action("local.media")
-                    assert len(material["data"]["items"])==3 and all(i["readability"]=="ready" for i in material["data"]["items"])
+                    assert len(material["data"]["items"])==(6 if name in ("production","thermal") else 3)
+                    assert all(i["readability"]=="ready" for i in material["data"]["items"]),material
                     dest=work/(name+"-quarantined.mp4")
                     invoke("export_job",outputPath=str(dest),captions=False)
                     print(name,digest(dest),flush=True)
-                    assert digest(dest)==digest(work/"program.mp4")
+                    prior=work/(name+"-program.mp4" if name in ("production","thermal") else "program.mp4")
+                    assert digest(dest)==digest(prior)
                 finally:
                     c.close()
+            if os.environ.get("MANDUO_WAIT_FOR_RESOLVE")=="1":
+                deadline=time.monotonic()+900
+                done=work/(prefix+"resolve-reopened.txt")
+                while time.monotonic()<deadline:
+                    if done.is_file() and done.read_text(encoding="utf-8-sig").strip()==run_id:
+                        assert not sample.exists()
+                        print("resolve checked during quarantine",run_id,flush=True)
+                        break
+                    time.sleep(2)
+                else:
+                    raise AssertionError("Resolve verification did not finish during the quarantine window")
         finally:
             try:
                 if run_id:
-                    undo=creator("motion.storage.undo",dict(cleanupRunId=run_id))
+                    undo=creator("motion.storage.undo",dict(cleanupRunId=run_id,requestId="undo-manduo-cache-"+sha[:16]))
                     assert digest(sample)==sha and undo["restoredCount"]==1,undo
                     print("restored",sha)
             finally:
-                if previous:
-                    assert age(previous,temp["policyVersion"])["minAgeHoursForCache"]==previous
+                restored=set_budget(previous,old_budget,temp["policyVersion"])
+                assert restored["minAgeHoursForCache"]==previous and restored.get("maxTemplateSampleBytes")==old_budget
         return
-    placement=work/"placement"
-    if mode=="project" and not placement.exists():
+    thermal=mode in ("thermal","thermal-init")
+    placement=work/("thermal" if thermal else "production" if mode=="production" else "placement")
+    w,h=(1280,720) if thermal else (640,360)
+    if mode in ("project","production","thermal","thermal-init") and not placement.exists():
         c=McpClient(runtime/"manduo-mcp.exe",env)
         try:
             for event in (work/"offline.jsonl").read_text("utf-8").splitlines():
                 name,args,_=json.loads(event)
                 if name=="create_project":
-                    pid=args["projectId"]+"-placement"
-                    invoke(name,**{**args,"projectId":pid,"path":str(placement)})
+                    pid=args["projectId"]+"-"+placement.name
+                    invoke(name,**{**args,"projectId":pid,"path":str(placement),"width":w,"height":h})
                 if name=="import_asset":
+                    if thermal:
+                        args["mediaPath"]=str(Path(os.environ["MANDUO_THERMAL_SOURCE"]).resolve(strict=True))
                     invoke(name,**args)
                 if name=="commit_edit":
                     args["batch"]["projectId"]=pid
@@ -323,6 +457,54 @@ def on_host(runtime, work, mode, isolated_root):
         finally:
             c.close()
     bind(placement)
+    if mode=="thermal-init":
+        assert target["expectedRevision"]==1
+        return
+    if mode in ("production","thermal"):
+        preview=json.loads(Path(os.environ["MANDUO_HOST_PREVIEW"]).read_text(encoding="utf-8-sig"))
+        assert preview["status"]=="ready" and len(preview["scenes"])>0
+        if not thermal:
+            assert len(preview["scenes"])==5
+        bundle=Path(preview["bundlePath"]).resolve()
+        assert bundle.is_relative_to(isolated_root/"motion"/"bundles")
+        assert bundle.name==preview["bundleId"]
+        c=McpClient(runtime/"manduo-mcp.exe",env)
+        try:
+            invoke("open_project",path=str(placement))
+            if target["expectedRevision"]==1:
+                ops=[]
+                for scene in preview["scenes"]:
+                    # Resolve timecode starts at 01:00:00, Manduo at 0. Place at
+                    # the preview's explicit program-relative frame.
+                    card=invoke("import_motion_card",**target,bundleDir=str(bundle),
+                                sceneId=scene["sceneId"],startFrame=scene["startFrame"])
+                    for op in card["batch"]["operations"]:
+                        if op["op"]=="addTrack" and ops: continue
+                        ops.append(op)
+                batch=dict(**target,operations=ops,requestId="motion-"+preview["bundleId"])
+                invoke("preview_edit",batch=batch)
+                invoke("commit_edit",batch=batch)
+        finally:
+            c.close()
+        bind(placement)
+        assert target["expectedRevision"]==2
+        ack=run("motion.storage.reconcile")
+        assert not ack["pending"] and len(ack["data"]["references"])==2*len(preview["scenes"])
+        c=McpClient(runtime/"manduo-mcp.exe",env)
+        try:
+            invoke("open_project",path=str(placement))
+            tracks=invoke("dump_sequence",sequenceId=target["sequenceId"])["sequence"]["videoTracks"]
+            clips=next(t["clips"] for t in tracks if t["trackId"].startswith("motion-"))
+            assert [i["timeline"] for i in clips]==[{"begin":s["startFrame"],"end":s["startFrame"]+s["durationFrames"]} for s in preview["scenes"]]
+            src=Path(invoke("asset_detail",assetVersionId="base")["resolvedPath"])
+            path=work/(mode+"-program.mp4")
+            invoke("export_job",outputPath=str(path),captions=False)
+        finally:
+            c.close()
+        saved=work/(mode+"-inspection")
+        saved.mkdir(exist_ok=True)
+        inspect_render(src,path,bundle,saved,w,h)
+        return
     linkage=work/"draft.json"
     if mode=="project":
         opened=run("motion.project.open",{"displayName":"剪辑台联动","createIfMissing":True})["data"]
@@ -356,7 +538,7 @@ def on_host(runtime, work, mode, isolated_root):
         ids=json.loads(linkage.read_text())
         item=run("motion.packaging.media.index",dict(motionProjectId=ids["motionProjectId"],assetIds=["base"]))["data"]
         assert item["indexed"]==1
-        saved=run("motion.packaging.media.list",ids,True)["data"]["items"]
+        saved=run("motion.packaging.media.list",dict(motionProjectId=ids["motionProjectId"]),True)["data"]["items"]
         assert any(i["assetId"]=="base" and i["readability"]=="ready" and i["durationUnits"]==20000 for i in saved),saved
         assert "filePath" not in str(saved)
         print("indexed",saved[0]["assetId"],saved[0]["durationUnits"])
@@ -384,8 +566,7 @@ def on_host(runtime, work, mode, isolated_root):
         finally:
             c.close()
         saved=creator("motion.packaging.plan.get",dict(**ids,packagingPlanId=pid))
-        assert saved==update
-        assert saved["plan"]["cards"][key]["bindings"][0]["sourceIn"]==12000
+        check_plan_receipt(saved,update,key)
         payload=dict(**ids,packagingPlanId=pid,planRevision=saved["planRevision"],draftRevision=saved["draftRevision"])
         (work/"preview-input.json").write_text(json.dumps(payload))
         print("updated slot",key,payload)
