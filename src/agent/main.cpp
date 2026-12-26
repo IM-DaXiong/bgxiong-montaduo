@@ -1309,6 +1309,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_dump_sequence") {
                 auto& store = requireSession(state)->store();
                 auto seq = store.loadSequence(arguments.value("sequenceId", "seq-1"));
+                const auto review = manduo::application::pendingSfxReviews(store,seq);
                 const bool summaryOnly = arguments.value("summaryOnly", false);
                 std::unordered_set<std::string> filterTracks;
                 if (arguments.contains("trackIds") && arguments["trackIds"].is_array()) {
@@ -1325,7 +1326,7 @@ Json handle(const Json& request, ServerState& state) {
                     keep(seq.audioTracks);
                 }
                 if (!summaryOnly) {
-                    result = okCall({{"ok", true}, {"sequence", manduo::toJson(seq)}});
+                    result = okCall({{"ok", true}, {"sequence", manduo::toJson(seq)}, {"sfxReviewRequired",review}});
                 } else {
                     int64_t endFrame = 0;
                     auto summarizeTracks = [&](const std::vector<manduo::Track>& tracks) {
@@ -1362,7 +1363,7 @@ Json handle(const Json& request, ServerState& state) {
                                     {"markerCount", seq.markers.size()},
                                     {"videoTracks", std::move(vTracks)},
                                     {"audioTracks", std::move(aTracks)}};
-                    result = okCall({{"ok", true}, {"summaryOnly", true}, {"sequence", std::move(summary)}});
+                    result = okCall({{"ok", true}, {"summaryOnly", true}, {"sequence", std::move(summary)}, {"sfxReviewRequired",review}});
                 }
             } else if (name == "manduo_search") {
                 auto& store = requireSession(state)->store();

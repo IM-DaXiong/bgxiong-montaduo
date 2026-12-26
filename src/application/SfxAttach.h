@@ -2,5 +2,6 @@
 #include "Session.h"
 #include <nlohmann/json.hpp>
 namespace manduo::application {
+nlohmann::json pendingSfxReviews(project::ProjectStore& store,const Sequence& seq);
 nlohmann::json attachSfx(Session& session,const nlohmann::json& args);
 }

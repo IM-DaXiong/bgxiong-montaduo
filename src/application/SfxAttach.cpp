@@ -71,6 +71,13 @@ bool registered(sqlite3* db,const std::string& seq,const std::string& track,cons
     bindText(s.get(),1,seq);bindText(s.get(),2,track);bindText(s.get(),3,clip);bindText(s.get(),4,clip);bindText(s.get(),5,asset);
     return sqlite3_step(s.get())==SQLITE_ROW;
 }
+// Only shots overlapping this placement affect its review. Keep user edits intact.
+std::string shotDigest(const Sequence& seq,int64_t begin,int64_t end){
+    J shots=J::array();
+    for(const auto& track:seq.videoTracks)for(const auto& clip:track.clips)
+        if(clip.timeline.begin<end && begin<clip.timeline.end)shots.push_back(toJson(clip));
+    return sha256Bytes(shots.dump());
+}
 J place(Session& session,const J& args){
     auto& store=session.store();
     auto db=store.raw();
@@ -195,6 +202,7 @@ J place(Session& session,const J& args){
     J details={{"ok",true},{"previewRef",preview},{"assetVersionId",asset},{"clipId",clip},{"trackId",track},
         {"begin",begin},{"end",begin+frames},{"sourceInSample",in},{"sourceOutSample",out},{"gainDb",gain},
         {"anchorErrorFrames",anchored?J(double(begin-cue)+double((anchor-in)*n)/double(den)):J(nullptr)}};
+    details["shotDigest"]=shotDigest(seq,begin,begin+frames);
     SoundInsertion plan;
     plan.proof=proof;
     auto& a=plan.asset;
@@ -238,6 +246,26 @@ J place(Session& session,const J& args){
     details["receiptId"]=result.receiptId;details["revision"]=result.newRevision;details["undoToken"]=result.undoToken;
     return details;
 }
+}
+J pendingSfxReviews(ProjectStore& store,const Sequence& seq){
+    J ranges=J::array();
+    if(!hasTable(store.raw()))return ranges;
+    auto q=prepare(store.raw(),"SELECT revision,details FROM sfx_placement WHERE sequence_id=? AND clip_id=? AND asset_id=? ORDER BY revision DESC LIMIT 1");
+    for(const auto& track:seq.audioTracks)for(const auto& clip:track.clips){
+        if(clip.clipId.rfind("sfx-c-",0)!=0)continue;
+        sqlite3_reset(q.get());
+        bindText(q.get(),1,seq.sequenceId);
+        bindText(q.get(),2,clip.clipId);
+        bindText(q.get(),3,clip.assetVersionId);
+        if(sqlite3_step(q.get())!=SQLITE_ROW)continue;
+        auto old=J::parse(columnText(q.get(),1),nullptr,false);
+        auto begin=clip.timeline.begin,end=clip.timeline.end;
+        if(!old.is_object() || old.value("begin",-1LL)!=begin || old.value("end",-1LL)!=end ||
+           old.value("shotDigest","")!=shotDigest(seq,begin,end))
+            ranges.push_back({{"clipId",clip.clipId},{"begin",begin},{"end",end},
+                              {"placedRevision",sqlite3_column_int64(q.get(),0)},{"revision",seq.revision}});
+    }
+    return ranges;
 }
 J attachSfx(Session& session,const J& args){
     try{return place(session,args);}catch(const std::exception&){return fail("invalid_sound_handoff");}

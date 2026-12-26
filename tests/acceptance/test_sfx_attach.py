@@ -109,6 +109,32 @@ def main(build, runtime):
        undo=c.call('manduo_undo',dict(undoToken=x['undoToken'],requestId='undo-replace'))
        assert undo['ok'],undo
        print('replace undo passed')
+       state=c.call('manduo_dump_sequence',dict(sequenceId='seq-1'))
+       assert state['sfxReviewRequired']==[],state
+       revision=state['sequence']['revision']
+       db=sqlite3.connect(folder/'project.manduo')
+       db.execute("UPDATE track SET locked=1 WHERE track_id='A_sfx'")
+       db.commit()
+       locked=attach(requestId='locked',expectedRevision=revision)
+       assert locked['error']['code']=='track_locked',locked
+       db.execute("UPDATE track SET locked=0 WHERE track_id='A_sfx'")
+       db.commit()
+       db.close()
+       video=root/'shot.mp4'
+       subprocess.run(['ffmpeg','-loglevel','error','-f','lavfi','-i','testsrc2=size=320x180:rate=24:duration=6','-c:v','libx264',str(video)],check=True,timeout=30)
+       assert c.call('manduo_import_asset',dict(assetVersionId='newshot',alias='shot',mediaPath=str(video)))['ok']
+       tb={'num':1,'den':24}
+       op=dict(op='insertClip',trackId='V1',clipId='testshot',assetVersionId='newshot',timeline=dict(begin=0,end=130),sourceStart=dict(pts=0,timeBase=tb),sourceEnd=dict(pts=130,timeBase=tb))
+       batch=dict(projectId='pid',sequenceId='seq-1',requestId='picture',expectedRevision=revision,operations=[op])
+       add=c.call('manduo_commit_edit',dict(batch=batch))
+       assert add['ok'],add
+       for compact in (True,False):
+        changed=c.call('manduo_dump_sequence',dict(sequenceId='seq-1',summaryOnly=compact))
+        assert {x['clipId'] for x in changed['sfxReviewRequired']}=={r['clipId'],rr['clipId']},changed
+       tail=attach(requestId='tail',expectedRevision=add['revision'])
+       assert tail['end']==130,tail
+       assert not attach(requestId='lockedend',expectedRevision=add['revision'],sourceOutMs=1000,lockSourceIn=True,lockSourceOut=True)['ok']
+       print('locked track, changed shot review and tail bounds passed')
      finally:c.close()
     print('PASS',flush=True)
 
