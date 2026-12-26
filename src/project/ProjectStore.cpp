@@ -680,7 +680,7 @@ void ProjectStore::persistSequence(sqlite3* db, const Sequence& seq) {
     check(sqlite3_step(clock.get()),db,"update project clock");
 }
 
-std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before,const Sequence& after) const {
+std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before,const Sequence& after, const SoundInsertion* sound) const {
     std::unordered_map<Id, const Clip*> originals;
     for (const auto* tracks : {&before.videoTracks, &before.audioTracks})
         for (const auto& track : *tracks) for (const auto& clip : track.clips)
@@ -690,7 +690,8 @@ std::optional<OperationError> ProjectStore::validateEdits(const Sequence& before
             const auto it = originals.find(clip.clipId);
             const auto* old = it == originals.end() ? nullptr : it->second;
             if (old && *old==clip && before.frameRate==after.frameRate) continue;
-            const auto asset=getAssetUnlocked(clip.assetVersionId);
+            const auto asset = sound && sound->asset.assetVersionId == clip.assetVersionId
+                ? std::optional<AssetVersionRecord>{sound->asset} : getAssetUnlocked(clip.assetVersionId);
             if (!asset || !asset->kind) continue;
             const bool audio=track.kind==TrackKind::Audio;
             if ((asset->kind==MediaKind::Audio && !audio) ||
@@ -842,7 +843,9 @@ void ProjectStore::saveRateCopy(const std::filesystem::path& destination,Rationa
     }
 }
 
-PreviewResult ProjectStore::preview(const EditBatch& batch) const {
+PreviewResult ProjectStore::preview(const EditBatch& batch) const { return preview(batch,nullptr); }
+
+PreviewResult ProjectStore::preview(const EditBatch& batch, const SoundInsertion* sound) const {
     PreviewResult result;
     std::lock_guard lock(*mutex_);
     const auto seq = readSequence(db_.get(),batch.sequenceId);
@@ -863,13 +866,15 @@ PreviewResult ProjectStore::preview(const EditBatch& batch) const {
         result.error = applied.error;
         return result;
     }
-    if ((result.error=validateEdits(seq,applied.sequence))) return result;
+    if ((result.error=validateEdits(seq,applied.sequence,sound))) return result;
     result.ok = true;
     result.changes = applied.changes;
     return result;
 }
 
-CommitResult ProjectStore::commit(const EditBatch& batch) {
+CommitResult ProjectStore::commit(const EditBatch& batch) { return commit(batch,nullptr); }
+
+CommitResult ProjectStore::commit(const EditBatch& batch, const SoundInsertion* sound) {
     std::lock_guard lock(*mutex_);
     CommitResult result;
     // Idempotency: same requestId returns the original receipt.
@@ -887,6 +892,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
                                        {"expectedRevision", batch.expectedRevision},
                                        {"operations", ops}};
             if (batch.runId) incoming["runId"] = *batch.runId;
+            if (sound) incoming["sfxProof"] = sound->proof;
             if (payload != incoming.dump()) {
                 result.conflictCode = "request_payload_conflict";
                 result.error = OperationError{-1, "request_payload_conflict",
@@ -930,9 +936,14 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
         return result;
     }
 
-    if ((result.error=validateEdits(before,applied.sequence))) return result;
+    if ((result.error=validateEdits(before,applied.sequence,sound))) return result;
     waitRoughCutBarrier("MANDUO_ROUGHCUT_COMMIT_BARRIER");
     Transaction tx(db_.get());
+    // Roll back only media created by this writer, while the transaction still excludes other writers.
+    struct MediaGuard {
+        const SoundInsertion* insertion;
+        ~MediaGuard() { if (insertion && insertion->discardNewMedia) insertion->discardNewMedia(); }
+    } guard{sound};
     {
         auto existing = prepare(db_.get(), "SELECT status, receipt, payload FROM edit_batch WHERE request_id=?");
         bindText(existing.get(), 1, batch.requestId);
@@ -947,6 +958,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
                                        {"expectedRevision", batch.expectedRevision},
                                        {"operations", ops}};
             if (batch.runId) incoming["runId"] = *batch.runId;
+            if (sound) incoming["sfxProof"] = sound->proof;
             if (payload != incoming.dump()) {
                 result.conflictCode = "request_payload_conflict";
                 result.error = OperationError{-1, "request_payload_conflict",
@@ -990,6 +1002,19 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
             return result;
         }
     }
+    if (sound) {
+        auto active = prepare(db_.get(), "SELECT run_id,status FROM roughcut_run WHERE sequence_id=? AND status IN ('running','waiting','stopping')");
+        bindText(active.get(),1,batch.sequenceId);
+        const auto rc = sqlite3_step(active.get());
+        if ((rc == SQLITE_ROW && (!batch.runId || columnText(active.get(),0)!=*batch.runId ||
+                                  columnText(active.get(),1)=="stopping")) ||
+            (rc == SQLITE_DONE && batch.runId) || (rc != SQLITE_ROW && rc != SQLITE_DONE)) {
+            result.error = OperationError{-1,"managed_write_refused","run changed or stopped"};
+            return result;
+        }
+        sound->stage(db_.get());
+        upsertAssetUnlocked(db_.get(),sound->asset);
+    }
     auto next = before.revision + 1;
     auto seq = applied.sequence;
     seq.revision = next;
@@ -1022,6 +1047,7 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
                               {"expectedRevision", batch.expectedRevision},
                               {"operations", ops}};
     if (batch.runId) payload["runId"] = *batch.runId;
+    if (sound) payload["sfxProof"] = sound->proof;
     auto rec = prepare(db_.get(),
                        "INSERT OR REPLACE INTO edit_batch(request_id,sequence_id,expected_revision,new_revision,status,"
                        "payload,receipt,created_at) VALUES(?,?,?,?,?,?,?,?)");
@@ -1115,7 +1141,9 @@ CommitResult ProjectStore::commit(const EditBatch& batch) {
 #endif
         }
     }
+    if (sound) sound->checkBeforeCommit();
     tx.commit();
+    guard.insertion = nullptr;
     undo_.swap(pending);
     redo_.clear();
     return result;

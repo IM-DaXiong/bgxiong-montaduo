@@ -1,4 +1,5 @@
 #include "application/Session.h"
+#include "application/SfxAttach.h"
 #include "domain/CommandApply.h"
 #include "project/JsonCodec.h"
 #include "project/Sha256.h"
@@ -80,7 +81,7 @@ int main(int argc, char** argv) {
 
     try {
         if (argc < 2) {
-            std::cerr << "manduo-cli create|open|status|motion|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|package|collect|relink|import-canvas|episode-context|asset-detail|set-asset-intent|seed-index|detect-cuts|apply-cuts|list-analysis\n";
+            std::cerr << "manduo-cli create|attach-sfx|open|status|motion|preview|commit|undo|redo|search|import-asset|dump-sequence|save-as|package|collect|relink|import-canvas|episode-context|asset-detail|set-asset-intent|seed-index|detect-cuts|apply-cuts|list-analysis\n";
             return 1;
         }
         const std::string cmd = argv[1];
@@ -214,6 +215,12 @@ int main(int argc, char** argv) {
             Json out = {{"ok", true}, {"sequence", manduo::toJson(store.loadSequence(seqId))}};
             std::cout << out.dump() << "\n";
             return 0;
+        }
+        if (cmd == "attach-sfx") {
+            require(4, "attach-sfx <dir> <request.json|->");
+            auto out=manduo::application::attachSfx(*session,Json::parse(slurp(argv[3])));
+            std::cout << out.dump() << "\n";
+            return out.value("ok",false)?0:1;
         }
         if (cmd == "preview" || cmd == "commit") {
             require(4, cmd + " <dir> <batch.json|->");

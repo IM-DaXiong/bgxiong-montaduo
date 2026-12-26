@@ -2,6 +2,7 @@
 #include "application/ReceiptView.h"
 #include "application/RoughCutRun.h"
 #include "application/MusicAttach.h"
+#include "application/SfxAttach.h"
 #include "application/ProgramUpdate.h"
 #include "guide.h"
 #include "contracts.h"
@@ -644,6 +645,91 @@ Json handle(const Json& request, ServerState& state) {
              {"required", Json::array({"runId"})},
              {"additionalProperties", false}},
             false);
+        add("manduo_attach_sfx",
+            "Preview or commit one authorized sound at cueFrame. Use previewRef with identical parameters. Source times are milliseconds or a 48 kHz anchor sample.",
+            Json::parse(R"schema({
+  "type": "object",
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": [
+        "preview",
+        "commit"
+      ]
+    },
+    "projectRef": {
+      "type": "string"
+    },
+    "projectId": {
+      "type": "string"
+    },
+    "sequenceId": {
+      "type": "string"
+    },
+    "runId": {
+      "type": "string"
+    },
+    "requestId": {
+      "type": "string"
+    },
+    "assetRef": {
+      "type": "string"
+    },
+    "trackId": {
+      "type": "string"
+    },
+    "replaceClipId": {
+      "type": "string"
+    },
+    "previewRef": {
+      "type": "string"
+    },
+    "expectedRevision": {
+      "type": "integer"
+    },
+    "cueFrame": {
+      "type": "integer"
+    },
+    "sourceAnchorMs": {
+      "type": "integer"
+    },
+    "sourceAnchorSample": {
+      "type": "integer"
+    },
+    "sourceInMs": {
+      "type": "integer"
+    },
+    "sourceOutMs": {
+      "type": "integer"
+    },
+    "fadeInFrames": {
+      "type": "integer"
+    },
+    "fadeOutFrames": {
+      "type": "integer"
+    },
+    "lockSourceIn": {
+      "type": "boolean"
+    },
+    "lockSourceOut": {
+      "type": "boolean"
+    },
+    "gainDb": {
+      "type": "number"
+    }
+  },
+  "required": [
+    "mode",
+    "projectRef",
+    "projectId",
+    "sequenceId",
+    "expectedRevision",
+    "requestId",
+    "assetRef",
+    "cueFrame"
+  ],
+  "additionalProperties": false
+})schema"),false);
         add("manduo_attach_music",
             "Place an already resolved audio file on the run's music track. Returns attached true only after the commit is stored.",
             {{"type", "object"},
@@ -1242,6 +1328,7 @@ Json handle(const Json& request, ServerState& state) {
             } else if (name == "manduo_dump_sequence") {
                 auto& store = requireSession(state)->store();
                 auto seq = store.loadSequence(arguments.value("sequenceId", "seq-1"));
+                const auto review = manduo::application::pendingSfxReviews(store,seq);
                 const bool summaryOnly = arguments.value("summaryOnly", false);
                 std::unordered_set<std::string> filterTracks;
                 if (arguments.contains("trackIds") && arguments["trackIds"].is_array()) {
@@ -1258,7 +1345,7 @@ Json handle(const Json& request, ServerState& state) {
                     keep(seq.audioTracks);
                 }
                 if (!summaryOnly) {
-                    result = okCall({{"ok", true}, {"sequence", manduo::toJson(seq)}});
+                    result = okCall({{"ok", true}, {"sequence", manduo::toJson(seq)}, {"sfxReviewRequired",review}});
                 } else {
                     int64_t endFrame = 0;
                     auto summarizeTracks = [&](const std::vector<manduo::Track>& tracks) {
@@ -1295,7 +1382,7 @@ Json handle(const Json& request, ServerState& state) {
                                     {"markerCount", seq.markers.size()},
                                     {"videoTracks", std::move(vTracks)},
                                     {"audioTracks", std::move(aTracks)}};
-                    result = okCall({{"ok", true}, {"summaryOnly", true}, {"sequence", std::move(summary)}});
+                    result = okCall({{"ok", true}, {"summaryOnly", true}, {"sequence", std::move(summary)}, {"sfxReviewRequired",review}});
                 }
             } else if (name == "manduo_search") {
                 auto& store = requireSession(state)->store();
@@ -1599,7 +1686,7 @@ Json handle(const Json& request, ServerState& state) {
                     {"analysis", compiledMedia ? Json::array({"transcribe_source", "revise_transcript", "index_events", "search_events"}) : Json::array()},
                     {"finishing", compiledMedia ? Json::array({"precision_edit", "process_clip", "music_budget", "duck_audio", "inspect_visual"}) : Json::array()},
                                  {"observations", Json::array({"dump_sequence", "search", "status", "detect_cuts", "list_analysis", "run_status", "update_status"})},
-                                 {"roughCut", Json::array({"run_start", "run_status", "run_observe", "run_stop", "run_finish", "attach_music"})},
+                                 {"roughCut", Json::array({"run_start", "run_status", "run_observe", "run_stop", "run_finish", "attach_music", "attach_sfx"})},
                                  {"cutWriteback", compiledMedia ? Json::array({"detect_cuts", "apply_cuts_preview", "apply_cuts_commit"})
                                                                 : Json::array()}});
 #ifdef MANDUO_MOTION_CARDS
@@ -1727,6 +1814,9 @@ Json handle(const Json& request, ServerState& state) {
                 }
                 result = okCall(manduo::application::exportShotAnalysisFrames(store, ereq));
 #endif
+            } else if (name == "manduo_attach_sfx") {
+                auto& session=requireSession(state);
+                result=okCall(withNext(manduo::application::attachSfx(*session,arguments)));
             } else if (name == "manduo_attach_music") {
                 auto& session = requireSession(state);
                 const auto runId = arguments.value("runId", "");
